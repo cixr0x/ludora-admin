@@ -1,9 +1,11 @@
+import io
 import sys
 import unittest
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
+from urllib.error import HTTPError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -431,6 +433,25 @@ class ItemUpdateRedirectTests(unittest.TestCase):
             handler = create_item_update_redirect_handler(PairRepository(), current_env={}, env_file="test.env")
             self.assertTrue(callable(handler))
             classifier.assert_not_called()
+
+    def test_update_redirect_classifier_keeps_a_single_request_with_the_existing_timeout(self):
+        repository = PairRepository()
+        handler = create_item_update_redirect_handler(repository, current_env={}, env_file="test.env")
+        error = HTTPError(
+            "http://localhost/responses", 504, "request failed", {}, io.BytesIO(b'{"error":{"code":"codex_timeout"}}')
+        )
+
+        def prepare(record, _fetched, _repository, *, item_classifier, **_kwargs):
+            return item_classifier(record)
+
+        with patch("ludora.operations.resolve_ai_classifier_enabled", return_value=True), patch(
+            "ludora.product_crawler.prepare_item_update_redirect", side_effect=prepare
+        ), patch("ludora.ai_item_classification.urlopen", side_effect=error) as transport:
+            with self.assertRaisesRegex(RuntimeError, "HTTP 504"):
+                handler(repository.original, FetchResult(C, product_html()), platform="woocommerce")
+
+        self.assertEqual(transport.call_count, 1)
+        self.assertEqual(transport.call_args.kwargs["timeout"], 150)
 
     def test_redirect_target_browser_429_preserves_store_cooldown(self):
         repository = PairRepository()

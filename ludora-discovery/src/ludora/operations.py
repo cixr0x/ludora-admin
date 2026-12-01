@@ -323,7 +323,7 @@ def _run_item_discovery_for_store(
                 if web_bot_auth_enabled
                 else None
             )
-            item_classifier = _resolve_item_classifier(current_env, env_file)
+            item_classifier = _resolve_item_classifier(current_env, env_file, cancellation_token=cancellation_token)
             trace_logger.log(
                 "item_discovery.config.resolved",
                 admin_api_url=admin_api_url,
@@ -748,13 +748,25 @@ def _log_item_discovery_batch_failure(
                 pass
 
 
-def _resolve_item_classifier(current_env: Mapping[str, str], env_file: str) -> ItemClassifierCallable:
+def _resolve_item_classifier(
+    current_env: Mapping[str, str],
+    env_file: str,
+    *,
+    cancellation_token: CancellationToken | None = None,
+    for_update_redirect: bool = False,
+) -> ItemClassifierCallable:
     if not resolve_ai_classifier_enabled(env=current_env, dotenv_path=env_file):
         return apply_item_classification
 
+    model = resolve_classifier_model(env=current_env, dotenv_path=env_file)
+    base_url = resolve_codex_api_base_url(env=current_env, dotenv_path=env_file)
+    if for_update_redirect:
+        return CodexApiItemClassifier(
+            model=model, base_url=base_url, timeout_seconds=150, retry_timeouts=False,
+        ).apply_item_classification
+
     return CodexApiItemClassifier(
-        model=resolve_classifier_model(env=current_env, dotenv_path=env_file),
-        base_url=resolve_codex_api_base_url(env=current_env, dotenv_path=env_file),
+        model=model, base_url=base_url, cancellation_token=cancellation_token,
     ).apply_item_classification
 
 
@@ -768,7 +780,7 @@ def create_item_update_redirect_handler(repository, *, current_env=None, env_fil
 
         env = current_env if current_env is not None else os.environ
         if classifier is None:
-            classifier = _resolve_item_classifier(env, env_file)
+            classifier = _resolve_item_classifier(env, env_file, for_update_redirect=True)
         processor = AdminItemMatcher(
             resolve_admin_api_url(env=env, dotenv_path=env_file), repository,
             internal_api_token=resolve_internal_api_token(env=env, dotenv_path=env_file),

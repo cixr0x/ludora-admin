@@ -2,14 +2,20 @@ from __future__ import annotations
 
 import json
 import re
+from http.client import HTTPException
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
+from ludora.cancellation import CancellationToken, raise_if_cancelled
 from ludora.config import DEFAULT_CODEX_API_BASE_URL
 from ludora.item_classification import ClassificationResult, should_auto_confirm_classification
 from ludora.models import DiscoveryItemCandidateRecord
+from ludora.product_discovery_throttle import wait_for_discovery_delay
 
 
+MAX_CLASSIFIER_TIMEOUT_RETRIES = 3
+# Allow for CodexAPI's two one-second termination grace periods after a disconnect.
+CLASSIFIER_RETRY_DELAY_SECONDS = 2.5
 ALLOWED_CLASSIFICATIONS = {"LIKELY_BOARDGAME", "LIKELY_NON_BOARDGAME"}
 CLASSIFICATION_ALIASES = {
     "LIKELY_BOARD_GAME": "LIKELY_BOARDGAME",
@@ -36,11 +42,15 @@ class CodexApiItemClassifier:
         *,
         model: str,
         base_url: str = DEFAULT_CODEX_API_BASE_URL,
-        timeout_seconds: float = 150,
+        timeout_seconds: float = 60,
+        retry_timeouts: bool = True,
+        cancellation_token: CancellationToken | None = None,
     ) -> None:
         self.model = model
         self.base_url = base_url.rstrip("/")
         self.timeout_seconds = timeout_seconds
+        self.retry_timeouts = retry_timeouts
+        self.cancellation_token = cancellation_token
 
     def classify(self, record: DiscoveryItemCandidateRecord) -> ClassificationResult:
         payload = self._request_classification(record)
@@ -76,21 +86,36 @@ class CodexApiItemClassifier:
 
     def _request_classification(self, record: DiscoveryItemCandidateRecord) -> dict[str, object]:
         request = self._build_request(record)
+        retries_remaining = MAX_CLASSIFIER_TIMEOUT_RETRIES if self.retry_timeouts else 0
 
-        try:
-            with urlopen(request, timeout=self.timeout_seconds) as response:
-                return json.loads(response.read().decode("utf-8"))
-        except HTTPError as exc:
-            message = _read_http_error_message(exc)
-            request_id = exc.headers.get("X-Request-ID") if exc.headers is not None else None
-            correlation = f" (request_id={request_id})" if isinstance(request_id, str) and re.fullmatch(r"call_[0-9a-f]{32}", request_id) else ""
-            raise RuntimeError(f"AI item classifier request failed with HTTP {exc.code}: {message}{correlation}") from exc
-        except URLError as exc:
-            raise RuntimeError(f"AI item classifier request failed: {exc.reason}") from exc
-        except OSError as exc:
-            raise RuntimeError(f"AI item classifier request failed: {exc}") from exc
-        except json.JSONDecodeError as exc:
-            raise RuntimeError("AI item classifier returned invalid JSON response") from exc
+        while True:
+            raise_if_cancelled(self.cancellation_token)
+            try:
+                with urlopen(request, timeout=self.timeout_seconds) as response:
+                    return json.loads(response.read().decode("utf-8"))
+            except HTTPError as exc:
+                body, body_timed_out = _read_http_error_body(exc)
+                should_retry = retries_remaining > 0 and exc.code == 504 and (
+                    body_timed_out or _is_codex_timeout(body)
+                )
+                if not should_retry:
+                    message = body or exc.reason or "request failed"
+                    request_id = exc.headers.get("X-Request-ID") if exc.headers is not None else None
+                    correlation = ""
+                    if isinstance(request_id, str) and re.fullmatch(r"call_[0-9a-f]{32}", request_id):
+                        correlation = f" (request_id={request_id})"
+                    raise RuntimeError(
+                        f"AI item classifier request failed with HTTP {exc.code}: {message}{correlation}"
+                    ) from exc
+            except OSError as exc:
+                reason = exc.reason if isinstance(exc, URLError) else exc
+                if not (retries_remaining and isinstance(reason, TimeoutError)):
+                    raise RuntimeError(f"AI item classifier request failed: {reason}") from exc
+            except json.JSONDecodeError as exc:
+                raise RuntimeError("AI item classifier returned invalid JSON response") from exc
+
+            retries_remaining -= 1
+            wait_for_discovery_delay(CLASSIFIER_RETRY_DELAY_SECONDS, self.cancellation_token)
 
     def _build_request(self, record: DiscoveryItemCandidateRecord) -> Request:
         return Request(
@@ -220,9 +245,20 @@ def _extract_output_text(response_payload: dict[str, object]) -> str:
     return ""
 
 
-def _read_http_error_message(exc: HTTPError) -> str:
+def _read_http_error_body(exc: HTTPError) -> tuple[str, bool]:
     try:
-        body = exc.read().decode("utf-8").strip()
-    except OSError:
-        body = ""
-    return body or exc.reason or "request failed"
+        with exc:
+            return exc.read().decode("utf-8").strip(), False
+    except TimeoutError:
+        return "", True
+    except (OSError, HTTPException, UnicodeDecodeError):
+        return "", False
+
+
+def _is_codex_timeout(body: str) -> bool:
+    try:
+        payload = json.loads(body)
+    except json.JSONDecodeError:
+        return False
+    error = payload.get("error") if isinstance(payload, dict) else None
+    return isinstance(error, dict) and error.get("code") == "codex_timeout"
