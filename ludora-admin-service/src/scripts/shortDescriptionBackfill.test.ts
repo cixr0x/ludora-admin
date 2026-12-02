@@ -13,13 +13,26 @@ vi.mock('openai', () => ({
 }));
 
 const source = {
-  item_id: '17', title: 'Coffee Rush', source_kind: 'item_original', source_store_item_id: null,
-  source_text: 'Serve drinks quickly.', source_fingerprint: 'a'.repeat(64), priority: 0, owned_order: -25
+  title: 'Coffee Rush', source_text: 'Serve drinks quickly.'
 };
-const fallback = {
-  ...source, item_id: '19', title: 'Tokyo', source_kind: 'listed_store', source_store_item_id: '73',
-  source_text: 'Build train lines.', source_fingerprint: 'b'.repeat(64), owned_order: -10
+const item = {
+  item_id: '17', canonical_name: 'Coffee Rush', canonical_name_es: '\uFEFF\u00A0',
+  description_es: '\t', description: '\nServe drinks quickly.\u2009', short_description: ' \u2028',
+  priority: 0, owned_order: -25
 };
+const fallbackItem = {
+  ...item, item_id: '19', canonical_name: 'Tokyo', description_es: null, description: '\u202F',
+  short_description: null, owned_order: -10
+};
+const storeRows = [
+  { item_id: '19', id: '70', description: '\u3000\t' },
+  { item_id: '19', id: '73', description: '\nBuild train lines.\u00A0' },
+  { item_id: '19', id: '75', description: 'Expand the metro.' }
+];
+
+function catalogPage() {
+  return vi.fn().mockResolvedValueOnce({ rows: [item, fallbackItem] }).mockResolvedValueOnce({ rows: storeRows });
+}
 
 describe('short-description backfill', () => {
   let directory: string;
@@ -44,13 +57,28 @@ describe('short-description backfill', () => {
     return (await readFile(checkpoint, 'utf8')).trim().split('\n').slice(1).map(line => JSON.parse(line));
   }
 
-  it('defaults to one read-only inventory query and leaves the checkpoint unopened', async () => {
-    const query = vi.fn(async () => ({ rows: [{ empty_all: 3, empty_approved: 2, without_source_all: 1 }] }));
+  it('counts blank descriptions and their highest-priority usable sources without opening a checkpoint', async () => {
+    const query = vi.fn()
+      .mockResolvedValueOnce({ rows: [
+        item,
+        { ...item, item_id: '18', description_es: '\u00A0Sirve bebidas.\n' },
+        fallbackItem,
+        { ...fallbackItem, item_id: '20', priority: 1 },
+        { ...item, item_id: '21', priority: 1, short_description: '\u00A0Existing copy.\t' }
+      ] })
+      .mockResolvedValueOnce({ rows: storeRows });
     const result = await runShortDescriptionBackfill({ query }, parseBackfillArgs([]));
 
-    expect(result).toEqual({ empty_all: 3, empty_approved: 2, without_source_all: 1 });
-    expect(query).toHaveBeenCalledTimes(1);
-    expect(query.mock.calls[0]?.[0]).toMatch(/select/i);
+    expect(result).toEqual({
+      empty_all: 4, empty_approved: 3,
+      item_es_all: 1, item_es_approved: 1,
+      item_original_all: 1, item_original_approved: 1,
+      listed_store_all: 1, listed_store_approved: 1,
+      without_source_all: 1, without_source_approved: 0
+    });
+    expect(query).toHaveBeenCalledTimes(2);
+    expect(query.mock.calls.every(([sql]) => /^\s*(SELECT|WITH)\b/i.test(sql) && !/\bUPDATE\b/i.test(sql))).toBe(true);
+    expect(query.mock.calls[1]?.[1]).toEqual([['19', '20']]);
     await expect(readFile(checkpoint)).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
@@ -59,6 +87,24 @@ describe('short-description backfill', () => {
     expect(() => parseBackfillArgs(['--apply', '--limit', '5'])).toThrow(/checkpoint/i);
     expect(() => options('--preview', '--staged-only')).toThrow(/apply/i);
     expect(() => options('--preview', '--item-id', '9223372036854775808')).toThrow(/item-id/i);
+  });
+
+  it('continues the catalog scan after a full page of items with existing copy', async () => {
+    const query = vi.fn()
+      .mockImplementationOnce(async (_sql, parameters) => ({
+        rows: Array.from({ length: parameters.at(-1) }, (_, index) => ({
+          ...item, item_id: String(index + 1), short_description: 'Existing copy.'
+        }))
+      }))
+      .mockResolvedValueOnce({ rows: [{ ...item, item_id: '901', owned_order: -24 }] });
+    const generate = vi.fn(async () => 'Prepara bebidas contra reloj.');
+
+    const result = await runShortDescriptionBackfill({ query }, options('--preview', '--limit', '1'), { model, generate });
+
+    expect(result).toMatchObject({ selected: 1, generated: 1 });
+    expect(query).toHaveBeenCalledTimes(2);
+    expect(query.mock.calls[1]?.[1]).toEqual([true, null, 0, -25, String(query.mock.calls[0]?.[1].at(-1)), expect.any(Number)]);
+    expect(await entries()).toMatchObject([{ item_id: '901', status: 'ready' }]);
   });
 
   it('preserves an unrelated file passed by mistake as a checkpoint', async () => {
@@ -80,41 +126,57 @@ describe('short-description backfill', () => {
   });
 
   it('stages each validated response without writes and recovers an interrupted final JSONL record', async () => {
-    const query = vi.fn(async () => ({ rows: [source, fallback] }));
+    const query = catalogPage();
     const generate = vi.fn(async () => 'Prepara bebidas contra reloj.');
     await runShortDescriptionBackfill({ query }, options('--preview'), { model, generate });
-    expect(query).toHaveBeenCalledTimes(1);
+    expect(query).toHaveBeenCalledTimes(2);
+    expect(generate.mock.calls).toEqual([
+      [expect.objectContaining(source)],
+      [expect.objectContaining({ title: 'Tokyo', source_text: 'Build train lines.' })]
+    ]);
     expect(await entries()).toEqual([
-      expect.objectContaining({ status: 'ready', item_id: '17', source_kind: 'item_original', source_fingerprint: 'a'.repeat(64), model, prompt_version: 'short-description-backfill-v1', short_description: 'Prepara bebidas contra reloj.' }),
-      expect.objectContaining({ status: 'ready', item_id: '19', source_store_item_id: '73' })
+      expect.objectContaining({ status: 'ready', item_id: '17', source_kind: 'item_original', source_fingerprint: 'cfc0add1b37a4f4d5d8442f6fa2e1f8b6f5ee469fe829161dd6678aebc85e05b', model, prompt_version: 'short-description-backfill-v1', short_description: 'Prepara bebidas contra reloj.' }),
+      expect.objectContaining({ status: 'ready', item_id: '19', source_store_item_id: '73', source_fingerprint: '641a05db884f62386c948e0cb0886aa4ef259b802ef078015b980183b9698b0a' })
     ]);
 
     await writeFile(checkpoint, '{"item_id":', { flag: 'a' });
     generate.mockClear();
-    const resumed = await runShortDescriptionBackfill({ query }, options('--preview'), { model, generate });
+    const resumed = await runShortDescriptionBackfill({ query: catalogPage() }, options('--preview'), { model, generate });
     expect(resumed).toMatchObject({ reused: 2, generated: 0 });
     expect(generate).toHaveBeenCalledTimes(0);
     expect(await entries()).toHaveLength(2);
   });
 
   it('writes staged rows in one guarded batch and records each returned or skipped ID', async () => {
-    const previewQuery = vi.fn(async () => ({ rows: [source, fallback] }));
     const generate = vi.fn(async () => 'Prepara bebidas contra reloj.');
-    await runShortDescriptionBackfill({ query: previewQuery }, options('--preview'), { model, generate });
+    await runShortDescriptionBackfill({ query: catalogPage() }, options('--preview'), { model, generate });
     generate.mockClear();
+    const freshItem = { ...item, short_description: '\uFEFF', description: '\tServe drinks quickly.\u2029' };
+    const freshStoreRow = { ...storeRows[1], description: '\tBuild train lines.\u2009' };
     const query = vi.fn()
-      .mockResolvedValueOnce({ rows: [source, fallback] })
+      .mockResolvedValueOnce({ rows: [freshItem, fallbackItem] })
+      .mockResolvedValueOnce({ rows: [storeRows[0], freshStoreRow, storeRows[2]] })
       .mockResolvedValueOnce({ rows: [{ id: '17' }] });
 
     const result = await runShortDescriptionBackfill({ query }, options('--apply', '--staged-only'), { model, generate });
 
     expect(result).toMatchObject({ written: 1, skipped: 1, reused: 2, generated: 0 });
     expect(generate).toHaveBeenCalledTimes(0);
-    expect(query).toHaveBeenCalledTimes(2);
-    expect(query.mock.calls[1]?.[0]).toMatch(/update public\.items/i);
-    expect(JSON.parse(query.mock.calls[1]?.[1][0])).toEqual([
-      { item_id: '17', source_store_item_id: null, source_fingerprint: 'a'.repeat(64), short_description: 'Prepara bebidas contra reloj.' },
-      { item_id: '19', source_store_item_id: '73', source_fingerprint: 'b'.repeat(64), short_description: 'Prepara bebidas contra reloj.' }
+    expect(query).toHaveBeenCalledTimes(3);
+    expect(query.mock.calls[2]?.[0]).toMatch(/update public\.items/i);
+    expect(query.mock.calls[2]?.[1][1]).toBe(true);
+    expect(JSON.parse(query.mock.calls[2]?.[1][0])).toEqual([
+      {
+        item_id: '17', expected_short_description: '\uFEFF', canonical_name: 'Coffee Rush', canonical_name_es: '\uFEFF\u00A0',
+        description: '\tServe drinks quickly.\u2029', description_es: '\t', source_store_item_id: null, store_descriptions: null,
+        short_description: 'Prepara bebidas contra reloj.'
+      },
+      {
+        item_id: '19', expected_short_description: null, canonical_name: 'Tokyo', canonical_name_es: '\uFEFF\u00A0',
+        description: '\u202F', description_es: null, source_store_item_id: '73',
+        store_descriptions: { '70': '\u3000\t', '73': '\tBuild train lines.\u2009' },
+        short_description: 'Prepara bebidas contra reloj.'
+      }
     ]);
     expect(await entries()).toMatchObject([
       { status: 'ready' }, { status: 'ready' }, { status: 'written', item_id: '17' }, { status: 'skipped', item_id: '19' }
@@ -122,8 +184,7 @@ describe('short-description backfill', () => {
   });
 
   it('stages newly generated lines before ordinary apply sends the guarded update', async () => {
-    const query = vi.fn()
-      .mockResolvedValueOnce({ rows: [source, fallback] })
+    const query = catalogPage()
       .mockImplementationOnce(async () => {
         expect(await entries()).toMatchObject([{ status: 'ready' }, { status: 'ready' }]);
         return { rows: [{ id: '17' }, { id: '19' }] };
@@ -131,16 +192,16 @@ describe('short-description backfill', () => {
     const generate = vi.fn(async () => 'Prepara bebidas contra reloj.');
     const result = await runShortDescriptionBackfill({ query }, options('--apply'), { model, generate });
     expect(result).toMatchObject({ generated: 2, reused: 0, written: 2, skipped: 0 });
-    expect(query).toHaveBeenCalledTimes(2);
+    expect(query).toHaveBeenCalledTimes(3);
     expect(await entries()).toMatchObject([{ status: 'ready' }, { status: 'ready' }, { status: 'written' }, { status: 'written' }]);
   });
 
   it('keeps a reviewed line reusable if an apply scope excludes it', async () => {
     const generate = vi.fn(async () => 'Prepara bebidas contra reloj.');
     const query = vi.fn()
-      .mockResolvedValueOnce({ rows: [source] })
+      .mockResolvedValueOnce({ rows: [item] })
       .mockResolvedValueOnce({ rows: [] })
-      .mockResolvedValueOnce({ rows: [source] })
+      .mockResolvedValueOnce({ rows: [item] })
       .mockResolvedValueOnce({ rows: [{ id: '17' }] });
     await runShortDescriptionBackfill({ query }, options('--preview', '--scope', 'all'), { model, generate });
     expect(await runShortDescriptionBackfill({ query }, options('--apply', '--staged-only'), { model, generate }))
@@ -151,22 +212,23 @@ describe('short-description backfill', () => {
   });
 
   it('regenerates when the source or model changes', async () => {
-    const query = vi.fn(async () => ({ rows: [source, fallback] }));
     const generate = vi.fn(async () => 'Prepara bebidas contra reloj.');
-    await runShortDescriptionBackfill({ query }, options('--preview'), { model, generate });
+    await runShortDescriptionBackfill({ query: catalogPage() }, options('--preview'), { model, generate });
     generate.mockClear();
-    const changed = { ...source, source_fingerprint: 'c'.repeat(64) };
-    query.mockResolvedValueOnce({ rows: [changed, fallback] });
+    const changed = { ...item, canonical_name_es: ' \u00A0Café Rush ', description_es: '\uFEFFSirve bebidas.\t' };
+    const query = vi.fn()
+      .mockResolvedValueOnce({ rows: [changed, fallbackItem] })
+      .mockResolvedValueOnce({ rows: storeRows });
     await runShortDescriptionBackfill({ query }, options('--preview'), { model, generate });
-    expect(generate.mock.calls).toEqual([[changed]]);
+    expect(generate.mock.calls).toEqual([[expect.objectContaining({ title: ' \u00A0Café Rush ', source_text: 'Sirve bebidas.' })]]);
 
     generate.mockClear();
-    await runShortDescriptionBackfill({ query }, options('--preview'), { model: 'different-model', generate });
+    await runShortDescriptionBackfill({ query: catalogPage() }, options('--preview'), { model: 'different-model', generate });
     expect(generate).toHaveBeenCalledTimes(2);
   });
 
   it('stages validation errors and halts immediately on CodexAPI transport errors', async () => {
-    const query = vi.fn(async () => ({ rows: [source, fallback] }));
+    const query = catalogPage();
     const generate = createShortDescriptionBackfillClient({ baseURL: 'http://127.0.0.1:3001/v1' }, model);
     createResponse.mockResolvedValueOnce({ output_text: '{"short_description":"Broken\nline"}' });
     createResponse.mockRejectedValueOnce(new Error('Transport unavailable'));
@@ -174,7 +236,7 @@ describe('short-description backfill', () => {
     await expect(runShortDescriptionBackfill({ query }, options('--apply'), { model, generate }))
       .rejects.toThrow(/CodexAPI/i);
 
-    expect(query).toHaveBeenCalledTimes(1);
+    expect(query).toHaveBeenCalledTimes(2);
     expect(await entries()).toMatchObject([
       { status: 'failed', item_id: '17', error: 'invalid_response' },
       { status: 'failed', item_id: '19', error: 'codexapi_request' }

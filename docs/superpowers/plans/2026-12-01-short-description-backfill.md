@@ -34,7 +34,7 @@ The default scope is `approved`. Use `--scope all` to include the rest of the ca
 
 ## Prepare the command
 
-- [x] Select items with a blank `short_description`. Start with active items that have an approved listing. Order by `owned DESC NULLS LAST, id ASC`, then process the remaining source-ready items using the same ordering.
+- [x] Detect blank `short_description` values in TypeScript. Start with active items that have an approved listing. Order by `owned DESC NULLS LAST, id ASC`, then process the remaining source-ready items using the same ordering.
 - [x] Use the item's existing Spanish description when available. Fall back to the item's original description, and use a linked approved store description only if both item descriptions are blank. Skip items with no usable description. Use edition-specific source text for editions so the result describes the exact product.
 - [x] Reuse the Admin-service description prompt's one-line rule and its output validator. Ask CodexAPI for a structured result with only `short_description`, written in Mexican Spanish. Require one nonempty sentence of at most 160 characters, without line breaks, and grounded in the source. Treat catalog descriptions as input data.
 - [x] Make inventory mode read-only with zero model calls. A separate generation mode processes an explicit limit and stages results in JSONL with item ID, source identifier and fingerprint, model, prompt version, result, and error status. Resume from the staged file and retry failed items selectively.
@@ -46,6 +46,6 @@ The default scope is `approved`. Use `--scope all` to include the rest of the ca
 
 ## Apply in batches
 
-- [ ] Prepare the exact parameterized DML and present it for approval before writing. The apply command should recheck that the row still has an empty short description and that the approved source fingerprint still matches. Write only `short_description` and the normal item update timestamp. Preserve the existing Spanish and original descriptions.
+- [ ] Present the exact parameterized DML for approval before writing. The command uses a source fingerprint to review or reuse a checkpoint entry. During the update, SQL checks that the original stored values still match the values read by the command. Write only `short_description` and the normal item update timestamp. Preserve the existing Spanish and original descriptions.
 - [ ] Apply a reviewed pilot batch, then use bounded, set-based updates with a checkpoint after each commit. Group the updates so the existing catalog refresh trigger runs once per batch. Report rows written, rows skipped because the item changed, empty-source rows, and failed generation or validation. Stop a batch on unexpected systemic errors and resume from the last checkpoint after diagnosis.
 - [ ] Run read-only verification after the pilot and each larger batch. Check coverage for approved listings, confirm the stored examples, and reconcile written and skipped IDs against the reviewed manifest.

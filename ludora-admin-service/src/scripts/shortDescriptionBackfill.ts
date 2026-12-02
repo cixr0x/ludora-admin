@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { parseArgs } from 'node:util';
 
@@ -15,6 +16,7 @@ import {
 } from './shortDescriptionBackfillCheckpoint.js';
 
 const UPDATE_FILE = new URL('../../../database/patches/20261201_001_backfill_item_short_descriptions.sql', import.meta.url);
+const CATALOG_PAGE_SIZE = 250;
 const MAX_CONSECUTIVE_INVALID_RESPONSES = 3;
 
 export type BackfillOptions = { mode: 'help' } | { mode: 'inventory' } | {
@@ -81,71 +83,108 @@ function positiveInteger(value: string | undefined, flag: string, max = Number.M
   return number;
 }
 
-// These source rules must match the guarded update, including stored title bytes and trimming.
-const SOURCES = String.raw`
-WITH whitespace AS (
-    SELECT U&'\0009\000A\000B\000C\000D\0020\00A0\1680\2000\2001\2002\2003\2004\2005\2006\2007\2008\2009\200A\2028\2029\202F\205F\3000\FEFF' AS characters
-), sources AS (
-    SELECT item.id AS item_id,
-           CASE WHEN nullif(btrim(item.canonical_name_es, whitespace.characters), '') IS NOT NULL
-                THEN item.canonical_name_es ELSE item.canonical_name END AS title,
+const CATALOG_PAGE = `
+WITH catalog AS (
+    SELECT item.id, item.canonical_name, item.canonical_name_es,
+           item.description, item.description_es, item.short_description,
            CASE WHEN active.has_approved_listing THEN 0 ELSE 1 END AS priority,
-           coalesce(-item.owned, 1) AS owned_order,
-           CASE WHEN fields.item_es IS NOT NULL THEN 'item_es'
-                WHEN fields.item_original IS NOT NULL THEN 'item_original'
-                WHEN fallback.id IS NOT NULL THEN 'listed_store' END AS source_kind,
-           fallback.id::text AS source_store_item_id,
-           coalesce(fields.item_es, fields.item_original, fallback.description) AS source_text
+           coalesce(-item.owned, 1) AS owned_order
     FROM public.items AS item
-    CROSS JOIN whitespace
     LEFT JOIN public.active_item AS active ON active.id = item.id
-    CROSS JOIN LATERAL (
-        SELECT nullif(btrim(item.description_es, whitespace.characters), '') AS item_es,
-               nullif(btrim(item.description, whitespace.characters), '') AS item_original
-    ) AS fields
-    LEFT JOIN LATERAL (
-        SELECT store_item.id, nullif(btrim(store_item.description, whitespace.characters), '') AS description
-        FROM public.store_items AS store_item
-        WHERE fields.item_es IS NULL AND fields.item_original IS NULL
-          AND store_item.item_id = item.id
-          AND store_item.listing_status = 'LISTED'
-          AND nullif(btrim(store_item.description, whitespace.characters), '') IS NOT NULL
-        ORDER BY store_item.id
-        LIMIT 1
-    ) AS fallback ON true
-    WHERE nullif(btrim(item.short_description, whitespace.characters), '') IS NULL
-          CANDIDATE_FILTER
-)`;
-
-const INVENTORY = SOURCES.replace('CANDIDATE_FILTER', '') + `
-SELECT count(*)::int AS empty_all,
-       count(*) FILTER (WHERE priority = 0)::int AS empty_approved,
-       count(*) FILTER (WHERE source_kind = 'item_es')::int AS item_es_all,
-       count(*) FILTER (WHERE priority = 0 AND source_kind = 'item_es')::int AS item_es_approved,
-       count(*) FILTER (WHERE source_kind = 'item_original')::int AS item_original_all,
-       count(*) FILTER (WHERE priority = 0 AND source_kind = 'item_original')::int AS item_original_approved,
-       count(*) FILTER (WHERE source_kind = 'listed_store')::int AS listed_store_all,
-       count(*) FILTER (WHERE priority = 0 AND source_kind = 'listed_store')::int AS listed_store_approved,
-       count(*) FILTER (WHERE source_kind IS NULL)::int AS without_source_all,
-       count(*) FILTER (WHERE priority = 0 AND source_kind IS NULL)::int AS without_source_approved
-FROM sources`;
-
-const CANDIDATES = SOURCES.replace('CANDIDATE_FILTER', `
-    AND (NOT $1::boolean OR active.has_approved_listing)
-    AND ($2::bigint[] IS NULL OR item.id = ANY($2::bigint[]))`) + `
-SELECT item_id::text AS item_id, title, source_kind, source_store_item_id, source_text, priority, owned_order,
-       encode(sha256(convert_to(jsonb_build_array(title, source_kind, source_store_item_id, source_text)::text, 'UTF8')), 'hex') AS source_fingerprint
-FROM sources
-WHERE source_kind IS NOT NULL
-  AND ($5::bigint IS NULL OR (priority, owned_order, item_id) > ($3::int, $4::int, $5::bigint))
-ORDER BY priority, owned_order, sources.item_id
+    WHERE (NOT $1::boolean OR active.has_approved_listing)
+      AND ($2::bigint[] IS NULL OR item.id = ANY($2::bigint[]))
+)
+SELECT id::text AS item_id, canonical_name, canonical_name_es,
+       description, description_es, short_description, priority, owned_order
+FROM catalog
+WHERE $5::bigint IS NULL OR (priority, owned_order, id) > ($3::int, $4::int, $5::bigint)
+ORDER BY priority, owned_order, catalog.id
 LIMIT $6`;
 
-type Candidate = Omit<CheckpointSource, 'model' | 'prompt_version'> & {
-  source_text: string;
+const STORE_DESCRIPTIONS = `
+SELECT item_id::text, id::text, description
+FROM public.store_items
+WHERE item_id = ANY($1::bigint[]) AND listing_status = 'LISTED' AND description IS NOT NULL
+ORDER BY store_items.item_id, store_items.id`;
+
+type ItemRow = {
+  item_id: string;
+  canonical_name: string;
+  canonical_name_es: string;
+  description: string | null;
+  description_es: string | null;
+  short_description: string | null;
   priority: number;
   owned_order: number;
 };
+
+type StoreRow = { item_id: string; id: string; description: string };
+type StoreSource = { kind: 'listed_store'; text: string; storeItemId: string; storeDescriptions: Record<string, string> };
+type DescriptionSource = { kind: 'item_es' | 'item_original'; text: string } | StoreSource;
+
+function itemDescription(item: ItemRow): DescriptionSource | undefined {
+  const spanish = item.description_es?.trim();
+  if (spanish) return { kind: 'item_es', text: spanish };
+  const original = item.description?.trim();
+  if (original) return { kind: 'item_original', text: original };
+}
+
+async function* scanBlankItems(database: Database, approved = false, itemIds: string[] | null = null) {
+  const seen = new Set<string>();
+  let cursor: ItemRow | undefined;
+  while (true) {
+    const result = await database.query(CATALOG_PAGE, [
+      approved, itemIds, cursor?.priority ?? null, cursor?.owned_order ?? null, cursor?.item_id ?? null, CATALOG_PAGE_SIZE
+    ]);
+    const rows = result.rows as ItemRow[];
+    const items = rows.filter(item => !seen.has(item.item_id) && !item.short_description?.trim())
+      .map(item => ({ item, source: itemDescription(item) }));
+    const fallbackIds = items.filter(({ source }) => !source).map(({ item }) => item.item_id);
+    const storeSources = new Map<string, StoreSource>();
+    if (fallbackIds.length) {
+      const { rows: storeRows } = await database.query(STORE_DESCRIPTIONS, [fallbackIds]) as { rows: StoreRow[] };
+      const descriptions = new Map<string, Record<string, string>>();
+      for (const row of storeRows) {
+        if (storeSources.has(row.item_id)) continue;
+        const prefix = descriptions.get(row.item_id) ?? {};
+        prefix[row.id] = row.description;
+        descriptions.set(row.item_id, prefix);
+        const text = row.description.trim();
+        if (text) {
+          storeSources.set(row.item_id, { kind: 'listed_store', text, storeItemId: row.id, storeDescriptions: prefix });
+        }
+      }
+    }
+    for (const { item, source } of items) {
+      seen.add(item.item_id);
+      yield { item, source: source ?? storeSources.get(item.item_id) };
+    }
+    if (rows.length < CATALOG_PAGE_SIZE) return;
+    cursor = rows.at(-1);
+  }
+}
+
+async function inventory(database: Database) {
+  const counts = {
+    empty_all: 0, empty_approved: 0,
+    item_es_all: 0, item_es_approved: 0,
+    item_original_all: 0, item_original_approved: 0,
+    listed_store_all: 0, listed_store_approved: 0,
+    without_source_all: 0, without_source_approved: 0
+  };
+  for await (const { item, source } of scanBlankItems(database)) {
+    const kind = source?.kind ?? 'without_source';
+    counts.empty_all++;
+    counts[`${kind}_all`]++;
+    if (item.priority === 0) {
+      counts.empty_approved++;
+      counts[`${kind}_approved`]++;
+    }
+  }
+  return counts;
+}
+
+type Candidate = Omit<CheckpointSource, 'model' | 'prompt_version'> & { source_text: string };
 
 type BackfillDependencies = {
   model: string;
@@ -161,115 +200,131 @@ function isReviewed(entry: CheckpointEntry | undefined): entry is ReviewedEntry 
 
 export async function runShortDescriptionBackfill(database: Database, options: BackfillOptions, generator?: BackfillDependencies) {
   if (options.mode === 'help') throw new Error('Specify inventory, preview, or apply');
-  if (options.mode === 'inventory') {
-    const { rows } = await database.query(INVENTORY);
-    return rows[0] as Record<string, number>;
-  }
+  if (options.mode === 'inventory') return inventory(database);
   if (!generator) throw new Error('A configured CodexAPI client is required for preview or apply');
 
+  const client = generator;
+  const { retryFailed, stagedOnly } = options;
   const update = options.mode === 'apply' ? await readFile(UPDATE_FILE, 'utf8') : undefined;
-  const checkpoint = await openBackfillCheckpoint(options.checkpoint, options.stagedOnly);
+  const checkpoint = await openBackfillCheckpoint(options.checkpoint, stagedOnly);
   const totals = { selected: 0, generated: 0, reused: 0, failed: 0, previouslyFailed: 0, written: 0, skipped: 0 };
+  const ready: { entry: ReviewedEntry; item: ItemRow; storeSource?: StoreSource }[] = [];
   const approved = options.scope === 'approved';
   const promptVersion = SHORT_DESCRIPTION_BACKFILL_PROMPT_VERSION;
-  const matchesGenerator = (entry: CheckpointEntry) => entry.model === generator.model && entry.prompt_version === promptVersion;
+  const matchesGenerator = (entry: CheckpointEntry) => entry.model === client.model && entry.prompt_version === promptVersion;
   const requestedIds = new Set(options.itemIds);
   const reviewed = new Map<string, ReviewedEntry>();
-  if (options.stagedOnly) {
+  if (stagedOnly) {
     for (const [id, entry] of checkpoint.records) {
       if (isReviewed(entry) && matchesGenerator(entry) && (!requestedIds.size || requestedIds.has(id))) {
         reviewed.set(id, entry);
       }
     }
   }
-  const itemIds = options.stagedOnly ? [...reviewed.keys()] : options.itemIds.length ? options.itemIds : null;
-  let cursor: Candidate | undefined;
+  const itemIds = stagedOnly ? [...reviewed.keys()] : options.itemIds.length ? options.itemIds : null;
   let consecutiveInvalid = 0;
 
   async function record(entries: CheckpointEntry[]): Promise<void> {
     await checkpoint.append(entries);
-    entries.forEach(entry => generator?.onEntry?.(entry));
+    entries.forEach(entry => client.onEntry?.(entry));
+  }
+
+  async function applyBatch() {
+    if (!update || !ready.length) return;
+    const payload = ready.map(({ entry, item, storeSource }) => ({
+      item_id: item.item_id,
+      expected_short_description: item.short_description,
+      canonical_name: item.canonical_name,
+      canonical_name_es: item.canonical_name_es,
+      description: item.description,
+      description_es: item.description_es,
+      source_store_item_id: storeSource?.storeItemId ?? null,
+      store_descriptions: storeSource?.storeDescriptions ?? null,
+      short_description: entry.short_description
+    }));
+    const result = await database.query(update, [JSON.stringify(payload), approved]);
+    const written = new Set((result.rows as { id: string }[]).map(row => row.id));
+    totals.written += written.size;
+    totals.skipped += ready.length - written.size;
+    await record(ready.map(({ entry }) => written.has(entry.item_id)
+      ? { ...entry, status: 'written' }
+      : { ...entry, status: 'skipped', reason: 'guard_mismatch' }));
+    ready.length = 0;
+  }
+
+  async function stage(item: ItemRow, description: DescriptionSource) {
+    const { item_id } = item;
+    const title = item.canonical_name_es?.trim() ? item.canonical_name_es : item.canonical_name;
+    const source_kind = description.kind;
+    const storeSource = description.kind === 'listed_store' ? description : undefined;
+    const source_store_item_id = storeSource?.storeItemId ?? null;
+    const source_text = description.text;
+    // Retain PostgreSQL's JSONB array spacing so existing checkpoints still match.
+    const input = [title, source_kind, source_store_item_id, source_text].map(value => JSON.stringify(value)).join(', ');
+    const source_fingerprint = createHash('sha256').update(`[${input}]`).digest('hex');
+    const source = { item_id, title, source_kind, source_store_item_id, source_fingerprint,
+      model: client.model, prompt_version: promptVersion };
+    const prior = checkpoint.records.get(item_id);
+    const matches = prior && matchesGenerator(prior) && prior.source_fingerprint === source_fingerprint
+      && prior.source_kind === source_kind && prior.source_store_item_id === source_store_item_id && prior.title === title;
+    reviewed.delete(item_id);
+
+    if (matches && prior.status === 'failed' && !retryFailed) {
+      totals.previouslyFailed++;
+      return;
+    }
+
+    totals.selected++;
+    if (matches && isReviewed(prior)) {
+      totals.reused++;
+      if (update) ready.push({ entry: prior, item, storeSource });
+      if (options.mode === 'preview') client.onEntry?.({ ...prior, status: 'ready' });
+      return;
+    }
+    if (stagedOnly && isReviewed(prior)) {
+      totals.skipped++;
+      await record([{ ...prior, status: 'skipped', reason: 'source_changed' }]);
+      return;
+    }
+
+    let line: string | undefined;
+    const started = Date.now();
+    try {
+      line = normalizeBackfillShortDescription(await client.generate({
+        item_id, title, source_kind, source_store_item_id, source_fingerprint, source_text
+      }));
+      if (!line) throw new ShortDescriptionGenerationError('invalid_response');
+    } catch (error) {
+      totals.failed++;
+      const code = error instanceof ShortDescriptionGenerationError ? error.code : 'codexapi_request';
+      await record([{ ...source, status: 'failed', error: code, duration_ms: Date.now() - started }]);
+      if (code === 'codexapi_request') throw error;
+      if (++consecutiveInvalid === MAX_CONSECUTIVE_INVALID_RESPONSES) {
+        throw new Error(`CodexAPI returned ${consecutiveInvalid} consecutive invalid short descriptions`);
+      }
+      return;
+    }
+    consecutiveInvalid = 0;
+    const entry = { ...source, status: 'ready' as const, short_description: line, duration_ms: Date.now() - started };
+    await record([entry]);
+    totals.generated++;
+    if (update) ready.push({ entry, item, storeSource });
   }
 
   try {
     if (itemIds?.length === 0) return totals;
-    while (totals.selected < options.limit) {
-      const limit = Math.min(options.limit - totals.selected, options.batchSize);
-      const { rows } = await database.query(CANDIDATES, [
-        approved, itemIds, cursor?.priority ?? null, cursor?.owned_order ?? null, cursor?.item_id ?? null, limit
-      ]);
-      const candidates = rows as Candidate[];
-      const ready: ReviewedEntry[] = [];
-      for (const candidate of candidates) {
-        const { item_id, title, source_kind, source_store_item_id, source_fingerprint } = candidate;
-        const source = { item_id, title, source_kind, source_store_item_id, source_fingerprint,
-          model: generator.model, prompt_version: promptVersion };
-        const prior = checkpoint.records.get(item_id);
-        const matches = prior && matchesGenerator(prior) && prior.source_fingerprint === source_fingerprint
-          && prior.source_kind === source_kind && prior.source_store_item_id === source_store_item_id && prior.title === title;
-        reviewed.delete(item_id);
-
-        if (matches && prior.status === 'failed' && !options.retryFailed) {
-          totals.previouslyFailed++;
-          continue;
-        }
-
-        totals.selected++;
-        if (matches && isReviewed(prior)) {
-          totals.reused++;
-          ready.push(prior);
-          if (options.mode === 'preview') generator.onEntry?.({ ...prior, status: 'ready' });
-          continue;
-        }
-        if (options.stagedOnly && isReviewed(prior)) {
-          totals.skipped++;
-          await record([{ ...prior, status: 'skipped', reason: 'source_changed' }]);
-          continue;
-        }
-
-        let line: string | undefined;
-        const started = Date.now();
-        try {
-          line = normalizeBackfillShortDescription(await generator.generate(candidate));
-          if (!line) throw new ShortDescriptionGenerationError('invalid_response');
-        } catch (error) {
-          totals.failed++;
-          const code = error instanceof ShortDescriptionGenerationError ? error.code : 'codexapi_request';
-          await record([{ ...source, status: 'failed', error: code, duration_ms: Date.now() - started }]);
-          if (code === 'codexapi_request') throw error;
-          if (++consecutiveInvalid === MAX_CONSECUTIVE_INVALID_RESPONSES) {
-            throw new Error(`CodexAPI returned ${consecutiveInvalid} consecutive invalid short descriptions`);
-          }
-          continue;
-        }
-        consecutiveInvalid = 0;
-        const entry = { ...source, status: 'ready' as const, short_description: line, duration_ms: Date.now() - started };
-        await record([entry]);
-        totals.generated++;
-        ready.push(entry);
-      }
-
-      if (update && ready.length) {
-        const payload = ready.map(({ item_id, source_store_item_id, source_fingerprint, short_description }) =>
-          ({ item_id, source_store_item_id, source_fingerprint, short_description }));
-        const result = await database.query(update, [JSON.stringify(payload), approved]);
-        const written = new Set((result.rows as { id: string }[]).map(row => row.id));
-        totals.written += written.size;
-        totals.skipped += ready.length - written.size;
-        await record(ready.map(entry => written.has(entry.item_id)
-          ? { ...entry, status: 'written' }
-          : { ...entry, status: 'skipped', reason: 'guard_mismatch' }));
-      }
-
-      if (candidates.length < limit) {
-        const missing = [...reviewed.values()].slice(0, options.limit - totals.selected);
-        totals.selected += missing.length;
-        totals.skipped += missing.length;
-        await record(missing.map(entry => ({ ...entry, status: 'skipped', reason: 'no_longer_eligible' })));
-        break;
-      }
-      cursor = candidates.at(-1);
+    for await (const { item, source } of scanBlankItems(database, approved, itemIds)) {
+      if (!source) continue;
+      await stage(item, source);
+      if (ready.length && totals.selected % options.batchSize === 0) await applyBatch();
+      if (totals.selected >= options.limit) break;
     }
+    await applyBatch();
+
+    const missing = [...reviewed.values()].slice(0, options.limit - totals.selected);
+    totals.selected += missing.length;
+    totals.skipped += missing.length;
+    if (missing.length) await record(missing.map(entry => ({ ...entry, status: 'skipped', reason: 'no_longer_eligible' })));
     return totals;
   } finally {
     await checkpoint.close();

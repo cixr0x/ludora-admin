@@ -12,7 +12,7 @@ const help = `Usage: npm run backfill:short-descriptions -- [--inventory | --pre
 --limit N          Maximum number of items processed. Required with preview/apply.
 --checkpoint PATH  JSONL file for staging and resumption. Required with preview/apply.
 --scope SCOPE      approved (default) or all. Approved items sort first in both scopes.
---batch-size N     Maximum candidate and update batch size (default 25, maximum 100).
+--batch-size N     Maximum number of items per write batch (default 25, maximum 100).
 --staged-only      Apply previously reviewed matching checkpoint entries only.
 --item-id ID       Restrict processing to this catalog item. Repeat as needed.
 --retry-failed     Retry checkpointed generation failures for matching sources.
