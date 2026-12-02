@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "backfill:bgg-things": "tsx src/scripts/backfillBggThingCache.ts",
+    "backfill:short-descriptions": "tsx src/scripts/backfillShortDescriptions.ts",
     "optimize:external-covers": "tsx src/scripts/optimizeExternalCoverImages.ts",
     "prepare:catalog-image-hashes": "tsx src/scripts/prepareCatalogImageHashes.ts",
     "repair:bgg-relationships": "tsx src/scripts/repairBggRelationshipsFromCache.ts",

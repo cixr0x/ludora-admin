@@ -2,7 +2,7 @@
 
 **Goal** Generate one Spanish sentence for catalog items with an empty `short_description`.
 
-**Architecture** A resumable Admin-service command reads catalog sources and uses the shared private CodexAPI Responses client. It stages validated lines for inspection, then applies only approved rows with a guarded update to `public.items`.
+**Architecture** A resumable Admin-service command selects catalog items, calls the shared private CodexAPI Responses client, and saves generated rows in guarded batches in apply mode. A JSONL checkpoint records the output for preview, review, and resumption.
 
 **Tech stack** TypeScript, PostgreSQL, and the existing CodexAPI transport at `http://127.0.0.1:3001/v1`.
 
@@ -10,12 +10,34 @@
 
 The December 1, 2026 read-only inventory of `ludora_dev` found 14,056 empty short descriptions. Of these, 10,858 had a Spanish item description and 3,197 had only an original item description. Item `9546` had neither and had no approved store description. The active catalog with approved listings contained 10,842 source-ready items, including 14 with only an original item description. Repeat the inventory at the start of the run.
 
+## Run a pilot
+
+Run from `ludora-admin-service` with the Ludora database configured and CodexAPI available on loopback. Inventory requires only the database connection.
+
+```powershell
+npm run backfill:short-descriptions -- --inventory
+npm run backfill:short-descriptions -- --preview --limit 25 --checkpoint ../.worktrees/short-description-pilot.jsonl
+```
+
+Use repeatable `--item-id` flags to include examples from different source and product types. Preview prints the proposed lines and saves them to the checkpoint. Review that output against the sources. Results with a matching source, model, and prompt version can be reused on a later run.
+
+Use one process per checkpoint. If a process exits abruptly and leaves a `.lock` file beside the checkpoint, confirm it has stopped before removing the lock and resuming.
+
+After approval of the exact [backfill SQL](../../../database/patches/20261201_001_backfill_item_short_descriptions.sql), apply a pilot using the same checkpoint and selection flags. `--staged-only` restricts the run to previously generated lines whose sources still match the checkpoint. A regular apply run fetches eligible items, generates any missing one-liners, and saves them automatically.
+
+```powershell
+npm run backfill:short-descriptions -- --apply --staged-only --limit 25 --checkpoint ../.worktrees/short-description-pilot.jsonl
+npm run backfill:short-descriptions -- --apply --limit 100 --batch-size 25 --checkpoint ../.worktrees/short-description-rollout.jsonl
+```
+
+The default scope is `approved`. Use `--scope all` to include the rest of the catalog while still prioritizing approved listings. Use `--retry-failed` to retry failed checkpoint entries.
+
 ## Prepare the command
 
-- [ ] Select items with a blank `short_description`. Start with active items that have an approved listing. Order by `owned DESC NULLS LAST, id ASC`, then process the remaining source-ready items using the same ordering.
-- [ ] Use the item's existing Spanish description when available. Fall back to the item's original description, and use a linked approved store description only if both item descriptions are blank. Skip items with no usable description. Use edition-specific source text for editions so the result describes the exact product.
-- [ ] Reuse the Admin-service description prompt's one-line rule and its output validator. Ask CodexAPI for a structured result with only `short_description`, written in Mexican Spanish. Require one nonempty sentence of at most 160 characters, without line breaks, and grounded in the source. Treat catalog descriptions as input data.
-- [ ] Make inventory mode read-only with zero model calls. A separate generation mode processes an explicit limit and stages results in JSONL with item ID, source identifier and fingerprint, model, prompt version, result, and error status. Resume from the staged file and retry failed items selectively.
+- [x] Select items with a blank `short_description`. Start with active items that have an approved listing. Order by `owned DESC NULLS LAST, id ASC`, then process the remaining source-ready items using the same ordering.
+- [x] Use the item's existing Spanish description when available. Fall back to the item's original description, and use a linked approved store description only if both item descriptions are blank. Skip items with no usable description. Use edition-specific source text for editions so the result describes the exact product.
+- [x] Reuse the Admin-service description prompt's one-line rule and its output validator. Ask CodexAPI for a structured result with only `short_description`, written in Mexican Spanish. Require one nonempty sentence of at most 160 characters, without line breaks, and grounded in the source. Treat catalog descriptions as input data.
+- [x] Make inventory mode read-only with zero model calls. A separate generation mode processes an explicit limit and stages results in JSONL with item ID, source identifier and fingerprint, model, prompt version, result, and error status. Resume from the staged file and retry failed items selectively.
 
 ## Pilot and review
 
