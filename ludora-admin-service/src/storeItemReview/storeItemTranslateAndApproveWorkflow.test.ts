@@ -6,6 +6,7 @@ import { createStoreItemTranslateAndApproveWorkflow } from './storeItemTranslate
 
 const generatedDescription: DescriptionGenerationResult = {
   descriptionEs: 'Completa pedidos antes de que los clientes pierdan la paciencia.',
+  shortDescription: 'Prepara pedidos en una cafetería.',
   metadata: {},
   model: 'test-model',
   promptVersion: 'test-prompt'
@@ -58,10 +59,13 @@ describe('store item translate-and-approve workflow', () => {
     await vi.waitFor(() => expect(queries).toHaveLength(2));
     const mutation = queries[1];
     const normalizedSql = mutation.sql.replace(/\s+/g, ' ').trim().toLowerCase();
-    expect(normalizedSql).toContain('update items set description_es = $1');
+    expect(normalizedSql).toContain("select id from store_items where id = $3 and item_id = $2 and listing_status = 'pending' for update");
+    expect(normalizedSql).toContain("description_es = case when description_es is null or description_es ~ '^[[:space:]]*$' then $1 else description_es end");
+    expect(normalizedSql).toContain("short_description = case when short_description is null or short_description ~ '^[[:space:]]*$' then $4 else short_description end");
+    expect(normalizedSql).toContain('where items.id = $2 and exists (select 1 from eligible_candidate)');
     expect(normalizedSql).toContain("update store_items si set listing_status = 'listed'");
     expect(normalizedSql).toContain("and si.listing_status = 'pending'");
-    expect(mutation.params).toEqual([generatedDescription.descriptionEs, 77, 920]);
+    expect(mutation.params).toEqual([generatedDescription.descriptionEs, 77, 920, generatedDescription.shortDescription]);
   });
 
   it('leaves the store item pending when description generation fails', async () => {

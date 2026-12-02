@@ -109,11 +109,22 @@ async function translateAndApprove(
 
   const result = await database.query(
     `
-    with updated_item as (
+    with eligible_candidate as (
+      select id from store_items
+      where id = $3 and item_id = $2 and listing_status = 'PENDING'
+      for update
+    ), updated_item as (
       update items
-      set description_es = $1,
+      set description_es = case
+            when description_es is null or description_es ~ '^[[:space:]]*$' then $1
+            else description_es
+          end,
+          short_description = case
+            when short_description is null or short_description ~ '^[[:space:]]*$' then $4
+            else short_description
+          end,
           updated_at = now()
-      where id = $2
+      where items.id = $2 and exists (select 1 from eligible_candidate)
       returning id
     )
     update store_items si
@@ -125,7 +136,7 @@ async function translateAndApprove(
       and si.listing_status = 'PENDING'
     returning si.id
     `,
-    [descriptionEs, source.item_id, candidateId]
+    [descriptionEs, source.item_id, candidateId, generated.shortDescription]
   );
 
   if (!result.rows[0]) {

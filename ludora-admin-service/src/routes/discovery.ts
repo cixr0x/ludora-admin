@@ -4,6 +4,11 @@ import type { BggItemImporter } from '../bgg/bggItemImporter.js';
 import { parseBggThingResponse } from '../bgg/bggParser.js';
 import { BGG_CACHE_REQUEST_TYPES } from '../bgg/bggTypes.js';
 import type { Database } from '../db.js';
+import {
+  INVALID_SHORT_DESCRIPTION_CHARACTERS,
+  MAX_GENERATED_SHORT_DESCRIPTION_LENGTH,
+  normalizeGeneratedShortDescription
+} from '../descriptionGeneration/descriptionGenerationService.js';
 import { prepareCatalogImageHash, type CatalogImageHasher } from '../catalogImageHash.js';
 import type { ItemMatchingService, ManualAiItemMatchResult } from '../itemMatching/itemMatchingService.js';
 import {
@@ -121,6 +126,7 @@ type ItemInput = {
   complexity: number | null;
   description: string;
   description_es: string;
+  generated_short_description?: string;
   image_url: string;
   image_url_es: string;
   item_type: string;
@@ -1612,7 +1618,11 @@ export function createDiscoveryRouter(
               year_published = $9,
               description = $10,
               description_es = $11,
-              short_description = case when $26 then $27 else short_description end,
+              short_description = case
+                when $26 then $27
+                when $28::text is not null and (short_description is null or short_description ~ '^[[:space:]]*$') then $28
+                else short_description
+              end,
               min_players = $12,
               max_players = $13,
               min_minutes = $14,
@@ -1638,7 +1648,7 @@ export function createDiscoveryRouter(
         ${bggThingMetadataJoin('updated_item')}
         `,
         [...itemParams(input), request.params.id, imageHash, spanishImageHash,
-          input.short_description !== undefined, input.short_description ?? null]
+          input.short_description !== undefined, input.short_description ?? null, input.generated_short_description ?? null]
       );
 
       if (!result.rows[0]) {
@@ -2448,7 +2458,7 @@ export function createDiscoveryRouter(
           returning
             i.id, i.canonical_name, i.normalized_name, i.canonical_name_es, i.normalized_name_es,
             i.item_type, i.is_accessory, i.is_rpg, i.parent_item_id, i.bgg_id, i.bgg_url, i.is_version, i.version_of, i.bgg_last_sync_at,
-            i.year_published, i.rating, i.weight, i.description, i.description_es,
+            i.year_published, i.rating, i.weight, i.description, i.description_es, i.short_description,
             i.min_players, i.max_players, i.min_minutes, i.max_minutes, i.complexity,
             i.min_age, i.image_url, i.image_url_es, i.status, i.created_at, i.updated_at
         )
@@ -3106,8 +3116,12 @@ function parseItemInput(body: unknown): ItemInput {
   const normalizedNameEs = stringField(value, 'normalized_name_es') || normalizeItemName(canonicalNameEs);
   const shortDescription = value.short_description;
   if (shortDescription !== undefined && shortDescription !== null &&
-      (typeof shortDescription !== 'string' || /[\r\n\u2028\u2029]/.test(shortDescription))) {
+      (typeof shortDescription !== 'string' || INVALID_SHORT_DESCRIPTION_CHARACTERS.test(shortDescription))) {
     throw httpError(400, 'short_description must be a single line of text or null');
+  }
+  const generatedShortDescription = normalizeGeneratedShortDescription(value.generated_short_description);
+  if (value.generated_short_description !== undefined && generatedShortDescription === undefined) {
+    throw httpError(400, `generated_short_description must contain 1 to ${MAX_GENERATED_SHORT_DESCRIPTION_LENGTH} characters on one line`);
   }
   const input: ItemInput = {
     bgg_id: nullableIntegerField(value, 'bgg_id'),
@@ -3117,6 +3131,7 @@ function parseItemInput(body: unknown): ItemInput {
     complexity: nullableNumberField(value, 'complexity'),
     description: stringField(value, 'description'),
     description_es: stringField(value, 'description_es'),
+    generated_short_description: generatedShortDescription,
     image_url: stringField(value, 'image_url'),
     image_url_es: stringField(value, 'image_url_es'),
     item_type: stringField(value, 'item_type') || 'base_game',

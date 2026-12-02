@@ -1836,9 +1836,11 @@ function ItemCandidateForm({
         description_1: itemDescription,
         description_2: storeItemDescription
       });
+      const { short_description: _shortDescription, ...itemFields } = linkedItemPreview;
       const savedItem = await adminApi.updateItem(linkedItemId, {
-        ...linkedItemPreview,
-        description_es: generated.description_es
+        ...itemFields,
+        description_es: generated.description_es,
+        generated_short_description: generated.short_description
       });
       setLinkedItemPreview(savedItem);
       onLinkedItemUpdated();

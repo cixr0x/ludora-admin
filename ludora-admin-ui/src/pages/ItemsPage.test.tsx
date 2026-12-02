@@ -352,6 +352,7 @@ describe('ItemsPage', () => {
   it('regenerates and saves a Spanish description from item details', async () => {
     const user = userEvent.setup();
     const generatedDescription = 'Sirve pedidos de cafe antes de que se acabe el tiempo.';
+    const generatedShortDescription = 'Prepara cafés contra reloj.';
     const item = {
       bgg_id: 377061,
       bgg_url: 'https://boardgamegeek.com/boardgame/377061/coffee-rush',
@@ -363,6 +364,7 @@ describe('ItemsPage', () => {
       image_url: 'https://cf.geekdo-images.com/coffee.jpg',
       item_type: 'base_game',
       normalized_name: 'coffee rush',
+      short_description: null,
       status: 'active'
     };
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
@@ -394,6 +396,7 @@ describe('ItemsPage', () => {
       if (pathOf(url) === '/admin/description-generations' && init?.method === 'POST') {
         return jsonResponse({
           description_es: generatedDescription,
+          short_description: generatedShortDescription,
           metadata: {},
           model: 'gpt-4.1-mini',
           prompt_version: 'description-generator-v1'
@@ -402,7 +405,8 @@ describe('ItemsPage', () => {
       if (pathOf(url) === '/items/77' && init?.method === 'PATCH') {
         return jsonResponse({
           ...item,
-          description_es: generatedDescription
+          description_es: generatedDescription,
+          short_description: generatedShortDescription
         });
       }
       if (pathOf(url) === '/items') {
@@ -431,15 +435,20 @@ describe('ItemsPage', () => {
     expect(JSON.parse(String(patchCall?.[1]?.body))).toMatchObject({
       canonical_name: 'Coffee Rush',
       description: 'Complete customer orders before time runs out.',
-      description_es: generatedDescription
+      description_es: generatedDescription,
+      generated_short_description: generatedShortDescription
     });
+    expect(JSON.parse(String(patchCall?.[1]?.body))).not.toHaveProperty('short_description');
     expect(await screen.findByText('Spanish item description saved.')).toBeInTheDocument();
     expect(screen.getByLabelText('Description ES')).toHaveValue(generatedDescription);
+    expect(screen.getByLabelText('Short Description')).toHaveValue(generatedShortDescription);
   });
 
   it('generates a Spanish description from item details when only the item description exists', async () => {
     const user = userEvent.setup();
     const generatedDescription = 'Explora una galaxia de decisiones tacticas con cartas y personajes memorables.';
+    const generatedShortDescription = 'Disputa el control de la galaxia.';
+    const manualShortDescription = 'Diseña un mazo para conquistar la galaxia.';
     const item = {
       bgg_id: 419398,
       bgg_url: 'https://boardgamegeek.com/boardgame/419398/star-wars-unlimited-shadows-galaxy',
@@ -481,6 +490,7 @@ describe('ItemsPage', () => {
       if (pathOf(url) === '/admin/description-generations' && init?.method === 'POST') {
         return jsonResponse({
           description_es: generatedDescription,
+          short_description: generatedShortDescription,
           metadata: {},
           model: 'gpt-6.1-terra',
           prompt_version: 'description-generator-v1'
@@ -489,7 +499,8 @@ describe('ItemsPage', () => {
       if (pathOf(url) === '/items/2247' && init?.method === 'PATCH') {
         return jsonResponse({
           ...item,
-          description_es: generatedDescription
+          description_es: generatedDescription,
+          short_description: manualShortDescription
         });
       }
       if (pathOf(url) === '/items') {
@@ -501,6 +512,7 @@ describe('ItemsPage', () => {
     render(<ItemsPage selectedItemId="2247" />);
 
     const generateButton = await screen.findByRole('button', { name: 'Generate Spanish item description' });
+    fireEvent.change(screen.getByLabelText('Short Description'), { target: { value: manualShortDescription } });
     expect(generateButton).toBeEnabled();
     await user.click(generateButton);
 
@@ -515,6 +527,13 @@ describe('ItemsPage', () => {
     });
 
     expect(await screen.findByText('Spanish item description saved.')).toBeInTheDocument();
+    const patchCall = fetchMock.mock.calls.find(([url, init]) => pathOf(String(url)) === '/items/2247' && init?.method === 'PATCH');
+    expect(JSON.parse(String(patchCall?.[1]?.body))).toMatchObject({
+      description_es: generatedDescription,
+      generated_short_description: generatedShortDescription,
+      short_description: manualShortDescription
+    });
+    expect(screen.getByLabelText('Short Description')).toHaveValue(manualShortDescription);
   });
 
   it('renders store items linked to the selected item', async () => {
@@ -1357,8 +1376,8 @@ describe('ItemsPage', () => {
     expect(attempts).toBe(2);
   });
 
-  it('keeps bulk unlinking out of the embedded item review', async () => {
-    const item = { id: '77', canonical_name: 'Coffee Rush', item_type: 'base_game' };
+  it('shows the short description in the embedded item review', async () => {
+    const item = { id: '77', canonical_name: 'Coffee Rush', item_type: 'base_game', short_description: 'Prepara bebidas contra reloj.' };
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
       const path = pathOf(String(input));
       if (path === '/items/77') return jsonResponse(item);
@@ -1369,6 +1388,7 @@ describe('ItemsPage', () => {
 
     render(<ItemsPage detailOnly detailVariant="review" selectedItemId="77" />);
 
+    expect(await screen.findByLabelText('Short Description')).toHaveValue('Prepara bebidas contra reloj.');
     expect(await screen.findByRole('heading', { name: 'Linked Store Items' })).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Unlink all store items' })).not.toBeInTheDocument();
   });

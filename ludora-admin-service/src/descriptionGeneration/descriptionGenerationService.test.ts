@@ -18,6 +18,7 @@ describe('description generation service', () => {
         return {
           descriptionEs:
             'En Coffee Rush, cada pedido convierte la cafeteria en una carrera contra el tiempo para preparar bebidas y ganar reputacion.',
+          shortDescription: 'Prepara bebidas contra reloj.',
           metadata: {
             sourceBalance: 'mixed',
             warnings: []
@@ -26,10 +27,7 @@ describe('description generation service', () => {
       }
     };
 
-    const result = await createDescriptionGenerationService(client, {
-      model: 'gpt-5.4-nano',
-      promptVersion: 'description-generator-v2'
-    }).generate({
+    const result = await createDescriptionGenerationService(client, { model: 'gpt-5.4-nano' }).generate({
       boardgameName: ' Coffee Rush ',
       description1: ' Complete customer orders to increase your ratings. ',
       description2: ' Vive la emocion de atender una cafeteria llena de pedidos. '
@@ -38,6 +36,7 @@ describe('description generation service', () => {
     expect(result).toEqual({
       descriptionEs:
         'En Coffee Rush, cada pedido convierte la cafeteria en una carrera contra el tiempo para preparar bebidas y ganar reputacion.',
+      shortDescription: 'Prepara bebidas contra reloj.',
       metadata: {
         sourceBalance: 'mixed',
         warnings: []

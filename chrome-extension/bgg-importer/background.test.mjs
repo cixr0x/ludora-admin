@@ -44,11 +44,11 @@ const item = {
 };
 
 test('imports the sender BGG ID, generates Spanish text and updates the fresh item record', async () => {
-  const latest = { ...item, image_url_es: 'https://images.example/spanish.jpg', min_age: 12 };
+  const latest = { ...item, image_url_es: 'https://images.example/spanish.jpg', min_age: 12, short_description: 'Texto manual.' };
   const harness = createHarness([
     data(item),
     data([{ description: ' ' }, { description: ' Record from a store. ' }]),
-    data({ description_es: ' Construye un poblado. ' }),
+    data({ description_es: ' Construye un poblado. ', short_description: 'Coloniza la isla.' }),
     data(latest),
     data({ ...latest, description_es: 'Construye un poblado.' })
   ]);
@@ -64,7 +64,11 @@ test('imports the sender BGG ID, generates Spanish text and updates the fresh it
       body: { boardgame_name: 'Catán', description_1: 'Build a settlement.', description_2: 'Record from a store.' }
     },
     { method: 'GET', url: api + '/items/91', body: undefined },
-    { method: 'PATCH', url: api + '/items/91', body: { ...latest, description_es: 'Construye un poblado.' } }
+    {
+      method: 'PATCH',
+      url: api + '/items/91',
+      body: { ...item, image_url_es: latest.image_url_es, min_age: latest.min_age, description_es: 'Construye un poblado.', generated_short_description: 'Coloniza la isla.' }
+    }
   ]);
   assert.equal(harness.activeIntervals, 0);
 });

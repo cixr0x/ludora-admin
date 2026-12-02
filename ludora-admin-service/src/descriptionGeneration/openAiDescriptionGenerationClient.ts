@@ -3,9 +3,10 @@ import {
   systemPromptForDescriptionGeneration,
   userPromptForDescriptionGeneration
 } from './descriptionGenerationPrompts.js';
-import type {
-  DescriptionGenerationClient,
-  DescriptionGenerationClientResult
+import {
+  normalizeGeneratedShortDescription,
+  type DescriptionGenerationClient,
+  type DescriptionGenerationClientResult
 } from './descriptionGenerationService.js';
 
 export function createOpenAiDescriptionGenerationClient(options: CodexResponsesClientOptions): DescriptionGenerationClient {
@@ -35,6 +36,7 @@ export function createOpenAiDescriptionGenerationClient(options: CodexResponsesC
               additionalProperties: false,
               properties: {
                 descriptionEs: { type: 'string' },
+                shortDescription: { type: 'string' },
                 metadata: {
                   type: 'object',
                   additionalProperties: false,
@@ -48,7 +50,7 @@ export function createOpenAiDescriptionGenerationClient(options: CodexResponsesC
                   required: ['sourceBalance', 'warnings']
                 }
               },
-              required: ['descriptionEs', 'metadata']
+              required: ['descriptionEs', 'shortDescription', 'metadata']
             }
           }
         }
@@ -60,10 +62,19 @@ export function createOpenAiDescriptionGenerationClient(options: CodexResponsesC
 }
 
 export function parseDescriptionGenerationOutput(output: string): DescriptionGenerationClientResult {
-  const parsed = JSON.parse(output) as Partial<DescriptionGenerationClientResult>;
+  const parsed = JSON.parse(output) as Partial<DescriptionGenerationClientResult> | null;
+  const descriptionEs = typeof parsed?.descriptionEs === 'string' ? parsed.descriptionEs.trim() : '';
+  const shortDescription = normalizeGeneratedShortDescription(parsed?.shortDescription);
+  if (!descriptionEs) {
+    throw new Error('Description generation returned an empty Spanish description');
+  }
+  if (!shortDescription) {
+    throw new Error('Description generation returned an invalid short description');
+  }
   return {
-    descriptionEs: typeof parsed.descriptionEs === 'string' ? parsed.descriptionEs.trim() : '',
-    metadata: normalizeMetadata(parsed.metadata)
+    descriptionEs,
+    shortDescription,
+    metadata: normalizeMetadata(parsed?.metadata)
   };
 }
 

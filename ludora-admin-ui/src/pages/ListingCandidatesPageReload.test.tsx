@@ -96,13 +96,15 @@ describe('ListingCandidatesPage review reload', () => {
   });
 
   it('generates a missing translation from the cover comparison', async () => {
+    const generatedShortDescription = 'Prepara bebidas contra reloj.';
     let item: Record<string, unknown> = {
       canonical_name: 'Coffee Rush',
       description: 'Complete customer orders in a busy coffee shop.',
       description_es: '',
       id: 77,
       image_url: 'https://catalog.example/coffee-rush.jpg',
-      image_url_es: ''
+      image_url_es: '',
+      short_description: 'Un turno para servir los pedidos.'
     };
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const path = new URL(String(input)).pathname;
@@ -126,6 +128,7 @@ describe('ListingCandidatesPage review reload', () => {
       if (path === '/admin/description-generations' && init?.method === 'POST') {
         return jsonResponse({
           description_es: 'Completa los pedidos de los clientes en una cafeteria concurrida.',
+          short_description: generatedShortDescription,
           metadata: {},
           model: 'test-model',
           prompt_version: 'test'
@@ -171,9 +174,12 @@ describe('ListingCandidatesPage review reload', () => {
     const itemUpdate = fetchMock.mock.calls.find(
       ([input, init]) => new URL(String(input)).pathname === '/items/77' && init?.method === 'PATCH'
     );
-    expect(JSON.parse(String(itemUpdate?.[1]?.body)).description_es).toBe(
-      'Completa los pedidos de los clientes en una cafeteria concurrida.'
-    );
+    const updateBody = JSON.parse(String(itemUpdate?.[1]?.body));
+    expect(updateBody).toMatchObject({
+      description_es: 'Completa los pedidos de los clientes en una cafeteria concurrida.',
+      generated_short_description: generatedShortDescription
+    });
+    expect(updateBody).not.toHaveProperty('short_description');
   });
 
   it('skips prior translate-and-approve submissions while advancing through pending reviews', async () => {

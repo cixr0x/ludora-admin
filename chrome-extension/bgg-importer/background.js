@@ -88,9 +88,14 @@ async function importItem(path, body) {
       throw new Error('Incomplete item record');
     }
 
+    const { short_description: _shortDescription, ...itemFields } = latest;
     const saved = await request(itemPath, signal, {
       method: 'PATCH',
-      body: { ...latest, description_es: spanishDescription }
+      body: {
+        ...itemFields,
+        description_es: spanishDescription,
+        generated_short_description: generated.short_description
+      }
     });
     if (internalItemId(saved?.id) !== itemId || cleanText(saved.description_es) !== spanishDescription) {
       throw new Error('Unexpected saved item');

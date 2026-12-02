@@ -781,9 +781,10 @@ describe('fetchRows', () => {
   it('generates Spanish item descriptions with a JSON body', async () => {
     const result = {
       description_es: 'Una descripcion en espanol lista para Ludora.',
+      short_description: 'Prepara bebidas contra reloj.',
       metadata: { sourceBalance: 'mixed', warnings: [] },
       model: 'gpt-5.4-nano',
-      prompt_version: 'description-generator-v1'
+      prompt_version: 'description-generator-v2'
     };
     const payload = {
       boardgame_name: 'Cafe Barista',

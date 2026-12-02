@@ -449,6 +449,7 @@ export type DescriptionGenerationInput = {
 
 export type DescriptionGenerationResult = {
   description_es: string;
+  short_description: string;
   metadata: Record<string, unknown>;
   model: string;
   prompt_version: string;

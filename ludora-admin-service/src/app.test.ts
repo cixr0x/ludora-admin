@@ -1793,7 +1793,7 @@ describe('ludora admin service', () => {
     expect(sql).toContain('returning id, canonical_name, normalized_name, canonical_name_es, normalized_name_es');
     expect(sql).toContain('is_rpg');
     expect(sql).toContain('left join lateral ( select raw_xml, parsed_json from bgg_thing_cache');
-    expect(sql).toContain('short_description = case when $26 then $27 else short_description end');
+    expect(sql).toContain('short_description = case when $26 then $27');
     expect(query.params).toEqual([
       'Coffee Rush Updated',
       'coffee rush updated',
@@ -1821,6 +1821,7 @@ describe('ludora admin service', () => {
       null,
       null,
       false,
+      null,
       null
     ]);
   });
@@ -1844,16 +1845,42 @@ describe('ludora admin service', () => {
     });
     expect(saved.status).toBe(200);
     expect(saved.body.data.short_description).toBe('A one-line description.');
-    expect(writes[0].slice(-2)).toEqual([true, 'A one-line description.']);
+    expect(writes[0].slice(-3)).toEqual([true, 'A one-line description.', null]);
 
     const cleared = await request(app).patch('/items/12').send({ canonical_name: 'Game', bgg_id: 777, short_description: '' });
     expect(cleared.status).toBe(200);
     expect(cleared.body.data.short_description).toBeNull();
-    expect(writes[1].slice(-2)).toEqual([true, null]);
+    expect(writes[1].slice(-3)).toEqual([true, null, null]);
 
     const invalid = await request(app).patch('/items/12').send({ canonical_name: 'Game', short_description: 'First\nSecond' });
     expect(invalid.status).toBe(400);
     expect(writes).toHaveLength(2);
+  });
+
+  it('sends generated one-liners to the fill-only item update and validates them before writing', async () => {
+    const writes: unknown[][] = [];
+    const database: Database = {
+      query: async (sql, params = []) => {
+        writes.push(params);
+        expect(normalizeSql(sql)).toContain(
+          "short_description = case when $26 then $27 when $28::text is not null and (short_description is null or short_description ~ '^[[:space:]]*$') then $28 else short_description end"
+        );
+        return { rows: [{ id: 12 }] };
+      }
+    };
+    const app = createApp({ database });
+
+    const generated = await request(app).patch('/items/12').send({
+      canonical_name: 'Game',
+      description_es: 'Prepara los pedidos de tus clientes.',
+      generated_short_description: '  Prepara bebidas contra reloj.  '
+    });
+    expect(generated.status).toBe(200);
+    expect(writes[0].slice(-3)).toEqual([false, null, 'Prepara bebidas contra reloj.']);
+
+    const invalid = await request(app).patch('/items/12').send({ canonical_name: 'Game', generated_short_description: 'Primera\u2028Segunda' });
+    expect(invalid.status).toBe(400);
+    expect(writes).toHaveLength(1);
   });
 
   it('creates discovery store candidates', async () => {
@@ -2343,12 +2370,14 @@ describe('ludora admin service', () => {
   it('starts a store item translate-and-approve job without waiting for description generation', async () => {
     let resolveGeneration!: (result: {
       descriptionEs: string;
+      shortDescription: string;
       metadata: Record<string, unknown>;
       model: string;
       promptVersion: string;
     }) => void;
     const generation = new Promise<{
       descriptionEs: string;
+      shortDescription: string;
       metadata: Record<string, unknown>;
       model: string;
       promptVersion: string;
@@ -2395,6 +2424,7 @@ describe('ludora admin service', () => {
 
     resolveGeneration({
       descriptionEs: 'Completa pedidos en una cafeteria concurrida.',
+      shortDescription: 'Prepara bebidas contra reloj.',
       metadata: {},
       model: 'test-model',
       promptVersion: 'test-prompt'
@@ -3479,7 +3509,8 @@ describe('ludora admin service', () => {
         canonical_name: 'Kitchen Rush',
         id: 77,
         image_url: 'https://catalog.mx/kitchen-rush.jpg',
-        image_url_es: targetField === 'image_url_es' ? 'https://store.mx/kitchen-rush.jpg' : ''
+        image_url_es: targetField === 'image_url_es' ? 'https://store.mx/kitchen-rush.jpg' : '',
+        short_description: 'Trabaja en equipo en la cocina.'
       };
       const queries: Array<{ params?: unknown[]; sql: string }> = [];
       const database: Database = {
@@ -3503,6 +3534,7 @@ describe('ludora admin service', () => {
       expect(sql).toContain('returning i.id, i.canonical_name');
       expect(sql).toContain('i.is_accessory');
       expect(sql).toContain('i.is_rpg');
+      expect(sql).toContain('i.short_description');
       expect(sql).toContain('select updated_item.*, thing_cache.raw_xml as bgg_thing_raw_xml');
       expect(queries[1].params).toEqual([42, 'https://store.mx/kitchen-rush.jpg', null, 77]);
     }
@@ -3966,6 +3998,7 @@ describe('ludora admin service', () => {
         return {
           descriptionEs:
             'En Coffee Rush, cada pedido transforma la cafeteria en una carrera por ingredientes, reputacion y la satisfaccion de servir la bebida perfecta.',
+          shortDescription: 'Prepara bebidas contra reloj.',
           metadata: {
             sourceBalance: 'mixed',
             warnings: []
@@ -3989,6 +4022,7 @@ describe('ludora admin service', () => {
       data: {
         description_es:
           'En Coffee Rush, cada pedido transforma la cafeteria en una carrera por ingredientes, reputacion y la satisfaccion de servir la bebida perfecta.',
+        short_description: 'Prepara bebidas contra reloj.',
         metadata: {
           sourceBalance: 'mixed',
           warnings: []
@@ -4013,6 +4047,7 @@ describe('ludora admin service', () => {
         calls.push(request);
         return {
           descriptionEs: 'Una descripcion generada desde una sola fuente.',
+          shortDescription: 'Arma tu mazo y disputa el control de la galaxia.',
           metadata: {
             sourceBalance: 'single_source',
             warnings: []

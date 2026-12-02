@@ -6,6 +6,7 @@ export type DescriptionGenerationRequest = {
 
 export type DescriptionGenerationClientResult = {
   descriptionEs: string;
+  shortDescription: string;
   metadata: Record<string, unknown>;
 };
 
@@ -26,7 +27,18 @@ export type DescriptionGenerationService = {
 };
 
 const DEFAULT_MODEL = 'gpt-5.4-nano';
-const DEFAULT_PROMPT_VERSION = 'description-generator-v1';
+const DEFAULT_PROMPT_VERSION = 'description-generator-v2';
+export const MAX_GENERATED_SHORT_DESCRIPTION_LENGTH = 160;
+export const INVALID_SHORT_DESCRIPTION_CHARACTERS = /[\u0000\n\v\f\r\u0085\u2028\u2029]/;
+
+export function normalizeGeneratedShortDescription(value: unknown): string | undefined {
+  if (typeof value !== 'string' || INVALID_SHORT_DESCRIPTION_CHARACTERS.test(value)) {
+    return undefined;
+  }
+
+  const trimmed = value.trim();
+  return trimmed && [...trimmed].length <= MAX_GENERATED_SHORT_DESCRIPTION_LENGTH ? trimmed : undefined;
+}
 
 export function createDescriptionGenerationService(
   client: DescriptionGenerationClient,
@@ -40,6 +52,7 @@ export function createDescriptionGenerationService(
       const generated = await client.generate(normalizeRequest(request), { model, promptVersion });
       return {
         descriptionEs: generated.descriptionEs.trim(),
+        shortDescription: generated.shortDescription,
         metadata: generated.metadata,
         model,
         promptVersion

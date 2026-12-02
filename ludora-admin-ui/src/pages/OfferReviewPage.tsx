@@ -560,9 +560,9 @@ export function OfferReviewPage() {
       setSavingSpanishNameCandidateId(candidateId);
 
       try {
-        const item = await adminApi.getItem(itemId);
+        const { short_description: _shortDescription, ...itemFields } = await adminApi.getItem(itemId);
         const savedItem = await adminApi.updateItem(itemId, {
-          ...item,
+          ...itemFields,
           canonical_name_es: spanishName,
           normalized_name_es: ''
         });
@@ -642,10 +642,11 @@ export function OfferReviewPage() {
           description_1: itemSourceDescription,
           description_2: candidateSourceDescription
         });
-        const item = await adminApi.getItem(itemId);
+        const { short_description: _shortDescription, ...itemFields } = await adminApi.getItem(itemId);
         const savedItem = await adminApi.updateItem(itemId, {
-          ...item,
-          description_es: generated.description_es
+          ...itemFields,
+          description_es: generated.description_es,
+          generated_short_description: generated.short_description
         });
         const savedDescription = field(savedItem, ['description_es'], generated.description_es);
 

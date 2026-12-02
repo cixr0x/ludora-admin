@@ -243,6 +243,7 @@ const itemReviewDetailFields = itemDetailFields.filter((detailField) =>
     'canonical_name_es',
     'normalized_name_es',
     'bgg_id',
+    'short_description',
     'description',
     'description_es',
     'image_url',
@@ -839,7 +840,8 @@ export function ItemsPage({
       });
       const savedItem = await adminApi.updateItem(itemId, {
         ...input,
-        description_es: generated.description_es
+        description_es: generated.description_es,
+        generated_short_description: generated.short_description
       });
 
       setRows((currentRows) => currentRows.map((row, index) => (field(row, ['id'], String(index)) === itemId ? savedItem : row)));
@@ -1629,7 +1631,7 @@ function ItemForm({
                   <TextField
                     defaultValue={detailValue(item, detailField.key)}
                     fullWidth
-                    InputProps={{ readOnly: detailField.readOnly }}
+                    InputProps={{ readOnly: detailField.readOnly || (detailField.key === 'short_description' && isGeneratingDescription) }}
                     label={detailField.label}
                     minRows={detailField.multiline ? 4 : undefined}
                     multiline={detailField.multiline}
@@ -1977,10 +1979,9 @@ function isReciprocalRelationship(record: AdminRecord, nextRecord: AdminRecord) 
 
 function inputFromForm(formData: FormData, detailFields = itemDetailFields, baseRecord?: AdminRecord): AdminRecord {
   const displayedFieldKeys = new Set(detailFields.filter((detailField) => !detailField.readOnly).map((detailField) => detailField.key));
-  return Object.fromEntries(
+  const input = Object.fromEntries(
     itemDetailFields
-      .filter((detailField) => !detailField.readOnly &&
-        (detailField.key !== 'short_description' || displayedFieldKeys.has(detailField.key)))
+      .filter((detailField) => !detailField.readOnly && detailField.key !== 'short_description')
       .map((detailField) => [
         detailField.key,
         displayedFieldKeys.has(detailField.key)
@@ -1988,4 +1989,10 @@ function inputFromForm(formData: FormData, detailFields = itemDetailFields, base
           : detailValue(baseRecord ?? {}, detailField.key)
       ])
   );
+
+  const shortDescription = formData.get('short_description');
+  if (typeof shortDescription === 'string' && shortDescription.trim() !== textValue(baseRecord ?? {}, 'short_description')) {
+    input.short_description = shortDescription;
+  }
+  return input;
 }

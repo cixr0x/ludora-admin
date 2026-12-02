@@ -510,6 +510,7 @@ describe('OfferReviewPage', () => {
         normalized_name: 'schrodingers cats',
         normalized_name_es: '',
         parent_item_id: null,
+        short_description: 'Investiga a los gatos.',
         status: 'active',
         year_published: 2023
       };
@@ -581,6 +582,7 @@ describe('OfferReviewPage', () => {
           canonical_name_es: 'Los Gatos de Schröndinger',
           normalized_name_es: ''
         });
+        expect(JSON.parse(String(patchCall?.[1]?.body))).not.toHaveProperty('short_description');
       });
       expect(screen.getByRole('link', { name: "Schrodinger's Cats (Los Gatos de Schröndinger)" })).toHaveAttribute(
         'href',
@@ -612,11 +614,13 @@ describe('OfferReviewPage', () => {
       normalized_name: 'coffee rush',
       normalized_name_es: 'cafe barista',
       parent_item_id: null,
+      short_description: 'Sirve los pedidos de tus clientes.',
       status: 'active',
       year_published: 2023
     };
     const generatedDescription =
       'En Cafe Barista, cada pedido convierte la cafeteria en una carrera por ingredientes, reputacion y buen servicio.';
+    const generatedShortDescription = 'Prepara bebidas contra reloj.';
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = new URL(String(input));
 
@@ -661,6 +665,7 @@ describe('OfferReviewPage', () => {
           JSON.stringify({
             data: {
               description_es: generatedDescription,
+              short_description: generatedShortDescription,
               metadata: { sourceBalance: 'mixed', warnings: [] },
               model: 'gpt-5.4-nano',
               prompt_version: 'description-generator-v1'
@@ -721,8 +726,10 @@ describe('OfferReviewPage', () => {
       );
       expect(patchCall).toBeDefined();
       expect(JSON.parse(String(patchCall?.[1]?.body))).toMatchObject({
-        description_es: generatedDescription
+        description_es: generatedDescription,
+        generated_short_description: generatedShortDescription
       });
+      expect(JSON.parse(String(patchCall?.[1]?.body))).not.toHaveProperty('short_description');
     });
     expect(screen.getByText('Spanish item description saved.')).toBeInTheDocument();
     expect(generateButtons[0]).toBeDisabled();

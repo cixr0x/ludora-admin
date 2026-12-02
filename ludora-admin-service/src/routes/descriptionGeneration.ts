@@ -15,6 +15,7 @@ export function createDescriptionGenerationRouter(descriptionGenerationService?:
       response.status(201).json({
         data: {
           description_es: result.descriptionEs,
+          short_description: result.shortDescription,
           metadata: result.metadata,
           model: result.model,
           prompt_version: result.promptVersion
