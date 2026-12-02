@@ -27,10 +27,32 @@ After approval of the exact [backfill SQL](../../../database/patches/20261201_00
 
 ```powershell
 npm run backfill:short-descriptions -- --apply --staged-only --limit 25 --checkpoint ../.worktrees/short-description-pilot.jsonl
-npm run backfill:short-descriptions -- --apply --limit 100 --batch-size 25 --checkpoint ../.worktrees/short-description-rollout.jsonl
+npm run backfill:short-descriptions -- --apply --limit 100 --batch-size 25 --checkpoint C:/PROJECTS/ludora/ludora-admin/.worktrees/short-description-rollout.jsonl
 ```
 
 The default scope is `approved`. Use `--scope all` to include the rest of the catalog while still prioritizing approved listings. Use `--retry-failed` to retry failed checkpoint entries.
+
+## Track the rollout
+
+Use the same checkpoint path on every rollout invocation. On this workstation, the rollout command places both files in `C:/PROJECTS/ludora/ludora-admin/.worktrees`, a Git-ignored directory in the main checkout that stays available across worktrees. Keep the two files together when resuming on another machine.
+
+| File | What it records |
+| --- | --- |
+| `short-description-rollout.jsonl` | The per-item history, including generated lines, source fingerprints, generation time, write receipts, and skip or failure reasons. Use the last record for each item ID to report its current status. |
+| `short-description-rollout.jsonl.runs.jsonl` | The automatic run log. Each preview or apply records its start, processed write batches, and final totals or stopping error. Entries include timestamps and a shared run ID. |
+
+From `ludora-admin-service`, use these commands to see recent run events and the latest remaining count in the database.
+
+```powershell
+Get-Content -LiteralPath C:/PROJECTS/ludora/ludora-admin/.worktrees/short-description-rollout.jsonl.runs.jsonl -Tail 20
+npm run backfill:short-descriptions -- --inventory
+```
+
+For a status report, read the full log line by line, skip any incomplete JSON line, and group events by `run_id`. Report the latest run's start time, mode, last completed batch, latest cumulative totals, and any stopping error. A `run_finished` event can include individual failures in its totals. New checkpoint records carry the same `run_id`, so you can inspect items staged, written, skipped, or failed during a specific run. Count unique `written` item IDs from the checkpoint to track saves across runs, then use inventory for the current number of blanks in the selected scope. A `ready` item has generated copy saved in the checkpoint. Check the database if an interruption left the last batch without write receipts.
+
+The run log begins when the script acquires the checkpoint lock. A `run_started` event without a matching `run_finished` or `run_stopped` event means the command is still running or exited abruptly. Check the lock and confirm the recorded process ID, start time, and command on the machine that ran it. Each `batch_completed` event reports how many rows the guarded update wrote or skipped. Item failures and skips include a reason in the checkpoint. After checking the cause of generation failures, rerun the command with `--retry-failed`.
+
+The December 1, 2026 pilot saved and verified 25 descriptions in `ludora_dev`. The readback showed 10,818 remaining blanks among items with approved listings and 14,031 across the catalog. The pilot item history is in `.worktrees/short-description-pilot-20261201-4abd54e.jsonl`.
 
 ## Prepare the command
 
@@ -41,11 +63,11 @@ The default scope is `approved`. Use `--scope all` to include the rest of the ca
 
 ## Pilot and review
 
-- [ ] Generate a dry run of 25 items using one in-flight request. Include items with Spanish and original-only sources, different complexity levels, and at least one expansion or edition with its own description.
-- [ ] Review the pilot for concrete descriptions, natural Mexican Spanish, correct product identity, and unsupported mechanics or claims. Compare the output against the source. Check successful responses, latency, and failures before choosing the batch size or increasing concurrency.
+- [x] Generate a dry run of 25 items using one in-flight request. Include items with Spanish and original-only sources, different complexity levels, and at least one expansion or edition with its own description.
+- [x] Review the pilot for concrete descriptions, natural Mexican Spanish, correct product identity, and unsupported mechanics or claims. Compare the output against the source. Check successful responses, latency, and failures before choosing the batch size or increasing concurrency.
 
 ## Apply in batches
 
-- [ ] Present the exact parameterized DML for approval before writing. The command uses a source fingerprint to review or reuse a checkpoint entry. During the update, SQL checks that the original stored values still match the values read by the command. Write only `short_description` and the normal item update timestamp. Preserve the existing Spanish and original descriptions.
+- [x] Present the exact parameterized DML for approval before writing. The command uses a source fingerprint to review or reuse a checkpoint entry. During the update, SQL checks that the original stored values still match the values read by the command. Write only `short_description` and the normal item update timestamp. Preserve the existing Spanish and original descriptions.
 - [ ] Apply a reviewed pilot batch, then use bounded, set-based updates with a checkpoint after each commit. Group the updates so the existing catalog refresh trigger runs once per batch. Report rows written, rows skipped because the item changed, empty-source rows, and failed generation or validation. Stop a batch on unexpected systemic errors and resume from the last checkpoint after diagnosis.
 - [ ] Run read-only verification after the pilot and each larger batch. Check coverage for approved listings, confirm the stored examples, and reconcile written and skipped IDs against the reviewed manifest.

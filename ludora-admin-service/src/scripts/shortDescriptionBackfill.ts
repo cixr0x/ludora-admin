@@ -1,5 +1,5 @@
-import { createHash } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import { appendFile, open, readFile } from 'node:fs/promises';
 import { parseArgs } from 'node:util';
 
 import type { Database } from '../db.js';
@@ -18,6 +18,7 @@ import {
 const UPDATE_FILE = new URL('../../../database/patches/20261201_001_backfill_item_short_descriptions.sql', import.meta.url);
 const CATALOG_PAGE_SIZE = 250;
 const MAX_CONSECUTIVE_INVALID_RESPONSES = 3;
+const INVALID_RESPONSE_STOP_MESSAGE = `CodexAPI returned ${MAX_CONSECUTIVE_INVALID_RESPONSES} consecutive invalid short descriptions`;
 
 export type BackfillOptions = { mode: 'help' } | { mode: 'inventory' } | {
   mode: 'preview' | 'apply';
@@ -198,6 +199,37 @@ function isReviewed(entry: CheckpointEntry | undefined): entry is ReviewedEntry 
   return entry?.status === 'ready' || entry?.status === 'skipped';
 }
 
+async function appendAtRunLogLineBoundary(path: string, line: string): Promise<void> {
+  const file = await open(path, 'a+', 0o600);
+  try {
+    const { size } = await file.stat();
+    const lastByte = Buffer.alloc(1, 0x0a);
+    if (size) await file.read(lastByte, 0, 1, size - 1);
+    // Keep an interrupted append on its own line so new events remain readable.
+    await file.appendFile(`${lastByte[0] === 0x0a ? '' : '\n'}${line}`);
+    await file.sync();
+  } finally {
+    await file.close();
+  }
+}
+
+function describeStoppingError(error: unknown, phase: string, consecutiveInvalid: number) {
+  if (error instanceof ShortDescriptionGenerationError) {
+    const { code, status } = error;
+    if (code === 'invalid_response') return { code, message: 'CodexAPI returned an invalid short description' };
+    if (status !== undefined && Number.isInteger(status) && status >= 100 && status <= 599) {
+      return { code, status, message: `CodexAPI request failed (HTTP ${status})` };
+    }
+    return { code, message: 'CodexAPI request failed' };
+  }
+  if (consecutiveInvalid === MAX_CONSECUTIVE_INVALID_RESPONSES) {
+    return { code: 'consecutive_invalid_responses', message: INVALID_RESPONSE_STOP_MESSAGE };
+  }
+  const code = error instanceof Error && 'code' in error ? error.code : undefined;
+  const safeCode = typeof code === 'string' && /^(?:[A-Z0-9]{5}|E[A-Z]{2,20}|LUDORA_DB_BUSY)$/.test(code) ? code : 'backfill_error';
+  return { code: safeCode, message: `Short-description backfill failed during ${phase}` };
+}
+
 export async function runShortDescriptionBackfill(database: Database, options: BackfillOptions, generator?: BackfillDependencies) {
   if (options.mode === 'help') throw new Error('Specify inventory, preview, or apply');
   if (options.mode === 'inventory') return inventory(database);
@@ -207,6 +239,9 @@ export async function runShortDescriptionBackfill(database: Database, options: B
   const { retryFailed, stagedOnly } = options;
   const update = options.mode === 'apply' ? await readFile(UPDATE_FILE, 'utf8') : undefined;
   const checkpoint = await openBackfillCheckpoint(options.checkpoint, stagedOnly);
+  const runLogPath = `${checkpoint.path}.runs.jsonl`;
+  const runId = randomUUID();
+  const startedAt = performance.now();
   const totals = { selected: 0, generated: 0, reused: 0, failed: 0, previouslyFailed: 0, written: 0, skipped: 0 };
   const ready: { entry: ReviewedEntry; item: ItemRow; storeSource?: StoreSource }[] = [];
   const approved = options.scope === 'approved';
@@ -223,14 +258,33 @@ export async function runShortDescriptionBackfill(database: Database, options: B
   }
   const itemIds = stagedOnly ? [...reviewed.keys()] : options.itemIds.length ? options.itemIds : null;
   let consecutiveInvalid = 0;
+  let runStarted = false;
+  let runFailed = false;
+  let batch = 0;
+  let phase = 'run log';
+
+  async function log(event: 'run_started' | 'batch_completed' | 'run_finished' | 'run_stopped', fields: Record<string, unknown>) {
+    const line = `${JSON.stringify({ event, timestamp: new Date().toISOString(), run_id: runId, ...fields })}\n`;
+    if (event === 'run_started' || event === 'run_stopped') {
+      await appendAtRunLogLineBoundary(runLogPath, line);
+    } else {
+      await appendFile(runLogPath, line, { mode: 0o600, flush: true });
+    }
+  }
+
+  const elapsedMs = () => Math.round(performance.now() - startedAt);
 
   async function record(entries: CheckpointEntry[]): Promise<void> {
-    await checkpoint.append(entries);
-    entries.forEach(entry => client.onEntry?.(entry));
+    const metadata = { run_id: runId, timestamp: new Date().toISOString() };
+    const records = entries.map(entry => ({ ...entry, ...metadata }));
+    await checkpoint.append(records);
+    records.forEach(entry => client.onEntry?.(entry));
   }
 
   async function applyBatch() {
     if (!update || !ready.length) return;
+    phase = 'guarded update';
+    const attempted = ready.length;
     const payload = ready.map(({ entry, item, storeSource }) => ({
       item_id: item.item_id,
       expected_short_description: item.short_description,
@@ -244,12 +298,17 @@ export async function runShortDescriptionBackfill(database: Database, options: B
     }));
     const result = await database.query(update, [JSON.stringify(payload), approved]);
     const written = new Set((result.rows as { id: string }[]).map(row => row.id));
+    const skipped = attempted - written.size;
     totals.written += written.size;
-    totals.skipped += ready.length - written.size;
+    totals.skipped += skipped;
+    phase = 'checkpoint receipts';
     await record(ready.map(({ entry }) => written.has(entry.item_id)
       ? { ...entry, status: 'written' }
       : { ...entry, status: 'skipped', reason: 'guard_mismatch' }));
     ready.length = 0;
+    phase = 'run log';
+    await log('batch_completed', { batch: ++batch, attempted, written: written.size, skipped, totals });
+    phase = 'catalog processing';
   }
 
   async function stage(item: ItemRow, description: DescriptionSource) {
@@ -300,7 +359,7 @@ export async function runShortDescriptionBackfill(database: Database, options: B
       await record([{ ...source, status: 'failed', error: code, duration_ms: Date.now() - started }]);
       if (code === 'codexapi_request') throw error;
       if (++consecutiveInvalid === MAX_CONSECUTIVE_INVALID_RESPONSES) {
-        throw new Error(`CodexAPI returned ${consecutiveInvalid} consecutive invalid short descriptions`);
+        throw new Error(INVALID_RESPONSE_STOP_MESSAGE);
       }
       return;
     }
@@ -312,21 +371,40 @@ export async function runShortDescriptionBackfill(database: Database, options: B
   }
 
   try {
-    if (itemIds?.length === 0) return totals;
-    for await (const { item, source } of scanBlankItems(database, approved, itemIds)) {
-      if (!source) continue;
-      await stage(item, source);
-      if (ready.length && totals.selected % options.batchSize === 0) await applyBatch();
-      if (totals.selected >= options.limit) break;
-    }
-    await applyBatch();
+    await log('run_started', {
+      pid: process.pid, mode: options.mode, scope: options.scope, limit: options.limit,
+      model: client.model, prompt_version: promptVersion, batch_size: options.batchSize,
+      staged_only: stagedOnly, retry_failed: retryFailed, item_ids: options.itemIds
+    });
+    runStarted = true;
+    phase = 'catalog processing';
+    if (itemIds?.length !== 0) {
+      for await (const { item, source } of scanBlankItems(database, approved, itemIds)) {
+        if (!source) continue;
+        await stage(item, source);
+        if (ready.length && totals.selected % options.batchSize === 0) await applyBatch();
+        if (totals.selected >= options.limit) break;
+      }
+      await applyBatch();
 
-    const missing = [...reviewed.values()].slice(0, options.limit - totals.selected);
-    totals.selected += missing.length;
-    totals.skipped += missing.length;
-    if (missing.length) await record(missing.map(entry => ({ ...entry, status: 'skipped', reason: 'no_longer_eligible' })));
+      const missing = [...reviewed.values()].slice(0, options.limit - totals.selected);
+      totals.selected += missing.length;
+      totals.skipped += missing.length;
+      if (missing.length) await record(missing.map(entry => ({ ...entry, status: 'skipped', reason: 'no_longer_eligible' })));
+    }
+    phase = 'run log';
+    await log('run_finished', { elapsed_ms: elapsedMs(), totals });
     return totals;
+  } catch (error) {
+    runFailed = true;
+    if (runStarted) {
+      await log('run_stopped', { elapsed_ms: elapsedMs(), totals, error: describeStoppingError(error, phase, consecutiveInvalid) })
+        .catch(() => {});
+    }
+    throw error;
   } finally {
-    await checkpoint.close();
+    await checkpoint.close().catch(error => {
+      if (!runFailed) throw error;
+    });
   }
 }

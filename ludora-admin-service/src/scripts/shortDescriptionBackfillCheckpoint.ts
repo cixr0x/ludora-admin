@@ -16,7 +16,7 @@ export type CheckpointSource = {
   prompt_version: string;
 };
 
-export type CheckpointEntry = CheckpointSource & { duration_ms?: number } & (
+export type CheckpointEntry = CheckpointSource & { duration_ms?: number; run_id?: string; timestamp?: string } & (
   | { status: 'ready'; short_description: string }
   | { status: 'written'; short_description: string }
   | { status: 'skipped'; short_description: string; reason: 'source_changed' | 'guard_mismatch' | 'no_longer_eligible' }
@@ -36,6 +36,8 @@ function parseEntry(line: string, lineNumber: number): CheckpointEntry {
         && typeof entry.source_fingerprint === 'string' && /^[\da-f]{64}$/.test(entry.source_fingerprint)
         && typeof entry.model === 'string' && entry.model
         && typeof entry.prompt_version === 'string' && entry.prompt_version
+        && (entry.run_id === undefined || typeof entry.run_id === 'string')
+        && (entry.timestamp === undefined || typeof entry.timestamp === 'string')
         && (entry.duration_ms === undefined || (Number.isSafeInteger(entry.duration_ms) && entry.duration_ms >= 0))) {
       if (entry.status === 'failed' && (entry.error === 'invalid_response' || entry.error === 'codexapi_request')) {
         return entry;
@@ -122,6 +124,7 @@ export async function openBackfillCheckpoint(path: string, requireExisting = fal
     }
 
     return {
+      path: checkpointPath,
       records,
       async append(entries: CheckpointEntry[]): Promise<void> {
         if (entries.length) {

@@ -18,7 +18,7 @@ export const SHORT_DESCRIPTION_BACKFILL_SYSTEM_PROMPT = [
 ].join(' ');
 
 export class ShortDescriptionGenerationError extends Error {
-  constructor(readonly code: 'invalid_response' | 'codexapi_request', status?: number) {
+  constructor(readonly code: 'invalid_response' | 'codexapi_request', readonly status?: number) {
     super(code === 'invalid_response'
       ? 'CodexAPI returned an invalid short description'
       : `CodexAPI request failed${status ? ` (HTTP ${status})` : ''}`);
