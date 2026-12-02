@@ -17,6 +17,12 @@ type ErrorResponse = {
 
 export type AdminRecord = Record<string, unknown>;
 
+export type UnlinkItemStoreItemsResult = {
+  id: string;
+  reset_store_item_count: number;
+  deleted_additional_link_count: number;
+};
+
 export type BggVersion = {
   bgg_id: number;
   bgg_type?: 'boardgameversion' | 'bgaccessoryversion';
@@ -126,6 +132,7 @@ export type StoreItemUpdateStoreCooldown = {
 
 export type StoreItemUpdateMonitor = {
   control_status: ContinuousItemUpdateControlStatus;
+  schedule_mode?: 'per_store';
   store_statistics: AdminRecord[];
   generated_at: string;
   histogram: Array<{
@@ -141,7 +148,14 @@ export type StoreItemUpdateMonitor = {
   store_cooldowns: StoreItemUpdateStoreCooldown[];
   range_hours: number;
   recent_attempts: AdminRecord[];
-  summary: StoreItemUpdateMonitorSummary;
+  live_queue?: Pick<StoreItemUpdateMonitorSummary,
+    'due_items' | 'next_due_at' | 'oldest_due_hours' | 'scheduled_items' | 'scheduled_later_items'> | null;
+  report?: {
+    as_of: string | null;
+    refreshing: boolean;
+    status: 'fresh' | 'stale' | 'loading' | 'unavailable';
+  };
+  summary: StoreItemUpdateMonitorSummary | null;
   worker: (AdminRecord & { health: 'healthy' | 'stale' | 'stopped' }) | null;
 };
 
@@ -753,6 +767,8 @@ export const adminApi = {
   getItemLinkedCandidates: (id: string) => fetchRows(`/items/${encodeURIComponent(id)}/candidates`),
   getItemRelationships: (id: string) => fetchRows(`/items/${encodeURIComponent(id)}/relationships`),
   getItemStoreItems: (id: string) => fetchRows(`/items/${encodeURIComponent(id)}/store-items`),
+  unlinkItemStoreItems: (id: string) =>
+    fetchData<UnlinkItemStoreItemsResult>(`/items/${encodeURIComponent(id)}/store-items`, { method: 'DELETE' }),
   getItemTaxonomy: (id: string) => fetchData<ItemTaxonomy>(`/items/${encodeURIComponent(id)}/taxonomy`),
   getItemsPage: (query: TableQuery) => fetchPagedRows<AdminRecord>(pagedPath('/items', query), query),
   importItemFromBggId: (bggId: string) =>

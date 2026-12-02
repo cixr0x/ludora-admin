@@ -1,5 +1,6 @@
 import io
 import json
+import socket
 import sys
 import unittest
 from pathlib import Path
@@ -10,17 +11,147 @@ from urllib.error import HTTPError, URLError
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from ludora.ai_item_classification import CodexApiItemClassifier
+from ludora.cancellation import CancellationToken, OperationCancelled
 from ludora.models import DiscoveryItemCandidateRecord
 
 
+CODEX_TIMEOUT_BODY = b'{"error":{"code":"codex_timeout","message":"Codex request timed out"}}'
+
+
+def http_error(status, body=CODEX_TIMEOUT_BODY, *, request_id=None):
+    headers = {"X-Request-ID": request_id} if request_id is not None else {}
+    return HTTPError("http://localhost/responses", status, "request failed", headers, io.BytesIO(body))
+
+
 class AIItemClassificationTests(unittest.TestCase):
-    def test_single_request_allows_the_wrapper_to_finish_its_shared_deadline(self):
+    def test_success_uses_one_request_with_a_sixty_second_socket_timeout(self):
         record = DiscoveryItemCandidateRecord(store_id=66, source_url="https://example.test/game", title="Game")
         with patch("ludora.ai_item_classification.urlopen") as transport:
             transport.return_value.__enter__.return_value.read.return_value = b'{"output_text":"{}"}'
             CodexApiItemClassifier(model="model")._request_classification(record)
         self.assertEqual(transport.call_count, 1)
-        self.assertEqual(transport.call_args.kwargs["timeout"], 150)
+        self.assertEqual(transport.call_args.kwargs["timeout"], 60)
+
+    def test_retries_supported_timeouts_after_a_pause_with_the_same_payload(self):
+        for error in [http_error(504), socket.timeout("read timed out"), URLError(socket.timeout("connect timed out"))]:
+            with self.subTest(error=error):
+                record = DiscoveryItemCandidateRecord(store_id=66, source_url="https://example.test/game", title="Game")
+                requests = []
+                pauses = []
+
+                def open_request(request, *, timeout):
+                    requests.append((request.data, timeout))
+                    if len(requests) == 1:
+                        record.title = "Changed after the first request"
+                        raise error
+                    self.assertEqual(len(pauses), 1)
+                    return io.BytesIO(b'{"output_text":"{}"}')
+
+                def wait(delay_seconds, _token):
+                    self.assertGreater(delay_seconds, 0)
+                    pauses.append(delay_seconds)
+
+                with patch("ludora.ai_item_classification.urlopen", side_effect=open_request), patch(
+                    "ludora.ai_item_classification.wait_for_discovery_delay", side_effect=wait
+                ):
+                    response = CodexApiItemClassifier(model="model")._request_classification(record)
+
+                self.assertEqual(response, {"output_text": "{}"})
+                self.assertEqual(len(requests), 2)
+                self.assertEqual(requests[0], requests[1])
+                self.assertEqual(requests[1][1], 60)
+
+    def test_exhausts_three_retries_and_reports_the_final_http_correlation_id(self):
+        record = DiscoveryItemCandidateRecord(store_id=66, source_url="https://example.test/game", title="Game")
+        first_id = "call_" + "1" * 32
+        last_id = "call_" + "4" * 32
+        errors = [
+            http_error(504, request_id=first_id),
+            socket.timeout("read timed out"),
+            URLError(socket.timeout("connect timed out")),
+            http_error(504, request_id=last_id),
+        ]
+
+        with patch("ludora.ai_item_classification.urlopen", side_effect=errors) as transport, patch(
+            "ludora.ai_item_classification.wait_for_discovery_delay"
+        ) as wait:
+            with self.assertRaisesRegex(RuntimeError, f"HTTP 504.*request_id={last_id}") as caught:
+                CodexApiItemClassifier(model="model")._request_classification(record)
+
+        self.assertEqual(transport.call_count, 4)
+        self.assertEqual(wait.call_count, 3)
+        self.assertNotIn(first_id, str(caught.exception))
+        self.assertIs(caught.exception.__cause__, errors[-1])
+
+    def test_retries_a_stalled_http_error_body_only_for_504(self):
+        class StalledBody(io.BytesIO):
+            def read(self):
+                raise socket.timeout("error body timed out")
+
+        record = DiscoveryItemCandidateRecord(store_id=66, source_url="https://example.test/game", title="Game")
+        for status, expected_attempts in [(504, 4), (503, 1)]:
+            with self.subTest(status=status):
+                bodies = [StalledBody() for _ in range(expected_attempts)]
+                request_ids = ["call_" + str(attempt + 1) * 32 for attempt in range(expected_attempts)]
+                errors = [
+                    HTTPError("http://localhost/responses", status, "request failed", {"X-Request-ID": request_id}, body)
+                    for request_id, body in zip(request_ids, bodies)
+                ]
+
+                def wait(_delay_seconds, _token):
+                    self.assertTrue(bodies[transport.call_count - 1].closed)
+
+                with patch("ludora.ai_item_classification.urlopen", side_effect=errors) as transport, patch(
+                    "ludora.ai_item_classification.wait_for_discovery_delay", side_effect=wait
+                ) as retry_pause:
+                    with self.assertRaisesRegex(RuntimeError, f"HTTP {status}.*request_id={request_ids[-1]}") as caught:
+                        CodexApiItemClassifier(model="model")._request_classification(record)
+
+                self.assertEqual(transport.call_count, expected_attempts)
+                self.assertEqual(retry_pause.call_count, expected_attempts - 1)
+                self.assertTrue(bodies[-1].closed)
+                self.assertIs(caught.exception.__cause__, errors[-1])
+
+    def test_does_not_retry_unrelated_http_or_transport_failures(self):
+        record = DiscoveryItemCandidateRecord(store_id=66, source_url="https://example.test/game", title="Game")
+        errors = [
+            http_error(500),
+            http_error(504, b'{"error":{"code":"gateway_timeout","message":"codex_timeout"}}'),
+            http_error(504, b'{"error":{"code":"CODEX_TIMEOUT"}}'),
+            http_error(504, b'{"code":"codex_timeout"}'),
+            http_error(504, b"codex_timeout"),
+            URLError("timed out"),
+            URLError(ConnectionRefusedError("connection refused")),
+            ConnectionResetError("connection reset"),
+        ]
+        for error in errors:
+            with self.subTest(error=error), patch(
+                "ludora.ai_item_classification.urlopen", side_effect=error
+            ) as transport:
+                with self.assertRaisesRegex(RuntimeError, "AI item classifier request failed"):
+                    CodexApiItemClassifier(model="model")._request_classification(record)
+                self.assertEqual(transport.call_count, 1)
+
+    def test_cancelled_job_does_not_send_the_initial_request(self):
+        record = DiscoveryItemCandidateRecord(store_id=66, source_url="https://example.test/game", title="Game")
+        token = CancellationToken()
+        token.cancel()
+
+        with patch("ludora.ai_item_classification.urlopen") as transport:
+            with self.assertRaises(OperationCancelled):
+                CodexApiItemClassifier(model="model", cancellation_token=token).classify(record)
+        transport.assert_not_called()
+
+    def test_cancellation_during_the_retry_pause_prevents_another_request(self):
+        record = DiscoveryItemCandidateRecord(store_id=66, source_url="https://example.test/game", title="Game")
+        token = CancellationToken()
+
+        with patch("ludora.ai_item_classification.urlopen", side_effect=socket.timeout("timed out")) as transport, patch(
+            "ludora.product_discovery_throttle.time.sleep", side_effect=lambda _delay: token.cancel()
+        ):
+            with self.assertRaises(OperationCancelled):
+                CodexApiItemClassifier(model="model", cancellation_token=token).classify(record)
+        self.assertEqual(transport.call_count, 1)
 
     def test_http_errors_include_only_a_valid_server_correlation_id_without_retry(self):
         record = DiscoveryItemCandidateRecord(store_id=66, source_url="https://example.test/game", title="Game")

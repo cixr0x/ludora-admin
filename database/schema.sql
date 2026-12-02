@@ -179,6 +179,16 @@ where is_boardgame = true
   and store_active = true
   and availability <> 'unavailable';
 
+create index if not exists store_items_update_store_unavailable_refreshed_idx
+on store_items (store_id, refreshed_date asc, id asc)
+where is_boardgame = true
+  and is_boardgame_confirmed = true
+  and item_id is not null
+  and source_url <> ''
+  and listing_status = 'LISTED'
+  and store_active = true
+  and availability = 'unavailable';
+
 create index if not exists store_items_next_update_at_idx
 on store_items (next_update_at, id)
 where is_boardgame = true
@@ -206,7 +216,7 @@ where update_lease_token is not null;
 
 create table if not exists store_item_update_schedule_runs (
     id bigserial primary key,
-    trigger text not null check (trigger in ('AUTOMATIC', 'MANUAL')),
+    trigger text not null check (trigger in ('AUTOMATIC', 'MANUAL', 'STORE_AUTOMATIC', 'STORE_MANUAL')),
     automatic_schedule_date date,
     status text not null check (status in ('RUNNING', 'COMPLETED', 'FAILED')),
     window_start timestamptz not null,
@@ -218,7 +228,7 @@ create table if not exists store_item_update_schedule_runs (
     error_detail text not null default '',
     check (window_end > window_start),
     check (
-      (trigger = 'AUTOMATIC' and automatic_schedule_date is not null)
+      (trigger in ('AUTOMATIC', 'STORE_AUTOMATIC', 'STORE_MANUAL') and automatic_schedule_date is not null)
       or (trigger = 'MANUAL' and automatic_schedule_date is null)
     )
 );
@@ -230,11 +240,53 @@ where trigger = 'AUTOMATIC';
 create index if not exists store_item_update_schedule_runs_started_at_idx
 on store_item_update_schedule_runs (started_at desc, id desc);
 
+create unique index if not exists store_item_update_schedule_runs_store_date_uidx
+on store_item_update_schedule_runs (automatic_schedule_date)
+where trigger in ('STORE_AUTOMATIC', 'STORE_MANUAL');
+
 create table if not exists store_item_click_stats (
     store_item_id bigint not null,
     clicked_hour timestamptz not null,
     click_count bigint not null default 0,
     primary key (store_item_id, clicked_hour)
+);
+
+create table if not exists public.events (
+    id bigserial primary key,
+    name text not null,
+    description text not null,
+    starts_at timestamptz not null,
+    ends_at timestamptz not null,
+    min_price numeric(12, 2),
+    max_price numeric(12, 2),
+    country text not null,
+    city text not null,
+    venue text not null,
+    link text not null,
+    time_zone text not null default 'America/Mexico_City',
+    constraint events_dates_check check (ends_at > starts_at),
+    constraint events_prices_check check (
+        (min_price is null or min_price >= 0)
+        and (max_price is null or max_price >= 0)
+        and (min_price is null or max_price is null or min_price <= max_price)
+    ),
+    constraint events_link_check check (link ~* '^https?://[^[:space:]]+$')
+);
+
+create index if not exists events_starts_at_id_idx on public.events (starts_at, id);
+
+create table if not exists public.event_stats (
+    event_id bigint not null references public.events(id) on delete cascade,
+    date date not null,
+    click bigint not null default 0,
+    positive bigint not null default 0,
+    negative bigint not null default 0,
+    dismiss bigint not null default 0,
+    impression bigint not null default 0 constraint event_stats_impression_check check (impression >= 0),
+    primary key (event_id, date),
+    constraint event_stats_counts_check check (
+        click >= 0 and positive >= 0 and negative >= 0 and dismiss >= 0
+    )
 );
 
 create table if not exists job_store_item_discovery_log (
@@ -618,6 +670,26 @@ create table if not exists stores (
     created_at timestamptz not null default now(),
     updated_at timestamptz not null default now()
 );
+
+create table if not exists store_item_update_store_schedules (
+    store_id bigint primary key references stores(id) on delete cascade,
+    window_start timestamptz not null,
+    window_end timestamptz not null,
+    eligible_item_count integer not null check (eligible_item_count > 0),
+    phase double precision not null check (phase >= 0 and phase < 1),
+    next_slot_index integer not null check (next_slot_index >= 0),
+    next_due_at timestamptz,
+    check (window_end > window_start),
+    check (
+      (next_slot_index < eligible_item_count and next_due_at is not null
+        and next_due_at >= window_start and next_due_at < window_end)
+      or (next_slot_index = eligible_item_count and next_due_at is null)
+    )
+);
+
+create index if not exists store_item_update_store_schedules_next_due_idx
+on store_item_update_store_schedules (next_due_at, store_id)
+where next_due_at is not null;
 
 create table if not exists store_item_update_store_cooldown (
     worker_name text not null

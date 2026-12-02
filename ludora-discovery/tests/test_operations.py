@@ -29,7 +29,7 @@ from ludora.operations import (
     run_item_update,
     run_store_discovery,
 )
-from ludora.cancellation import OperationCancelled
+from ludora.cancellation import CancellationToken, OperationCancelled
 from ludora.product_discovery_throttle import ProductDiscoveryRequestThrottle
 
 
@@ -131,6 +131,7 @@ class StoreDiscoveryOperationsTests(unittest.TestCase):
         ]
 
         injected_throttle = Mock()
+        token = CancellationToken()
         with patch("ludora.operations.resolve_database_url", return_value="postgresql://ludora") as resolve_database_url, patch(
             "ludora.operations.resolve_browser_fetch_enabled", return_value=True
         ) as resolve_browser_fetch_enabled, patch(
@@ -165,6 +166,7 @@ class StoreDiscoveryOperationsTests(unittest.TestCase):
                 store_name="Hasbro Gaming",
                 env_file="custom.env",
                 run_id="run-123",
+                cancellation_token=token,
                 product_request_throttle=injected_throttle,
             )
 
@@ -198,6 +200,7 @@ class StoreDiscoveryOperationsTests(unittest.TestCase):
         codex_api_item_classifier.assert_called_once_with(
             model="classifier-model",
             base_url="http://127.0.0.1:3001/v1",
+            cancellation_token=token,
         )
         collect_store_inventory.assert_called_once()
         self.assertEqual(collect_store_inventory.call_args.args[:2], ("https://example.mx/", 12))
@@ -215,7 +218,7 @@ class StoreDiscoveryOperationsTests(unittest.TestCase):
         )
         self.assertEqual(
             [call.args[0] for call in injected_throttle.wait_before_request.call_args_list],
-            [None, None],
+            [token, token],
         )
         repository.start_store_item_discovery_log.assert_called_once()
         self.assertEqual(repository.start_store_item_discovery_log.call_args.kwargs["run_id"], "run-123")
@@ -474,6 +477,7 @@ class StoreDiscoveryOperationsTests(unittest.TestCase):
         codex_api_item_classifier.assert_called_once_with(
             model="classifier-model",
             base_url="http://127.0.0.1:3001/v1",
+            cancellation_token=None,
         )
         self.assertIs(resolved, classifier.apply_item_classification)
 
