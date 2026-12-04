@@ -1,7 +1,11 @@
+import os
 import signal
 import subprocess
 import sys
+import tempfile
+import time
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, call, patch
 
 from ludora import operation_supervisor as supervisor
@@ -32,6 +36,58 @@ class OperationSupervisorTests(unittest.TestCase):
         self.assertEqual(supervisor._exit_code(0), 0)
         self.assertEqual(supervisor._exit_code(7), 7)
         self.assertEqual(supervisor._exit_code(-9), 137)
+
+    @unittest.skipUnless(sys.platform == 'linux', 'requires Linux owned supervisor exit')
+    def test_standalone_verified_exit_is_not_overridden_by_late_stop_signals(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixtures = Path(directory)
+            exiting = fixtures / 'exiting'
+            release = fixtures / 'release'
+            (fixtures / 'sitecustomize.py').write_text(
+                "import atexit, sys, time\n"
+                "from pathlib import Path\n"
+                "if 'ludora.operation_supervisor' in sys.orig_argv:\n"
+                "    @atexit.register\n"
+                "    def pause_exit():\n"
+                f"        Path({str(exiting)!r}).touch()\n"
+                f"        while not Path({str(release)!r}).exists():\n"
+                "            time.sleep(0.01)\n",
+                encoding='utf-8',
+            )
+            source = Path(supervisor.__file__).resolve().parents[1]
+            env = {**os.environ, 'PYTHONPATH': os.pathsep.join([directory, str(source)])}
+            process = subprocess.Popen([
+                sys.executable, '-m', 'ludora.operation_supervisor', '--owned-child', 'store',
+                sys.executable, '-c', 'pass',
+            ], env=env)
+            try:
+                deadline = time.monotonic() + 5
+                while not exiting.exists():
+                    self.assertIsNone(process.poll())
+                    self.assertLess(time.monotonic(), deadline, 'supervisor did not reach interpreter exit')
+                    time.sleep(0.01)
+                process.send_signal(signal.SIGUSR1)
+                process.send_signal(signal.SIGTERM)
+                release.touch()
+                self.assertEqual(process.wait(timeout=3), 0)
+            finally:
+                release.touch()
+                if process.poll() is None:
+                    process.kill()
+                process.wait(timeout=3)
+
+    @unittest.skipUnless(sys.platform == 'linux', 'requires Linux signal masks')
+    def test_direct_call_restores_caller_signal_state(self):
+        signal_to_check = signal.SIGUSR1
+        previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, [signal_to_check])
+        previous_handler = signal.getsignal(signal_to_check)
+        try:
+            with patch.object(supervisor, '_enable_subreaper'):
+                self.assertEqual(supervisor.main(['--owned-child', 'store', sys.executable, '-c', 'pass']), 0)
+            self.assertIn(signal_to_check, signal.pthread_sigmask(signal.SIG_BLOCK, []))
+            self.assertEqual(signal.getsignal(signal_to_check), previous_handler)
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
 
     @unittest.skipUnless(sys.platform == 'linux', 'requires Linux supervisor signals')
     def test_owned_tree_reports_unverified_cleanup_after_two_requests(self):

@@ -98,8 +98,9 @@ print(json.dumps({'kind':'result','value':{'store_id':12,'website_url':'https://
         self.assertEqual(result.store_id, 12)
         self.assertEqual(result.items_discovered, 1)
 
-    def test_reported_result_survives_verified_forced_cleanup(self):
-        from ludora.store_discovery_supervisor import run_store_in_child
+    @unittest.skipUnless(sys.platform in {"linux", "win32"}, "requires owned process-tree cleanup")
+    def test_reported_result_survives_forced_cleanup_only_after_verified_supervisor_exit(self):
+        from ludora.store_discovery_supervisor import StoreChildFailed, run_store_in_child
 
         script = """
 import json,sys,time
@@ -110,14 +111,53 @@ print(json.dumps({'kind':'result','value':{'store_id':12,'website_url':'https://
   'stores_scanned':1}}),flush=True)
 time.sleep(60)
 """
-        result = run_store_in_child(
-            database_url="unused", current_env={}, store_id=12, website_url="https://example.mx/",
-            platform="custom", store_name="Example", env_file=".env", run_id="batch:12",
-            product_request_throttle=ProductDiscoveryRequestThrottle(),
-            worker_command=[sys.executable, "-c", script], store_stall_seconds=10,
-        )
 
-        self.assertEqual(result.item_candidates, 1)
+        def run():
+            return run_store_in_child(
+                database_url="unused", current_env={}, store_id=12, website_url="https://example.mx/",
+                platform="custom", store_name="Example", env_file=".env", run_id="batch:12",
+                product_request_throttle=ProductDiscoveryRequestThrottle(),
+                worker_command=[sys.executable, "-c", script], store_stall_seconds=10,
+            )
+
+        if sys.platform == "linux":
+            self.assertEqual(run().item_candidates, 1)
+        else:
+            with self.assertRaisesRegex(StoreChildFailed, "did not exit after reporting a result"):
+                run()
+
+    def test_unverified_cleanup_reaches_outer_supervisor_while_output_pipe_is_still_open(self):
+        from ludora.store_discovery_supervisor import StoreChildCleanupFailed, run_store_in_child
+
+        read_fd, write_fd = os.pipe()
+        stdout = os.fdopen(read_fd, "r", encoding="utf-8")
+        writer = os.fdopen(write_fd, "w", encoding="utf-8", buffering=1)
+        writer.write(json.dumps({"kind": "error", "error": "store failed"}) + "\n")
+        process = Mock(stdin=io.StringIO(), stdout=stdout, stderr=io.StringIO())
+        process.poll.return_value = 1
+        cleanup_reported = threading.Event()
+
+        def run():
+            try:
+                run_store_in_child(
+                    database_url="unused", current_env={}, store_id=12, website_url="https://example.mx/",
+                    platform="custom", store_name="Example", env_file=".env", run_id="batch:12",
+                    product_request_throttle=ProductDiscoveryRequestThrottle(),
+                )
+            except StoreChildCleanupFailed:
+                cleanup_reported.set()
+
+        with patch("ludora.store_discovery_supervisor.spawn_owned_child", return_value=process), patch(
+            "ludora.store_discovery_supervisor.terminate_and_reap_tree", side_effect=RuntimeError("cleanup unverified")
+        ):
+            coordinator = threading.Thread(target=run, daemon=True)
+            coordinator.start()
+            try:
+                self.assertTrue(cleanup_reported.wait(5), "cleanup failure waited for the live output pipe")
+            finally:
+                writer.close()
+                coordinator.join(timeout=2)
+                stdout.close()
 
     def test_throttle_state_survives_store_child_restart(self):
         from ludora.store_discovery_supervisor import run_store_in_child

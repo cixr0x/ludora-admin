@@ -56,34 +56,36 @@ def run_store_in_child(*, database_url: str, current_env: Mapping[str, str], sto
 
     def read_output() -> None:
         try:
-            for line in process.stdout:
-                try:
-                    message = json.loads(line)
-                except ValueError:
-                    events.put({"kind": "error", "error": "Malformed store child response"})
-                    continue
-                if isinstance(message, dict) and message.get("kind") == "progress":
-                    note_activity()
-                else:
-                    events.put(message)
+            with process.stdout as stdout:
+                for line in stdout:
+                    try:
+                        message = json.loads(line)
+                    except ValueError:
+                        events.put({"kind": "error", "error": "Malformed store child response"})
+                        continue
+                    if isinstance(message, dict) and message.get("kind") == "progress":
+                        note_activity()
+                    else:
+                        events.put(message)
         finally:
             events.put({"kind": "eof"})
 
     def read_errors() -> None:
-        for line in process.stderr:
-            if line.startswith(EVENT_PREFIX):
-                try:
-                    frame = json.loads(line[len(EVENT_PREFIX):])
-                except ValueError:
-                    frame = {}
-                if frame.get("event") == "item_discovery.browser.started":
-                    active_browser[str(frame.get("fetch_id"))] = frame
-                    note_activity()
-                elif frame.get("event") == "item_discovery.browser.completed":
-                    active_browser.pop(str(frame.get("fetch_id")), None)
-                    note_activity()
-            sys.stderr.write(line)
-            sys.stderr.flush()
+        with process.stderr as stderr:
+            for line in stderr:
+                if line.startswith(EVENT_PREFIX):
+                    try:
+                        frame = json.loads(line[len(EVENT_PREFIX):])
+                    except ValueError:
+                        frame = {}
+                    if frame.get("event") == "item_discovery.browser.started":
+                        active_browser[str(frame.get("fetch_id"))] = frame
+                        note_activity()
+                    elif frame.get("event") == "item_discovery.browser.completed":
+                        active_browser.pop(str(frame.get("fetch_id")), None)
+                        note_activity()
+                sys.stderr.write(line)
+                sys.stderr.flush()
 
     out_thread = threading.Thread(target=read_output, daemon=True)
     err_thread = threading.Thread(target=read_errors, daemon=True)
@@ -121,9 +123,10 @@ def run_store_in_child(*, database_url: str, current_env: Mapping[str, str], sto
                     # The Linux owned-child wrapper may spend its full three
                     # seconds reaping descendants after the store reports.
                     process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    # The finally block verifies forced cleanup before returning this result.
-                    pass
+                except subprocess.TimeoutExpired as error:
+                    if sys.platform != "linux":
+                        raise StoreChildFailed(f"Store {store_id} did not exit after reporting a result") from error
+                    # The Linux finally block verifies forced cleanup before returning this result.
                 else:
                     if process.returncode != 0:
                         raise StoreChildFailed(f"Store {store_id} exited with status {process.returncode}")
@@ -160,8 +163,6 @@ def run_store_in_child(*, database_url: str, current_env: Mapping[str, str], sto
                 out_thread.join(timeout=2)
                 err_thread.join(timeout=2)
                 process.stdin.close()
-                process.stdout.close()
-                process.stderr.close()
             raise StoreChildCleanupFailed(f"Cannot verify store {store_id} process tree cleanup: {exc}") from exc
         out_thread.join(timeout=2)
         err_thread.join(timeout=2)
@@ -173,5 +174,3 @@ def run_store_in_child(*, database_url: str, current_env: Mapping[str, str], sto
             completed = {**frame, "event": "item_discovery.browser.completed"}
             print(EVENT_PREFIX + json.dumps(completed, separators=(",", ":")), file=sys.stderr, flush=True)
         process.stdin.close()
-        process.stdout.close()
-        process.stderr.close()

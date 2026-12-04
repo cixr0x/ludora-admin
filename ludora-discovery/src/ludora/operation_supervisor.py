@@ -129,7 +129,7 @@ def _report_cleanup_failure(error: Exception, scope: str) -> None:
     sys.stderr.flush()
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, standalone: bool = False) -> int:
     if sys.platform != 'linux':
         raise RuntimeError('The discovery operation supervisor requires Linux')
     _enable_subreaper()  # Must precede Popen: no worker/driver can orphan first.
@@ -150,15 +150,16 @@ def main(argv: list[str] | None = None) -> int:
                          (signal.SIGCHLD, signal.SIGTERM, signal.SIGINT, signal.SIGUSR1)}
     arguments = sys.argv[1:] if argv is None else argv
     owned_mode = bool(arguments and arguments[0] == '--owned-child')
-    if owned_mode:
-        if len(arguments) < 3 or arguments[1] not in {'store', 'browser'}:
-            raise ValueError('Expected an owned-child scope and command')
-        scope, command = arguments[1], arguments[2:]
-        signal.pthread_sigmask(signal.SIG_UNBLOCK, OWNED_SUPERVISOR_SIGNALS)
-    else:
-        scope = 'operation'
-        command = [sys.executable, '-m', 'ludora.operation_cli', *arguments]
+    previous_mask = None
     try:
+        if owned_mode:
+            if len(arguments) < 3 or arguments[1] not in {'store', 'browser'}:
+                raise ValueError('Expected an owned-child scope and command')
+            scope, command = arguments[1], arguments[2:]
+            previous_mask = signal.pthread_sigmask(signal.SIG_UNBLOCK, OWNED_SUPERVISOR_SIGNALS)
+        else:
+            scope = 'operation'
+            command = [sys.executable, '-m', 'ludora.operation_cli', *arguments]
         # Inherit stdin/stdout/stderr unchanged. The parent sees the operation's
         # original acceptance frames, diagnostics and result JSON directly.
         worker = subprocess.Popen(command)
@@ -199,16 +200,22 @@ def main(argv: list[str] | None = None) -> int:
                     signal.pause()
         raise
     finally:
+        if standalone:
+            # A late parent request must not replace a verified exit during interpreter shutdown.
+            signal.pthread_sigmask(signal.SIG_BLOCK, OWNED_SUPERVISOR_SIGNALS)
+        elif previous_mask is not None:
+            signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
         signal.set_wakeup_fd(previous_wakeup)
-        for value, handler in previous_handlers.items():
-            signal.signal(value, handler)
+        if not standalone:
+            for value, handler in previous_handlers.items():
+                signal.signal(value, handler)
         os.close(read_fd)
         os.close(write_fd)
 
 
 if __name__ == '__main__':
     try:
-        raise SystemExit(main())
+        raise SystemExit(main(standalone=True))
     except Exception as error:
         print(json.dumps({'error': {'message': f'Discovery supervisor failed: {str(error)[:1000]}'}}), file=sys.stderr, flush=True)
         raise SystemExit(70)

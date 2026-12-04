@@ -134,7 +134,7 @@ class _ProcessBrowserWorker:
                 error = f"Browser worker {message.get('error_type', 'error')}: {message.get('error', '')}"
                 if command == "fetch":
                     raise BrowserWorkerFetchError(error)
-                if command == "close":
+                if command == "close" and sys.platform == "linux":
                     raise BrowserWorkerCloseError(error)
                 raise RuntimeError(error)
             elif kind == "protocol_error":
@@ -252,6 +252,9 @@ class SupervisedBrowserFetcher:
             try:
                 self.worker.request("close")
             except (BrowserWorkerTimeout, BrowserWorkerProtocolError, BrowserWorkerCloseError) as error:
+                # Only the Linux wrapper verifies the entire process tree on forced cleanup.
+                if sys.platform != "linux":
+                    raise
                 close_error = error
             finally:
                 self._discard_worker()

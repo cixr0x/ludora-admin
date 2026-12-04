@@ -119,6 +119,7 @@ else:
         self.assertEqual(result.text, "<h1>ok</h1>")
         self.assertEqual(navigations, [url, url])
 
+    @unittest.skipUnless(sys.platform == "linux", "requires verified Linux supervisor exit")
     def test_graceful_close_timeout_keeps_success_after_verified_cleanup(self):
         from ludora.supervised_browser import BrowserWorkerTimeout, SupervisedBrowserFetcher
 
@@ -134,6 +135,31 @@ else:
 
         self.assertTrue(worker.reaped)
         self.assertEqual(result.text, "<h1>ok</h1>")
+
+    @unittest.skipUnless(sys.platform == "win32", "exercises Windows taskkill")
+    def test_failed_graceful_close_is_not_recovered_after_windows_taskkill_error(self):
+        from ludora.supervised_browser import SupervisedBrowserFetcher, _ProcessBrowserWorker
+
+        script = """
+import json, sys, time
+assert json.loads(sys.stdin.readline())['command'] == 'start'
+print(json.dumps({'kind': 'result', 'value': None}), flush=True)
+assert json.loads(sys.stdin.readline())['command'] == 'close'
+print(json.dumps({'kind': 'error', 'error': 'graceful close failed'}), flush=True)
+time.sleep(60)
+"""
+        run = subprocess.run
+
+        def report_failed_taskkill(*args, **kwargs):
+            run(*args, **kwargs)
+            return subprocess.CompletedProcess(args, 128, stderr=b"tree cleanup unverified")
+
+        worker = _ProcessBrowserWorker(timeout_seconds=3, worker_command=[sys.executable, "-c", script])
+        with patch("ludora.owned_child.subprocess.run", side_effect=report_failed_taskkill) as taskkill:
+            with self.assertRaisesRegex(RuntimeError, "graceful close failed"):
+                with SupervisedBrowserFetcher(worker_factory=lambda: worker):
+                    pass
+            taskkill.assert_called_once()
 
     def test_unverified_browser_shutdown_blocks_replacement_in_same_store(self):
         from ludora.supervised_browser import BrowserWorkerTimeout, SupervisedBrowserFetcher
@@ -207,9 +233,18 @@ print(json.dumps({'kind':'result','value':None}),flush=True)
         scripts = [stalled_script, stalled_script, good_script]
         navigations = []
 
+        class FetchTimeoutWorker(_ProcessBrowserWorker):
+            def request(self, command, *args, **kwargs):
+                timeout = self.timeout_seconds
+                if command == "fetch":
+                    self.timeout_seconds = 0.25
+                try:
+                    return super().request(command, *args, **kwargs)
+                finally:
+                    self.timeout_seconds = timeout
+
         def create_worker():
-            return _ProcessBrowserWorker(timeout_seconds=0.25,
-                                         worker_command=[sys.executable, "-c", scripts.pop(0)])
+            return FetchTimeoutWorker(timeout_seconds=3, worker_command=[sys.executable, "-c", scripts.pop(0)])
 
         with SupervisedBrowserFetcher(worker_factory=create_worker) as fetcher:
             with self.assertRaises(BrowserFetchTimeout):
