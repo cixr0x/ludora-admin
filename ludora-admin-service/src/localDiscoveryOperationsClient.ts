@@ -141,16 +141,17 @@ export function createLocalDiscoveryOperationsClient({
     }
 
     const supervised = platform === 'linux' && type === 'item_discovery';
+    const browserCleanupReserveSeconds = supervised ? 9 : 5;
     const args = ['-m', supervised ? 'ludora.operation_supervisor' : 'ludora.operation_cli', '--env-file', envFile, ...commandArgs];
     const packagePath = /^[A-Za-z]:[\\/]/.test(packageDir) ? path.win32 : path;
     const childEnv = {
       ...process.env,
       ...(databaseUrl ? { LUDORA_DATABASE_URL: databaseUrl } : {}),
       LUDORA_DISCOVERY_BROWSER_WATCHDOG: type === 'item_discovery' ? '1' : '0',
-      // Reserve at least five seconds for owned-child cleanup at practical watchdog settings.
-      // Sub-five-second values are used by watchdog unit tests; their outer fallback stays authoritative.
+      // Linux allows two 3.5-second owned-child cleanup waits plus scheduling time.
+      // Very short watchdogs still rely on the outer fallback.
       LUDORA_DISCOVERY_INNER_BROWSER_TIMEOUT_SECONDS: String(
-        Math.min(100, browserFetchTimeoutSeconds * 0.83, Math.max(0.01, browserFetchTimeoutSeconds - 5))
+        Math.min(100, browserFetchTimeoutSeconds * 0.83, Math.max(0.01, browserFetchTimeoutSeconds - browserCleanupReserveSeconds))
       ),
       PYTHONPATH: packagePath.join(packageDir, 'src'),
       ...(internalApiToken?.trim() ? { LUDORA_INTERNAL_API_TOKEN: internalApiToken.trim() } : {})
@@ -249,9 +250,12 @@ export function createLocalDiscoveryOperationsClient({
             return;
           }
           if (event.event === 'item_discovery.supervisor.cleanup_failed') {
-            run.supervisorFailure = `Discovery supervisor cleanup failed: ${String(event.error).slice(0, 1000)}`;
-            run.terminalFailure ??= run.supervisorFailure;
-            void hardStop(run, run.terminalFailure);
+            // The immediate owner retries cleanup and reports the final store outcome.
+            if (event.scope !== 'browser' && event.scope !== 'store') {
+              run.supervisorFailure = `Discovery supervisor cleanup failed: ${String(event.error).slice(0, 1000)}`;
+              run.terminalFailure ??= run.supervisorFailure;
+              void hardStop(run, run.terminalFailure);
+            }
           } else if (run.terminalFailure || run.status !== 'running') {
             // Keep reading supervisor diagnostics even during timeout cleanup.
           } else if (event.event === ITEM_DISCOVERY_ACCEPTANCE_EVENT) {

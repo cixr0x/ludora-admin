@@ -13,7 +13,7 @@ from pathlib import Path
 
 from ludora.cancellation import CancellationToken, OperationCancelled, raise_if_cancelled
 from ludora.discovery_browser_lifecycle import browser_watchdog_scope
-from ludora.owned_child import owned_command, terminate_and_reap_tree
+from ludora.owned_child import spawn_owned_child, terminate_and_reap_tree
 from ludora.trace import TraceLogger
 from ludora.webfetch import FetchResult
 
@@ -27,6 +27,14 @@ class BrowserWorkerFetchError(RuntimeError):
 
 
 class BrowserWorkerProtocolError(RuntimeError):
+    pass
+
+
+class BrowserWorkerCloseError(RuntimeError):
+    pass
+
+
+class BrowserWorkerCleanupError(RuntimeError):
     pass
 
 
@@ -60,8 +68,8 @@ class _ProcessBrowserWorker:
         environment["LUDORA_DISCOVERY_BROWSER_WATCHDOG"] = "0"
         package_src = str(Path(__file__).resolve().parents[1])
         environment["PYTHONPATH"] = os.pathsep.join(filter(None, (package_src, environment.get("PYTHONPATH", ""))))
-        self.process = subprocess.Popen(
-            owned_command(self.worker_command),
+        self.process = spawn_owned_child(
+            self.worker_command, scope="browser",
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=sys.stderr,
             text=True, encoding="utf-8", bufsize=1, env=environment,
         )
@@ -126,6 +134,8 @@ class _ProcessBrowserWorker:
                 error = f"Browser worker {message.get('error_type', 'error')}: {message.get('error', '')}"
                 if command == "fetch":
                     raise BrowserWorkerFetchError(error)
+                if command == "close":
+                    raise BrowserWorkerCloseError(error)
                 raise RuntimeError(error)
             elif kind == "protocol_error":
                 raise BrowserWorkerProtocolError(str(message.get("error") or "Browser worker protocol failed"))
@@ -138,7 +148,10 @@ class _ProcessBrowserWorker:
         if self.process is None:
             return
         process, self.process = self.process, None
-        terminate_and_reap_tree(process, allow_exited_root=self.terminal_seen)
+        try:
+            terminate_and_reap_tree(process, allow_exited_root=self.terminal_seen)
+        except Exception as error:
+            raise BrowserWorkerCleanupError(str(error)) from error
         if process.stdin is not None:
             process.stdin.close()
         if process.stdout is not None:
@@ -159,6 +172,7 @@ class SupervisedBrowserFetcher:
             max_fetches=max_fetches, max_age_seconds=max_age_seconds,
         ))
         self.worker = None
+        self._cleanup_failure: Exception | None = None
         self.last_failure: dict | None = None
 
     def __enter__(self) -> SupervisedBrowserFetcher:
@@ -168,18 +182,27 @@ class SupervisedBrowserFetcher:
 
     def _start_worker(self) -> None:
         raise_if_cancelled(self.cancellation_token)
-        worker = self.worker_factory()
+        if self._cleanup_failure is not None:
+            raise self._cleanup_failure
+        self.worker = self.worker_factory()
         try:
-            worker.start(cancellation_token=self.cancellation_token)
-        except BaseException:
-            worker.terminate_and_reap()
+            self.worker.start(cancellation_token=self.cancellation_token)
+        except BrowserWorkerCleanupError as error:
+            self.worker = None
+            self._cleanup_failure = error
             raise
-        self.worker = worker
+        except BaseException:
+            self._discard_worker()
+            raise
 
     def _discard_worker(self) -> None:
         if self.worker is not None:
             worker, self.worker = self.worker, None
-            worker.terminate_and_reap()
+            try:
+                worker.terminate_and_reap()
+            except Exception as error:
+                self._cleanup_failure = error
+                raise
 
     def fetch(self, url: str, *, before_navigation: Callable[[str], None] | None = None,
               cancellation_token: CancellationToken | None = None) -> FetchResult | None:
@@ -224,8 +247,13 @@ class SupervisedBrowserFetcher:
     def __exit__(self, exc_type, exc, traceback) -> None:
         if self.worker is None:
             return
+        close_error = None
         with browser_watchdog_scope(phase="cleanup"):
             try:
                 self.worker.request("close")
+            except (BrowserWorkerTimeout, BrowserWorkerProtocolError, BrowserWorkerCloseError) as error:
+                close_error = error
             finally:
                 self._discard_worker()
+        if close_error is not None and self.trace_logger is not None:
+            self.trace_logger.log("browser_fetch.close_forced", error=str(close_error))

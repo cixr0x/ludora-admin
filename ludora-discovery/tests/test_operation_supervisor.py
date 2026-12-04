@@ -1,8 +1,11 @@
 import signal
+import subprocess
+import sys
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from ludora import operation_supervisor as supervisor
+from ludora.owned_child import terminate_and_reap_tree
 
 
 class OperationSupervisorTests(unittest.TestCase):
@@ -29,3 +32,24 @@ class OperationSupervisorTests(unittest.TestCase):
         self.assertEqual(supervisor._exit_code(0), 0)
         self.assertEqual(supervisor._exit_code(7), 7)
         self.assertEqual(supervisor._exit_code(-9), 137)
+
+    @unittest.skipUnless(sys.platform == 'linux', 'requires Linux supervisor signals')
+    def test_owned_tree_reports_unverified_cleanup_after_two_requests(self):
+        process = Mock(pid=1024, returncode=None)
+        process.poll.return_value = None
+        process.wait.side_effect = subprocess.TimeoutExpired('owned worker', 3.5)
+
+        with self.assertRaisesRegex(RuntimeError, 'did not reap its child tree'):
+            terminate_and_reap_tree(process)
+
+        self.assertEqual(process.send_signal.call_args_list, [call(signal.SIGUSR1)] * 2)
+        self.assertEqual(process.wait.call_count, 2)
+
+    @unittest.skipUnless(sys.platform == 'linux', 'requires Linux supervisor signals')
+    def test_owned_tree_rejects_unverified_exit_after_cleanup_retry(self):
+        process = Mock(pid=1024, returncode=-9)
+        process.poll.return_value = None
+        process.wait.side_effect = [subprocess.TimeoutExpired('owned worker', 3.5), -9]
+
+        with self.assertRaisesRegex(RuntimeError, 'exited without verified cleanup'):
+            terminate_and_reap_tree(process)

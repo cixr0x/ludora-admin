@@ -249,6 +249,13 @@ owned descendants, validates process start identities, kills them and reaps
 adopted children within a 3-second cleanup attempt. Worker exit also invokes this
 cleanup, including when a browser still holds stderr open.
 
+On Linux each store and browser worker also has its own subreaper. The immediate
+parent can request cleanup twice, waiting up to 3.5 seconds per request. A fetch
+can retry its URL once in a fresh browser after the old browser tree has been
+reaped. If browser recovery fails, the batch records the failed store and moves
+on after the store tree is confirmed stopped. The batch stops if it cannot verify
+store cleanup or if the operation supervisor itself fails.
+
 Node allows 5 seconds for the wrapper to finish, then invokes external subtree
 cleanup if the wrapper does not respond. The still-live subreaper preserves the
 ownership boundary during that fallback. Cleanup errors are reported explicitly;

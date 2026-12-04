@@ -67,7 +67,9 @@ for (const mode of ['driver_exit_before_timeout','worker_exit_with_held_stderr',
     mkdirSync(packageDir, {recursive:true});
     writeFileSync(join(packageDir, '__init__.py'), '');
     writeFileSync(join(packageDir, 'operation_cli.py'), workerCode);
-    copyFileSync(fileURLToPath(new URL('../../ludora-discovery/src/ludora/operation_supervisor.py', import.meta.url)), join(packageDir, 'operation_supervisor.py'));
+    for (const module of ['operation_supervisor.py', 'owned_child.py']) {
+      copyFileSync(fileURLToPath(new URL(`../../ludora-discovery/src/ludora/${module}`, import.meta.url)), join(packageDir, module));
+    }
     let tree, root, exitCode;
     const persisted = [];
     const unrelated = spawn('/usr/bin/python3', ['-c','import time; time.sleep(60)']);

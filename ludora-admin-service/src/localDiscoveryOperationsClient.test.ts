@@ -119,6 +119,27 @@ describe('local discovery operations client', () => {
     await flushPromises();
     expect(await client.getStoreDiscoveryRun(run.id)).toMatchObject({ status: 'failed', error: expect.stringContaining('surviving child 123') });
   });
+
+  it.each(['browser', 'store'])('lets the coordinator recover a %s supervisor cleanup failure', async (scope) => {
+    const terminate = vi.fn(async () => undefined);
+    const { client, spawned } = createClient({
+      platform: 'linux',
+      processTreeFactory: () => ({ capture: () => undefined, terminate })
+    });
+    const started = client.startItemDiscoveryRun({ all_stores: true });
+    const child = spawned[0].child;
+    child.acceptItemDiscovery(ITEM_DISCOVERY_ACCEPTANCE_FRAME + browserFrame('started'));
+    const run = await started;
+    child.acceptItemDiscovery(
+      '@@LUDORA_OPERATION_EVENT@@' + JSON.stringify({
+        event: 'item_discovery.supervisor.cleanup_failed', scope, error: 'surviving child 123'
+      }) + '\n' + browserFrame('completed')
+    );
+    child.succeed({ result: { item_candidates: 0, store_id: null, website_url: '' } });
+    await flushPromises();
+    expect(terminate).not.toHaveBeenCalled();
+    expect(await client.getStoreDiscoveryRun(run.id)).toMatchObject({ status: 'completed', error: null });
+  });
   afterEach(() => {
     vi.useRealTimers();
     vi.unstubAllEnvs();
@@ -179,10 +200,10 @@ describe('local discovery operations client', () => {
     spawned[0].child.acceptItemDiscovery(ITEM_DISCOVERY_ACCEPTANCE_FRAME);
     await started;
 
-    const shorter = createClient({ browserFetchTimeoutSeconds: 15 });
+    const shorter = createClient({ browserFetchTimeoutSeconds: 15, platform: 'linux' });
     const shorterStarted = shorter.client.startItemDiscoveryRun({ all_stores: true });
     const shorterDeadline = Number((shorter.spawned[0].options as { env: Record<string, string> }).env.LUDORA_DISCOVERY_INNER_BROWSER_TIMEOUT_SECONDS);
-    expect(shorterDeadline + 4).toBeLessThan(15);
+    expect(shorterDeadline + 7).toBeLessThan(15);
     shorter.spawned[0].child.acceptItemDiscovery(ITEM_DISCOVERY_ACCEPTANCE_FRAME);
     await shorterStarted;
   });
@@ -200,7 +221,7 @@ describe('local discovery operations client', () => {
     await vi.advanceTimersByTimeAsync(100_000);
     expect(terminate).not.toHaveBeenCalled();
     expect(await client.getStoreDiscoveryRun(run.id)).toMatchObject({ status: 'running' });
-    spawned[0].child.acceptItemDiscovery(browserFrame('started', 'next') + browserFrame('completed', 'stale'));
+    spawned[0].child.acceptItemDiscovery(browserFrame('started', 'next', 34) + browserFrame('completed', 'next'));
     await vi.advanceTimersByTimeAsync(100);
     expect(terminate).toHaveBeenCalledOnce();
   });
@@ -865,9 +886,9 @@ async function flushPromises(): Promise<void> {
   }
 }
 
-function browserFrame(event: 'started' | 'completed', fetchId = 'fetch-1'): string {
+function browserFrame(event: 'started' | 'completed', fetchId = 'fetch-1', storeId = 17): string {
   return '@@LUDORA_OPERATION_EVENT@@' + JSON.stringify({
-    event: `item_discovery.browser.${event}`, fetch_id: fetchId, run_id: 'batch:17',
-    store_id: 17, url: 'https://chocitajuegos.com/juego/changan/', phase: 'fetch'
+    event: `item_discovery.browser.${event}`, fetch_id: fetchId, run_id: `batch:${storeId}`,
+    store_id: storeId, url: 'https://chocitajuegos.com/juego/changan/', phase: 'fetch'
   }) + '\n';
 }

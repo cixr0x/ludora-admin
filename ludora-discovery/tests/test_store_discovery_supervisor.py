@@ -98,7 +98,7 @@ print(json.dumps({'kind':'result','value':{'store_id':12,'website_url':'https://
         self.assertEqual(result.store_id, 12)
         self.assertEqual(result.items_discovered, 1)
 
-    def test_valid_result_survives_wrapper_cleanup_longer_than_three_seconds(self):
+    def test_reported_result_survives_verified_forced_cleanup(self):
         from ludora.store_discovery_supervisor import run_store_in_child
 
         script = """
@@ -108,7 +108,7 @@ print(json.dumps({'kind':'result','value':{'store_id':12,'website_url':'https://
   'item_candidates':1,'new_items':1,'items_discovered':1,'confirmed_boardgames':1,
   'confirmed_non_boardgames':0,'unconfirmed_boardgames':0,'unconfirmed_non_boardgames':0,
   'stores_scanned':1}}),flush=True)
-time.sleep(3.3)
+time.sleep(60)
 """
         result = run_store_in_child(
             database_url="unused", current_env={}, store_id=12, website_url="https://example.mx/",

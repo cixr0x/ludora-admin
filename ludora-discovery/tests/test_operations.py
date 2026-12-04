@@ -851,6 +851,8 @@ class StoreDiscoveryOperationsTests(unittest.TestCase):
         listing_connection.close.assert_called_once_with()
 
     def test_supervised_batch_reaps_failed_store_then_runs_next_with_shared_throttle(self):
+        from ludora import store_discovery_supervisor
+
         coordinator_connection, listing_connection, trace_connection = Mock(), Mock(), Mock()
         coordinator_repository, listing_repository = Mock(), Mock()
         coordinator_repository.try_acquire_item_discovery_coordinator_lock.return_value = True
@@ -859,15 +861,36 @@ class StoreDiscoveryOperationsTests(unittest.TestCase):
             SimpleNamespace(store_id=34, store_name="Beta", website_url="https://beta.mx/", platform="custom"),
         ]
         throttle = ProductDiscoveryRequestThrottle()
+        failed_store = """
+import json, sys, time
+json.loads(sys.stdin.readline())
+print(json.dumps({'kind': 'error', 'error': 'browser shutdown could not be verified'}), flush=True)
+time.sleep(60)
+"""
+        run_store = store_discovery_supervisor.run_store_in_child
+        spawn = store_discovery_supervisor.spawn_owned_child
+        processes = []
+
+        def observe_spawn(*args, **kwargs):
+            process = spawn(*args, **kwargs)
+            processes.append(process)
+            return process
+
+        def run_child(**kwargs):
+            if kwargs["store_id"] == 12:
+                return run_store(worker_command=[sys.executable, "-c", failed_store], **kwargs)
+            self.assertEqual(len(processes), 1)
+            self.assertIsNotNone(processes[0].returncode)
+            return ItemDiscoveryRunResult(store_id=34, website_url="https://beta.mx/", item_candidates=2)
+
         with patch("ludora.operations.resolve_database_url", return_value="postgresql://ludora"), patch(
             "ludora.operations.connect_database", side_effect=[coordinator_connection, listing_connection, trace_connection]
         ), patch("ludora.operations.DiscoveryRepository", side_effect=[coordinator_repository, listing_repository]), patch(
             "ludora.operations.create_item_discovery_trace_logger"
-        ), patch("ludora.store_discovery_supervisor.run_store_in_child", side_effect=[
-            RuntimeError("store child stalled"),
-            ItemDiscoveryRunResult(store_id=34, website_url="https://beta.mx/", item_candidates=2),
-        ]) as child_runner, patch("ludora.operations._finalize_exited_store_child") as finalize:
-            with self.assertRaises(ItemDiscoveryBatchError):
+        ), patch("ludora.store_discovery_supervisor.run_store_in_child", side_effect=run_child) as child_runner, patch(
+            "ludora.store_discovery_supervisor.spawn_owned_child", side_effect=observe_spawn
+        ), patch("ludora.operations._finalize_exited_store_child") as finalize:
+            with self.assertRaisesRegex(ItemDiscoveryBatchError, "browser shutdown could not be verified"):
                 run_item_discovery_batch(env={},
                                          run_id="batch-run", product_request_throttle=throttle)
 

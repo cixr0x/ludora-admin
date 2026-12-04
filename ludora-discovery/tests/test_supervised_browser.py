@@ -1,4 +1,6 @@
+import subprocess
 import sys
+import tempfile
 import unittest
 from contextlib import contextmanager
 from pathlib import Path
@@ -32,6 +34,126 @@ class FakeWorker:
 
 
 class SupervisedBrowserTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux supervisor and /proc")
+    def test_fetch_reaps_original_tree_before_retrying_with_fresh_worker(self):
+        from ludora.owned_child import terminate_and_reap_tree
+        from ludora.supervised_browser import SupervisedBrowserFetcher, _ProcessBrowserWorker
+
+        # Run the actual Linux supervisor and inject one failed cleanup attempt.
+        # The second request must kill and reap a real detached browser descendant.
+        fail_first_cleanup = """
+import sys
+from ludora import operation_supervisor as supervisor
+cleanup = supervisor._cleanup
+def fail_once(worker):
+    supervisor._cleanup = cleanup
+    raise RuntimeError('injected first cleanup failure')
+supervisor._cleanup = fail_once
+raise SystemExit(supervisor.main(sys.argv[1:]))
+"""
+        worker_script = """
+import json
+import pathlib
+import subprocess
+import sys
+import time
+assert json.loads(sys.stdin.readline())['command'] == 'start'
+if len(sys.argv) > 1:
+    descendant = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],
+                                  start_new_session=True)
+    pathlib.Path(sys.argv[1]).write_text(str(descendant.pid))
+print(json.dumps({'kind': 'result', 'value': None}), flush=True)
+request = json.loads(sys.stdin.readline())
+assert request['command'] == 'fetch'
+print(json.dumps({'kind': 'navigation', 'url': request['url']}), flush=True)
+assert json.loads(sys.stdin.readline())['command'] == 'permit'
+if len(sys.argv) > 1:
+    print(json.dumps({'kind': 'error', 'error': 'browser stopped responding'}), flush=True)
+    time.sleep(60)
+else:
+    print(json.dumps({'kind': 'result', 'value': {'url': request['url'], 'text': '<h1>ok</h1>'}}), flush=True)
+    assert json.loads(sys.stdin.readline())['command'] == 'close'
+    print(json.dumps({'kind': 'result', 'value': None}), flush=True)
+"""
+
+        with tempfile.TemporaryDirectory() as directory:
+            pid_file = Path(directory) / "descendant.pid"
+            workers = []
+            processes = []
+
+            popen = subprocess.Popen
+
+            def spawn_with_first_cleanup_failure(command, **kwargs):
+                if len(workers) == 1:
+                    command = [sys.executable, "-c", fail_first_cleanup, *command[3:]]
+                return popen(command, **kwargs)
+
+            def reap(process, **kwargs):
+                processes.append(process)
+                terminate_and_reap_tree(process, timeout_seconds=0.25, **kwargs)
+
+            def create_worker():
+                command = [sys.executable, "-c", worker_script]
+                if not workers:
+                    command.append(str(pid_file))
+                else:
+                    self.assertIsNotNone(processes[0].returncode)
+                    self.assertFalse(Path("/proc", pid_file.read_text()).exists())
+                worker = _ProcessBrowserWorker(timeout_seconds=3, worker_command=command)
+                workers.append(worker)
+                return worker
+
+            url = "https://example.mx/product/catan"
+            navigations = []
+            with patch("ludora.owned_child.subprocess.Popen", side_effect=spawn_with_first_cleanup_failure), patch(
+                "ludora.supervised_browser.terminate_and_reap_tree", side_effect=reap
+            ):
+                try:
+                    with SupervisedBrowserFetcher(worker_factory=create_worker) as fetcher:
+                        result = fetcher.fetch(url, before_navigation=navigations.append)
+                finally:
+                    # Also clean up the fixture when run against the broken code.
+                    for process in processes:
+                        terminate_and_reap_tree(process)
+
+        self.assertEqual(result.text, "<h1>ok</h1>")
+        self.assertEqual(navigations, [url, url])
+
+    def test_graceful_close_timeout_keeps_success_after_verified_cleanup(self):
+        from ludora.supervised_browser import BrowserWorkerTimeout, SupervisedBrowserFetcher
+
+        class ClosingWorker(FakeWorker):
+            def request(self, command, *args, **kwargs):
+                if command == "close":
+                    raise BrowserWorkerTimeout("graceful close stalled")
+                return super().request(command, *args, **kwargs)
+
+        worker = ClosingWorker(FetchResult(url="https://example.mx", text="<h1>ok</h1>"))
+        with SupervisedBrowserFetcher(worker_factory=lambda: worker) as fetcher:
+            result = fetcher.fetch("https://example.mx")
+
+        self.assertTrue(worker.reaped)
+        self.assertEqual(result.text, "<h1>ok</h1>")
+
+    def test_unverified_browser_shutdown_blocks_replacement_in_same_store(self):
+        from ludora.supervised_browser import BrowserWorkerTimeout, SupervisedBrowserFetcher
+
+        class UnreapedWorker(FakeWorker):
+            def terminate_and_reap(self):
+                raise RuntimeError("unverified browser process tree")
+
+        workers = [
+            UnreapedWorker(BrowserWorkerTimeout("fetch stalled")),
+            FakeWorker(FetchResult(url="https://example.mx/next", text="<h1>unsafe replacement</h1>")),
+        ]
+        with SupervisedBrowserFetcher(worker_factory=lambda: workers.pop(0)) as fetcher:
+            with self.assertRaisesRegex(RuntimeError, "unverified browser process tree"):
+                fetcher.fetch("https://example.mx/stalled")
+            with self.assertRaisesRegex(RuntimeError, "unverified browser process tree"):
+                fetcher.fetch("https://example.mx/next")
+
+        self.assertEqual(len(workers), 1)
+
     def test_process_worker_relays_every_navigation_to_shared_throttle(self):
         from ludora.supervised_browser import _ProcessBrowserWorker
 

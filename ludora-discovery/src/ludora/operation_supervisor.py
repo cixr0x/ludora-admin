@@ -17,6 +17,8 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from ludora.owned_child import OWNED_SUPERVISOR_SIGNALS
+
 
 @dataclass(frozen=True)
 class ProcessIdentity:
@@ -119,10 +121,12 @@ def _exit_code(returncode: int) -> int:
     return returncode if returncode >= 0 else 128 - returncode
 
 
-def _report_cleanup_failure(error: Exception) -> None:
-    print('@@LUDORA_OPERATION_EVENT@@' + json.dumps({
-        'event': 'item_discovery.supervisor.cleanup_failed', 'error': str(error)[:1000]
-    }), file=sys.stderr, flush=True)
+def _report_cleanup_failure(error: Exception, scope: str) -> None:
+    event = {
+        'event': 'item_discovery.supervisor.cleanup_failed', 'scope': scope, 'error': str(error)[:1000]
+    }
+    sys.stderr.write('@@LUDORA_OPERATION_EVENT@@' + json.dumps(event) + '\n')
+    sys.stderr.flush()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -146,13 +150,14 @@ def main(argv: list[str] | None = None) -> int:
                          (signal.SIGCHLD, signal.SIGTERM, signal.SIGINT, signal.SIGUSR1)}
     arguments = sys.argv[1:] if argv is None else argv
     owned_mode = bool(arguments and arguments[0] == '--owned-child')
-    command = (
-        arguments[1:]
-        if owned_mode
-        else [sys.executable, '-m', 'ludora.operation_cli', *arguments]
-    )
-    if not command:
-        raise ValueError('Missing owned-child command')
+    if owned_mode:
+        if len(arguments) < 3 or arguments[1] not in {'store', 'browser'}:
+            raise ValueError('Expected an owned-child scope and command')
+        scope, command = arguments[1], arguments[2:]
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, OWNED_SUPERVISOR_SIGNALS)
+    else:
+        scope = 'operation'
+        command = [sys.executable, '-m', 'ludora.operation_cli', *arguments]
     try:
         # Inherit stdin/stdout/stderr unchanged. The parent sees the operation's
         # original acceptance frames, diagnostics and result JSON directly.
@@ -172,9 +177,8 @@ def main(argv: list[str] | None = None) -> int:
                     _cleanup(worker)
                 except Exception as error:
                     cleanup_failed = True
-                    # Remain the living ownership boundary until Node retries
-                    # or invokes its bounded external process-tree fallback.
-                    _report_cleanup_failure(error)
+                    # Remain the ownership boundary while the parent retries cleanup.
+                    _report_cleanup_failure(error, scope)
                 else:
                     return 137 if requested_hard_stop else (0 if owned_mode else _exit_code(worker.returncode or 0))
             select.select([read_fd], [], [])
@@ -187,7 +191,7 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 _cleanup(worker)
             except Exception as cleanup_error:
-                _report_cleanup_failure(cleanup_error)
+                _report_cleanup_failure(cleanup_error, scope)
                 # An unexpected supervisor error must not drop the subreaper
                 # while owned children survive. Node's external fallback is
                 # authoritative and bounded even if this wrapper cannot recover.

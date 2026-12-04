@@ -12,7 +12,7 @@ import time
 from collections.abc import Mapping
 
 from ludora.cancellation import CancellationToken, OperationCancelled, raise_if_cancelled
-from ludora.owned_child import owned_command, terminate_and_reap_tree
+from ludora.owned_child import spawn_owned_child, terminate_and_reap_tree
 from ludora.operations import ItemDiscoveryRunResult
 from ludora.product_discovery_throttle import ProductDiscoveryRequestThrottle
 
@@ -39,8 +39,8 @@ def run_store_in_child(*, database_url: str, current_env: Mapping[str, str], sto
     environment.update(current_env)
     package_src = os.path.dirname(os.path.dirname(__file__))
     environment["PYTHONPATH"] = os.pathsep.join(filter(None, (package_src, environment.get("PYTHONPATH", ""))))
-    process = subprocess.Popen(
-        owned_command(command), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+    process = spawn_owned_child(
+        command, scope="store", stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         stderr=subprocess.PIPE, text=True, encoding="utf-8", bufsize=1, env=environment,
     )
     assert process.stdin is not None and process.stdout is not None and process.stderr is not None
@@ -121,10 +121,12 @@ def run_store_in_child(*, database_url: str, current_env: Mapping[str, str], sto
                     # The Linux owned-child wrapper may spend its full three
                     # seconds reaping descendants after the store reports.
                     process.wait(timeout=5)
-                except subprocess.TimeoutExpired as exc:
-                    raise StoreChildFailed(f"Store {store_id} did not exit after reporting a result") from exc
-                if process.returncode != 0:
-                    raise StoreChildFailed(f"Store {store_id} exited with status {process.returncode}")
+                except subprocess.TimeoutExpired:
+                    # The finally block verifies forced cleanup before returning this result.
+                    pass
+                else:
+                    if process.returncode != 0:
+                        raise StoreChildFailed(f"Store {store_id} exited with status {process.returncode}")
                 return ItemDiscoveryRunResult(**message["value"])
             elif kind == "error":
                 terminal_seen = True
