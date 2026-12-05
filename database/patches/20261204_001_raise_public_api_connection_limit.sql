@@ -1,0 +1,1 @@
+ALTER ROLE ludora_public_api CONNECTION LIMIT 10;
