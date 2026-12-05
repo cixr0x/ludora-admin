@@ -1,7 +1,8 @@
 import cors from 'cors';
 import express, { type ErrorRequestHandler, type Express } from 'express';
 
-import { createClientErrorReportHandlers, markApiRoutePrefix, observeApiErrors, requestIdHeader } from './apiErrorLogging.js';
+import { createClientErrorReportHandlers, markApiRoutePrefix, observeApiErrors, requestIdHeader, suppressApiFailureLog } from './apiErrorLogging.js';
+import { apiFailureDiagnostics } from './apiFailureDiagnostics.js';
 import type { AmazonTitleExtractionService } from './amazonTitleExtraction/amazonTitleExtractionService.js';
 import type { AdminAuthOptions } from './auth/adminAuth.js';
 import { requireAdminAuth, requireInternalApiAuth } from './auth/adminAuth.js';
@@ -54,6 +55,7 @@ type CreateAppOptions = {
   continuousItemUpdateWorkerManager?: ContinuousItemUpdateWorkerManager;
   database: Database;
   corsOrigin?: string | string[];
+  trustProxyRequestId?: boolean;
   descriptionGenerationService?: DescriptionGenerationService;
   externalCoverImageOptimizer?: ExternalCoverImageOptimizerRunner;
   itemMatchingService?: ItemMatchingService;
@@ -78,6 +80,7 @@ export function createApp({
   continuousItemUpdateWorkerManager,
   database,
   corsOrigin,
+  trustProxyRequestId,
   descriptionGenerationService,
   externalCoverImageOptimizer,
   itemMatchingService,
@@ -94,11 +97,11 @@ export function createApp({
 }: CreateAppOptions): Express {
   const app = express();
 
+  app.use(observeApiErrors('', trustProxyRequestId));
   app.use(cors({ credentials: Boolean(adminAuth), origin: corsOrigin, exposedHeaders: [requestIdHeader] }));
-  app.post('/client-errors', ...createClientErrorReportHandlers([
+  app.post('/client-errors', suppressApiFailureLog, ...createClientErrorReportHandlers([
     'auth', 'ai', 'feedback', 'operations', 'items', 'stores', 'discovery', 'front-page', 'other'
   ]));
-  app.use(observeApiErrors());
   app.use(express.json());
   app.use(createHealthRouter());
   if (webBotAuthService) {
@@ -178,6 +181,7 @@ const jsonErrorHandler: ErrorRequestHandler = (error, _request, response, _next)
   }
   if (isDatabaseUnavailable(error)) {
     response.locals.apiFailureCode = 'database_unavailable';
+    response.locals.apiFailureDetails = apiFailureDiagnostics(error, true);
     response.status(503).json({ error: { message: 'Database temporarily unavailable' } });
     return;
   }
@@ -185,6 +189,7 @@ const jsonErrorHandler: ErrorRequestHandler = (error, _request, response, _next)
   const message = error instanceof Error ? error.message : 'Internal server error';
   const httpError = error as HttpError;
   const status = typeof httpError.status === 'number' ? httpError.status : 500;
+  if (status >= 500) response.locals.apiFailureDetails = apiFailureDiagnostics(error);
 
   response.status(status).json({
     error: {

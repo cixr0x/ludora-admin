@@ -1,5 +1,7 @@
 import pg, { type PoolConfig } from 'pg';
 
+import { observeDatabaseOperation } from './apiFailureDiagnostics.js';
+
 export type QueryResult = {
   rows: unknown[];
 };
@@ -35,11 +37,11 @@ export function createDatabase(databaseUrl: string, profile: keyof typeof profil
   return {
     async query(text: string, params?: unknown[]): Promise<QueryResult> {
       assertQueueHasCapacity();
-      return toQueryResult(await pool.query(text, params));
+      return toQueryResult(await observeDatabaseOperation('pool_query', () => pool.query(text, params)));
     },
     async withSession<T>(operation: (session: Database) => Promise<T>): Promise<T> {
       assertQueueHasCapacity();
-      const client = await pool.connect();
+      const client = await observeDatabaseOperation('connect', () => pool.connect());
       let discardClient = false;
       const discardOnError = () => {
         discardClient = true;
@@ -50,7 +52,7 @@ export function createDatabase(databaseUrl: string, profile: keyof typeof profil
           close: async () => {
             discardClient = true;
           },
-          query: async (text, params) => toQueryResult(await client.query(text, params))
+          query: async (text, params) => toQueryResult(await observeDatabaseOperation('session_query', () => client.query(text, params)))
         });
       } finally {
         client.off('error', discardOnError);

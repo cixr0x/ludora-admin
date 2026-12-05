@@ -1,6 +1,6 @@
 import { EventEmitter } from 'node:events';
 
-import type { PoolConfig } from 'pg';
+import pg, { type PoolConfig } from 'pg';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 const mockPool = (waitingCount = 0) => {
@@ -15,7 +15,7 @@ const mockPool = (waitingCount = 0) => {
   const Pool = vi.fn(function Pool(_config: PoolConfig) {
     return pool;
   });
-  vi.doMock('pg', () => ({ default: { Pool } }));
+  vi.doMock('pg', () => ({ default: { Pool, DatabaseError: pg.DatabaseError } }));
   return { client, pool, Pool };
 };
 
@@ -121,5 +121,34 @@ describe('createDatabase', () => {
 
     expect(client.listenerCount('error')).toBe(0);
     expect(client.release).toHaveBeenCalledWith(true);
+  });
+
+  it('tags database transport failures without reclassifying application errors thrown in a session', async () => {
+    const { client, pool } = mockPool();
+    const { createDatabase } = await import('./db.js');
+    const { apiFailureDiagnostics } = await import('./apiFailureDiagnostics.js');
+    const database = createDatabase('postgresql://example');
+    const connectionError = Object.assign(new Error('private detail'), { code: 'ECONNREFUSED' });
+    connectionError.stack = [
+      'Error: private detail',
+      '    at connect (node:net:8:2)',
+      '    at observeDatabaseOperation (' + new URL('./apiFailureDiagnostics.ts', import.meta.url).href + ':18:18)',
+      '    at withSession (' + new URL('./db.ts', import.meta.url).href + ':43:28)'
+    ].join('\n');
+    const readError = Object.assign(new Error('private detail'), { code: 'ECONNRESET' });
+    const applicationError = new TypeError('private detail');
+    pool.connect.mockRejectedValueOnce(connectionError);
+    client.query.mockRejectedValueOnce(readError);
+
+    await expect(database.withSession(async () => {})).rejects.toBe(connectionError);
+    await expect(database.withSession(session => session.query('select 1'))).rejects.toBe(readError);
+    await expect(database.withSession(async () => { throw applicationError; })).rejects.toBe(applicationError);
+    expect(apiFailureDiagnostics(connectionError)).toMatchObject({
+      errorSource: 'database', databaseStep: 'connect', transportCode: 'ECONNREFUSED', sourceLocation: 'db.ts:43:28'
+    });
+    expect(apiFailureDiagnostics(readError)).toMatchObject({
+      errorSource: 'database', databaseStep: 'session_query', transportCode: 'ECONNRESET'
+    });
+    expect(apiFailureDiagnostics(applicationError)).toMatchObject({ errorSource: 'application', errorType: 'TypeError' });
   });
 });

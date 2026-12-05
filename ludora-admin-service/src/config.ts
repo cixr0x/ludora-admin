@@ -34,6 +34,7 @@ export type Config = {
   databaseUrl?: string;
   backgroundDatabaseUrl?: string;
   corsOrigin: string[];
+  trustProxyRequestId: boolean;
   continuousItemUpdateWorker: {
     concurrency: number;
     enabled: boolean;
@@ -67,6 +68,7 @@ export function loadConfig(): Config {
 
   return {
     adminAuth: readAdminAuthConfig(),
+    trustProxyRequestId: readBooleanEnv('LUDORA_TRUST_PROXY_REQUEST_ID', false),
     bggApiBaseUrl: process.env.BGG_API_BASE_URL ?? 'https://boardgamegeek.com/xmlapi2',
     bggApiToken: process.env.BGG_API_TOKEN,
     host: readEnvWithDefault('HOST', '127.0.0.1'),

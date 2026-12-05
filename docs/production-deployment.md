@@ -4,7 +4,7 @@ Last verified: 2026-07-14
 
 Use this runbook to deploy or recover the Ludora admin application and its private Codex-compatible API on the dedicated Google Cloud VM.
 
-See [API error logs](api-error-logging.md) for journal persistence and request correlation on both production VMs.
+See [API error logs](api-error-logging.md) for journal persistence, proxy tracing activation, and request correlation on both production VMs.
 
 ## Production Target
 
@@ -397,7 +397,8 @@ Install the repository-owned nginx locations inside the HTTPS server block:
 include /etc/nginx/snippets/ludora-admin-web-bot-auth.conf;
 ```
 
-The source snippet is `ops/nginx/ludora-admin-web-bot-auth.conf`. Install it as
+Install the HTTP and location snippets from the [proxy tracing setup](api-error-logging.md#activate-admin-proxy-tracing)
+before adding Web Bot Auth. Copy `ops/nginx/ludora-admin-web-bot-auth.conf` to
 `/etc/nginx/snippets/ludora-admin-web-bot-auth.conf`, validate with
 `sudo nginx -t`, and reload nginx. The exact public paths are:
 
@@ -930,6 +931,9 @@ same startup-attestation fields required by the routine deployment and that
 
 ### 6. Configure nginx before TLS
 
+Install the three Nginx files listed in the [proxy tracing setup](api-error-logging.md#activate-admin-proxy-tracing)
+before creating the site configuration.
+
 Create `/etc/nginx/sites-available/ludora-admin`:
 
 ```nginx
@@ -946,17 +950,7 @@ server {
         return 308 /api/;
     }
 
-    location /api/ {
-        proxy_pass http://127.0.0.1:4001/;
-        proxy_http_version 1.1;
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_connect_timeout 10s;
-        proxy_read_timeout 300s;
-        proxy_send_timeout 300s;
-    }
+    include /etc/nginx/snippets/ludora-admin-api.conf;
 
     location / {
         try_files $uri $uri/ /index.html;

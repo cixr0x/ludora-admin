@@ -77,11 +77,10 @@ describe('review pair fingerprint display', () => {
     expect(screen.getByRole('status', { name: 'Hash similarity' })).toHaveTextContent('Unavailable');
     expect(button).toBeEnabled();
     expect(similarityRequests()).toHaveLength(1);
-    expect(fetch.mock.calls).toEqual(expect.arrayContaining([
-      [expect.stringMatching(/\/client-errors$/), expect.objectContaining({
-        body: JSON.stringify({ operation: 'other', method: 'POST', kind: 'network' })
-      })]
-    ]));
+    const report = fetch.mock.calls.find(([input]) => new URL(String(input)).pathname === '/client-errors');
+    expect(JSON.parse(report?.[1]?.body as string)).toEqual({
+      operation: 'other', endpoint: '/api/admin/image-similarity', method: 'POST', kind: 'network', durationMs: expect.any(Number)
+    });
     fireEvent.click(button);
     await waitFor(() => expect(screen.getByRole('status', { name: 'Hash similarity' })).toHaveTextContent('85.94'));
     expect(similarityRequests()).toHaveLength(2);

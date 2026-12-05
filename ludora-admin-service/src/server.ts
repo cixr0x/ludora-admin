@@ -205,6 +205,7 @@ const app = createApp({
   continuousItemUpdateWorkerManager,
   database,
   corsOrigin: config.corsOrigin,
+  trustProxyRequestId: config.trustProxyRequestId,
   descriptionGenerationService,
   externalCoverImageOptimizer: {
     run: (options) => optimizeExternalCoverImages(database, externalCoverImageOptimizerDependencies, options)
