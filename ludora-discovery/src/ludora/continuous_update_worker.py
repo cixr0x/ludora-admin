@@ -18,6 +18,7 @@ from psycopg.errors import QueryCanceled
 
 from ludora.admin_title_extraction import AdminAmazonTitleExtractor
 from ludora.admin_web_bot_auth import AdminWebBotAuthHeadersProvider
+from ludora.api_error_logging import api_error_job_context
 from ludora.browser_fetch import BrowserTextFetcher
 from ludora.config import (
     resolve_admin_api_url,
@@ -478,10 +479,11 @@ def _process_claim(
                 from ludora.operations import create_item_update_redirect_handler
 
                 redirect_handler = create_item_update_redirect_handler(repository)
-            pair = redirect_handler(
-                claim.record, redirect.fetched, platform=claim.platform,
-                browser_fetcher=browser_fetcher, item_title_extractor=item_title_extractor,
-                before_request=lambda url: throttle.wait_before_request(url), trace_logger=trace_logger)
+            with api_error_job_context(run_id=run_id, job_id=job_id, store_item_id=store_item_id):
+                pair = redirect_handler(
+                    claim.record, redirect.fetched, platform=claim.platform,
+                    browser_fetcher=browser_fetcher, item_title_extractor=item_title_extractor,
+                    before_request=lambda url: throttle.wait_before_request(url), trace_logger=trace_logger)
             result = finalize_item_update_redirect(
                 repository, claim.record, pair, trace_logger=trace_logger,
                 attempt_id=claim.attempt_id, job_id=job_id, lease_token=claim.lease_token,

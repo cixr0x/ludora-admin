@@ -3,6 +3,7 @@ import json
 import socket
 import sys
 import unittest
+from contextlib import redirect_stderr
 from pathlib import Path
 from unittest.mock import patch
 from urllib.error import HTTPError, URLError
@@ -72,9 +73,10 @@ class AIItemClassificationTests(unittest.TestCase):
             http_error(504, request_id=last_id),
         ]
 
+        stderr = io.StringIO()
         with patch("ludora.ai_item_classification.urlopen", side_effect=errors) as transport, patch(
             "ludora.ai_item_classification.wait_for_discovery_delay"
-        ) as wait:
+        ) as wait, redirect_stderr(stderr):
             with self.assertRaisesRegex(RuntimeError, f"HTTP 504.*request_id={last_id}") as caught:
                 CodexApiItemClassifier(model="model")._request_classification(record)
 
@@ -82,6 +84,14 @@ class AIItemClassificationTests(unittest.TestCase):
         self.assertEqual(wait.call_count, 3)
         self.assertNotIn(first_id, str(caught.exception))
         self.assertIs(caught.exception.__cause__, errors[-1])
+        frames = [json.loads(line.removeprefix("@@LUDORA_API_EVENT@@")) for line in stderr.getvalue().splitlines()]
+        self.assertEqual([frame["attempt"] for frame in frames], [1, 2, 3, 4])
+        self.assertEqual([frame["willRetry"] for frame in frames], [True, True, True, False])
+        self.assertEqual([frame["kind"] for frame in frames], ["http", "timeout", "timeout", "http"])
+        self.assertEqual(frames[0]["providerRequestId"], first_id)
+        self.assertEqual(frames[-1]["providerRequestId"], last_id)
+        self.assertNotIn("localhost", stderr.getvalue())
+        self.assertNotIn("timed out", stderr.getvalue())
 
     def test_retries_a_stalled_http_error_body_only_for_504(self):
         class StalledBody(io.BytesIO):

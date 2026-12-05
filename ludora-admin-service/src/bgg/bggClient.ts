@@ -1,3 +1,4 @@
+import { fetchFromProvider, readProviderResponse } from '../apiErrorLogging.js';
 import { parseBggSearchResponse, parseBggThingResponse, parseBggVersionsResponse, type BggSearchItem, type BggThingDetails, type BggVersion } from './bggParser.js';
 import { BGG_REQUEST_TYPE } from './bggTypes.js';
 
@@ -67,8 +68,8 @@ export function createBggClient({
   }
 
   async function getXmlWithRetry(path: string, params: URLSearchParams, signal?: AbortSignal): Promise<string> {
-    while (true) {
-      const response = await sendXmlRequest(path, params, signal);
+    for (let attempt = 1; ; attempt += 1) {
+      const response = await sendXmlRequest(path, params, attempt, signal);
       if (response.status === 429) {
         await sleep(BGG_429_RETRY_DELAY_MS, signal);
         continue;
@@ -78,13 +79,13 @@ export function createBggClient({
         throw new BggApiError(`BGG API request failed with ${response.status}`, response.status);
       }
 
-      return response.text();
+      return readProviderResponse('bgg', path, attempt, () => response.text());
     }
   }
 
-  async function sendXmlRequest(path: string, params: URLSearchParams, signal?: AbortSignal): Promise<Response> {
+  async function sendXmlRequest(path: string, params: URLSearchParams, attempt: number, signal?: AbortSignal): Promise<Response> {
     await waitForRequestSlot(signal);
-    return fetch(`${normalizedBaseUrl}/${path}?${params.toString()}`, {
+    return fetchFromProvider('bgg', path, attempt, `${normalizedBaseUrl}/${path}?${params.toString()}`, {
       signal,
       headers: {
         Authorization: `Bearer ${apiToken}`,

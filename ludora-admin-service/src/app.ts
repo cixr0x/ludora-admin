@@ -1,6 +1,7 @@
 import cors from 'cors';
 import express, { type ErrorRequestHandler, type Express } from 'express';
 
+import { createClientErrorReportHandlers, markApiRoutePrefix, observeApiErrors, requestIdHeader } from './apiErrorLogging.js';
 import type { AmazonTitleExtractionService } from './amazonTitleExtraction/amazonTitleExtractionService.js';
 import type { AdminAuthOptions } from './auth/adminAuth.js';
 import { requireAdminAuth, requireInternalApiAuth } from './auth/adminAuth.js';
@@ -93,7 +94,11 @@ export function createApp({
 }: CreateAppOptions): Express {
   const app = express();
 
-  app.use(cors({ credentials: Boolean(adminAuth), origin: corsOrigin }));
+  app.use(cors({ credentials: Boolean(adminAuth), origin: corsOrigin, exposedHeaders: [requestIdHeader] }));
+  app.post('/client-errors', ...createClientErrorReportHandlers([
+    'auth', 'ai', 'feedback', 'operations', 'items', 'stores', 'discovery', 'front-page', 'other'
+  ]));
+  app.use(observeApiErrors());
   app.use(express.json());
   app.use(createHealthRouter());
   if (webBotAuthService) {
@@ -101,7 +106,8 @@ export function createApp({
   }
   if (adminAuth) {
     app.use(createAuthRouter(adminAuth));
-    app.use('/admin/feedback', createFeedbackRouter(database, adminAuth));
+    const feedbackPath = '/admin/feedback';
+    app.use(feedbackPath, markApiRoutePrefix(feedbackPath), createFeedbackRouter(database, adminAuth));
     app.use(requireAdminAuth(adminAuth));
   }
   app.use(createStoresRouter(database, storeProfileDetectionService));
@@ -121,8 +127,10 @@ export function createApp({
     app.use(createImageSimilarityRouter(imageSimilarityService));
   }
   if (webBotAuthService && adminAuth) {
+    const signaturesPath = '/admin/web-bot-auth/signatures';
     app.use(
-      '/admin/web-bot-auth/signatures',
+      signaturesPath,
+      markApiRoutePrefix(signaturesPath),
       requireInternalApiAuth(adminAuth),
       createWebBotAuthSigningRouter(webBotAuthService)
     );
@@ -153,6 +161,7 @@ export function createApp({
 
 const jsonErrorHandler: ErrorRequestHandler = (error, _request, response, _next) => {
   if (isJsonParseError(error)) {
+    response.locals.apiFailureCode = 'invalid_json';
     response.status(400).json({
       error: {
         message: 'Invalid JSON body'
@@ -163,10 +172,12 @@ const jsonErrorHandler: ErrorRequestHandler = (error, _request, response, _next)
 
   const databaseError = error as { code?: string; constraint?: string };
   if (databaseError.code === '23505' && databaseError.constraint === 'store_items_active_target_uidx') {
+    response.locals.apiFailureCode = 'active_store_item_conflict';
     response.status(409).json({ error: { message: 'Another active record already represents this target URL in this store. Disable it before activating this record.' } });
     return;
   }
   if (isDatabaseUnavailable(error)) {
+    response.locals.apiFailureCode = 'database_unavailable';
     response.status(503).json({ error: { message: 'Database temporarily unavailable' } });
     return;
   }

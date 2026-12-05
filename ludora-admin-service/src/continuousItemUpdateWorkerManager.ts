@@ -1,7 +1,10 @@
 import { execFile, spawn, type ChildProcessWithoutNullStreams, type SpawnOptionsWithoutStdio } from 'node:child_process';
 import path from 'node:path';
 
+import { forwardDiscoveryApiError } from './apiErrorLogging.js';
+
 const SHUTDOWN_GRACE_MS = 10_000;
+const MAX_PENDING_STDERR_CHARS = 16 * 1024;
 
 export type SpawnContinuousItemUpdateWorker = (
   command: string,
@@ -232,17 +235,32 @@ export function createContinuousItemUpdateWorkerManager({
       detached: process.platform !== 'win32'
     });
     child = spawnedChild;
+    let stderrBuffer = '';
+    function forwardStderr(line: string): void {
+      if (!forwardDiscoveryApiError(line)) process.stderr.write(`[continuous-item-update] ${line}`);
+    }
     spawnedChild.stdout.on('data', (chunk) => {
       process.stdout.write(`[continuous-item-update] ${String(chunk)}`);
       handleWorkerLifecycleOutput(spawnedChild, chunk);
     });
     spawnedChild.stderr.on('data', (chunk) => {
-      process.stderr.write(`[continuous-item-update] ${String(chunk)}`);
+      stderrBuffer += String(chunk);
+      let newlineIndex = stderrBuffer.indexOf('\n');
+      while (newlineIndex >= 0) {
+        forwardStderr(stderrBuffer.slice(0, newlineIndex + 1));
+        stderrBuffer = stderrBuffer.slice(newlineIndex + 1);
+        newlineIndex = stderrBuffer.indexOf('\n');
+      }
+      if (stderrBuffer.length > MAX_PENDING_STDERR_CHARS) {
+        process.stderr.write(`[continuous-item-update] ${stderrBuffer}`);
+        stderrBuffer = '';
+      }
     });
     spawnedChild.on('error', (error) => {
       console.error(`[continuous-item-update] failed to start: ${error.message}`);
     });
     spawnedChild.on('close', (code, signal) => {
+      if (stderrBuffer) forwardStderr(stderrBuffer);
       if (child !== spawnedChild) {
         return;
       }

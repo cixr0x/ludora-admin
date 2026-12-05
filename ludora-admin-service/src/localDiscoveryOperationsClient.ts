@@ -1,6 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams, type SpawnOptionsWithoutStdio } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
+import { discoveryApiEventPrefix, forwardDiscoveryApiError } from './apiErrorLogging.js';
 import { createDiscoveryProcessTree, type DiscoveryProcessTree } from './discoveryProcessTree.js';
 
 import {
@@ -226,15 +227,14 @@ export function createLocalDiscoveryOperationsClient({
     const onStderrData = (chunk: unknown): void => {
       const text = String(chunk);
       stderr += text;
-      if (run.type !== 'item_discovery') {
-        return;
-      }
 
       protocolBuffer += text;
       let newlineIndex = protocolBuffer.indexOf('\n');
       while (newlineIndex >= 0) {
         const line = protocolBuffer.slice(0, newlineIndex).replace(/\r$/, '');
         protocolBuffer = protocolBuffer.slice(newlineIndex + 1);
+        newlineIndex = protocolBuffer.indexOf('\n');
+        if (forwardDiscoveryApiError(line, run.id) || run.type !== 'item_discovery') continue;
         const eventPrefixIndex = line.indexOf(OPERATION_EVENT_PREFIX);
         if (eventPrefixIndex >= 0) {
           let event: unknown;
@@ -291,7 +291,6 @@ export function createLocalDiscoveryOperationsClient({
             return;
           }
         }
-        newlineIndex = protocolBuffer.indexOf('\n');
       }
     };
     const failBrowserProtocol = (message: string): void => {
@@ -755,7 +754,7 @@ function operationExitError(
     const lines = output.split(/\r?\n/);
     for (let index = lines.length - 1; index >= 0; index -= 1) {
       const line = lines[index].trim();
-      if (!line || line.startsWith(OPERATION_EVENT_PREFIX)) {
+      if (!line || line.startsWith(OPERATION_EVENT_PREFIX) || line.startsWith(discoveryApiEventPrefix)) {
         continue;
       }
       const structuredError = parseStructuredErrorLine(line);
@@ -797,7 +796,7 @@ function parseStructuredErrorLine(line: string): { code?: string; message: strin
 function diagnosticOutput(output: string): string {
   return output
     .split(/\r?\n/)
-    .filter((line) => !line.startsWith(OPERATION_EVENT_PREFIX))
+    .filter((line) => !line.startsWith(OPERATION_EVENT_PREFIX) && !line.startsWith(discoveryApiEventPrefix))
     .join('\n')
     .trim();
 }

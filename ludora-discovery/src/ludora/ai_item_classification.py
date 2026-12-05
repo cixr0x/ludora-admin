@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from http.client import HTTPException
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
+from ludora.api_error_logging import emit_api_failure
 from ludora.cancellation import CancellationToken, raise_if_cancelled
 from ludora.config import DEFAULT_CODEX_API_BASE_URL
 from ludora.item_classification import ClassificationResult, should_auto_confirm_classification
@@ -87,9 +89,12 @@ class CodexApiItemClassifier:
     def _request_classification(self, record: DiscoveryItemCandidateRecord) -> dict[str, object]:
         request = self._build_request(record)
         retries_remaining = MAX_CLASSIFIER_TIMEOUT_RETRIES if self.retry_timeouts else 0
+        attempt = 0
 
         while True:
             raise_if_cancelled(self.cancellation_token)
+            attempt += 1
+            started_at = time.monotonic()
             try:
                 with urlopen(request, timeout=self.timeout_seconds) as response:
                     return json.loads(response.read().decode("utf-8"))
@@ -98,20 +103,39 @@ class CodexApiItemClassifier:
                 should_retry = retries_remaining > 0 and exc.code == 504 and (
                     body_timed_out or _is_codex_timeout(body)
                 )
+                request_id = exc.headers.get("X-Request-ID") if exc.headers is not None else None
+                if not isinstance(request_id, str) or not re.fullmatch(r"call_[0-9a-f]{32}", request_id):
+                    request_id = None
+                emit_api_failure(
+                    "classifier.api_failed", attempt=attempt, will_retry=should_retry, started_at=started_at,
+                    kind="http", status=exc.code, provider_request_id=request_id,
+                )
                 if not should_retry:
                     message = body or exc.reason or "request failed"
-                    request_id = exc.headers.get("X-Request-ID") if exc.headers is not None else None
-                    correlation = ""
-                    if isinstance(request_id, str) and re.fullmatch(r"call_[0-9a-f]{32}", request_id):
-                        correlation = f" (request_id={request_id})"
+                    correlation = f" (request_id={request_id})" if request_id else ""
                     raise RuntimeError(
                         f"AI item classifier request failed with HTTP {exc.code}: {message}{correlation}"
                     ) from exc
             except OSError as exc:
                 reason = exc.reason if isinstance(exc, URLError) else exc
-                if not (retries_remaining and isinstance(reason, TimeoutError)):
+                timed_out = isinstance(reason, TimeoutError)
+                should_retry = retries_remaining > 0 and timed_out
+                emit_api_failure(
+                    "classifier.api_failed", attempt=attempt, will_retry=should_retry, started_at=started_at,
+                    kind="timeout" if timed_out else "network",
+                )
+                if not should_retry:
                     raise RuntimeError(f"AI item classifier request failed: {reason}") from exc
+            except HTTPException:
+                emit_api_failure(
+                    "classifier.api_failed", attempt=attempt, will_retry=False, started_at=started_at, kind="network",
+                )
+                raise
             except json.JSONDecodeError as exc:
+                emit_api_failure(
+                    "classifier.api_failed", attempt=attempt, will_retry=False, started_at=started_at,
+                    kind="invalid_response",
+                )
                 raise RuntimeError("AI item classifier returned invalid JSON response") from exc
 
             retries_remaining -= 1

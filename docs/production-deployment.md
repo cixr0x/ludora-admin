@@ -4,6 +4,8 @@ Last verified: 2026-07-14
 
 Use this runbook to deploy or recover the Ludora admin application and its private Codex-compatible API on the dedicated Google Cloud VM.
 
+See [API error logs](api-error-logging.md) for journal persistence and request correlation on both production VMs.
+
 ## Production Target
 
 | Setting | Value |

@@ -1,4 +1,5 @@
-const API_URL = import.meta.env.VITE_ADMIN_API_URL ?? 'http://127.0.0.1:4001';
+import { fetchAdminApi, readAdminResponse } from './apiFetch';
+
 const INVALID_DATA_ERROR = 'Invalid API response: data must be an array';
 
 type DataResponse<T> = {
@@ -500,10 +501,6 @@ export type StoreDiscoveryRun = {
   type: 'item_discovery' | 'item_embeddings' | 'item_update' | 'store_discovery';
 };
 
-function buildApiUrl(path: string) {
-  return `${API_URL.replace(/\/+$/, '')}/${path.replace(/^\/+/, '')}`;
-}
-
 let unauthorizedHandler: (() => void) | null = null;
 
 export function setUnauthorizedHandler(handler: (() => void) | null) {
@@ -526,11 +523,7 @@ async function fetchData<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 async function fetchEnvelope<T>(path: string, init?: RequestInit): Promise<DataResponse<T>> {
-  const url = buildApiUrl(path);
-  const response = await fetch(url, {
-    credentials: 'include',
-    ...(init ?? {})
-  });
+  const response = await fetchAdminApi(path, init);
 
   if (!response.ok) {
     if (response.status === 401) {
@@ -539,18 +532,18 @@ async function fetchEnvelope<T>(path: string, init?: RequestInit): Promise<DataR
     throw new Error(await readErrorMessage(response));
   }
 
-  return (await response.json()) as DataResponse<T>;
+  return readAdminResponse(path, response, () => response.json(), init) as Promise<DataResponse<T>>;
 }
 
 async function fetchBlob(path: string): Promise<Blob> {
-  const response = await fetch(buildApiUrl(path), { credentials: 'include' });
+  const response = await fetchAdminApi(path);
   if (!response.ok) {
     if (response.status === 401) {
       unauthorizedHandler?.();
     }
     throw new Error(await readErrorMessage(response));
   }
-  return response.blob();
+  return readAdminResponse(path, response, () => response.blob());
 }
 
 async function readErrorMessage(response: Response): Promise<string> {

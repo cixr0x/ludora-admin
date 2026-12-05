@@ -62,6 +62,7 @@ describe('review pair fingerprint display', () => {
     const fetch = vi.spyOn(globalThis, 'fetch')
       .mockImplementationOnce(() => new Promise<Response>((_resolve, reject) => { rejectFirst = reject; }))
       .mockImplementation(async () => response({ ...sift, hash_similarity: best }));
+    const similarityRequests = () => fetch.mock.calls.filter(([input]) => new URL(String(input)).pathname === '/admin/image-similarity');
     render(<Component {...props} />);
     const button = screen.getByRole('button', { name: 'Calculate similarities' });
     fireEvent.click(button);
@@ -69,19 +70,24 @@ describe('review pair fingerprint display', () => {
     expect(screen.getByRole('status', { name: 'Image similarity' })).toHaveTextContent('Estimating image similarity');
     expect(screen.getByRole('status', { name: 'Hash similarity' })).toHaveTextContent('Calculating');
     fireEvent.click(button);
-    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(similarityRequests()).toHaveLength(1);
     await act(async () => rejectFirst(new Error('offline')));
     await waitFor(() => expect(screen.getByRole('status', { name: 'Image similarity' })).toHaveTextContent('could not be estimated'));
     expect(screen.getByRole('status', { name: 'Image similarity' })).toHaveTextContent('offline');
     expect(screen.getByRole('status', { name: 'Hash similarity' })).toHaveTextContent('Unavailable');
     expect(button).toBeEnabled();
-    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(similarityRequests()).toHaveLength(1);
+    expect(fetch.mock.calls).toEqual(expect.arrayContaining([
+      [expect.stringMatching(/\/client-errors$/), expect.objectContaining({
+        body: JSON.stringify({ operation: 'other', method: 'POST', kind: 'network' })
+      })]
+    ]));
     fireEvent.click(button);
     await waitFor(() => expect(screen.getByRole('status', { name: 'Hash similarity' })).toHaveTextContent('85.94'));
-    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(similarityRequests()).toHaveLength(2);
     fireEvent.click(button);
     await waitFor(() => expect(button).toBeEnabled());
-    expect(fetch).toHaveBeenCalledTimes(3);
+    expect(similarityRequests()).toHaveLength(3);
   });
 
   it.each([

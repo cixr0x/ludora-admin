@@ -2,8 +2,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import time
+from http.client import HTTPException
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
+from ludora.api_error_logging import emit_api_failure
 from ludora.database import ItemSearchEmbeddingSource
 
 
@@ -25,13 +29,34 @@ class OpenAIEmbeddingClient:
             method="POST",
         )
 
-        with urlopen(request, timeout=60) as response:
-            payload = json.loads(response.read().decode("utf-8"))
+        started_at = time.monotonic()
+        try:
+            with urlopen(request, timeout=60) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+        except HTTPError as exc:
+            emit_api_failure(
+                "embeddings.api_failed", attempt=1, will_retry=False, started_at=started_at, kind="http", status=exc.code,
+            )
+            raise
+        except (OSError, HTTPException) as exc:
+            reason = exc.reason if isinstance(exc, URLError) else exc
+            emit_api_failure(
+                "embeddings.api_failed", attempt=1, will_retry=False, started_at=started_at,
+                kind="timeout" if isinstance(reason, TimeoutError) else "network",
+            )
+            raise
+        except ValueError:
+            emit_api_failure("embeddings.api_failed", attempt=1, will_retry=False, started_at=started_at, kind="invalid_response")
+            raise
 
-        embedding = payload.get("data", [{}])[0].get("embedding")
-        if not isinstance(embedding, list):
-            raise RuntimeError("OpenAI embeddings response did not include an embedding")
-        return [float(value) for value in embedding]
+        try:
+            embedding = payload.get("data", [{}])[0].get("embedding")
+            if not isinstance(embedding, list):
+                raise RuntimeError("OpenAI embeddings response did not include an embedding")
+            return [float(value) for value in embedding]
+        except (RuntimeError, AttributeError, IndexError, KeyError, TypeError, ValueError):
+            emit_api_failure("embeddings.api_failed", attempt=1, will_retry=False, started_at=started_at, kind="invalid_response")
+            raise
 
 
 def build_item_embedding_text(source: ItemSearchEmbeddingSource) -> str:

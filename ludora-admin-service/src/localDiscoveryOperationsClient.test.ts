@@ -71,6 +71,30 @@ function createClient(overrides: Partial<Parameters<typeof createLocalDiscoveryO
 }
 
 describe('local discovery operations client', () => {
+  it('forwards a safe classifier attempt with the operation run ID', async () => {
+    const stderr = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      const { client, spawned } = createClient();
+      const started = client.startItemDiscoveryRun({ all_stores: true });
+      const child = spawned[0].child;
+      child.acceptItemDiscovery();
+      const run = await started;
+
+      const frame = JSON.stringify({ event: 'classifier.api_failed', attempt: 1, willRetry: true, kind: 'http', status: 504, durationMs: 14, url: 'private-url' });
+      child.acceptItemDiscovery(`@@LUDORA_API_EVENT@@${frame.slice(0, 12)}`, `${frame.slice(12)}\n`);
+
+      expect(stderr).toHaveBeenCalledTimes(1);
+      const line = stderr.mock.calls[0][0];
+      expect(JSON.parse(line)).toMatchObject({
+        event: 'outbound_api_request_failed', provider: 'codexapi', operation: 'item_classifier',
+        runId: run.id, attempt: 1, willRetry: true, kind: 'http', status: 504, durationMs: 14
+      });
+      expect(line).not.toContain('private-url');
+    } finally {
+      stderr.mockRestore();
+    }
+  });
+
   it('launches Linux item discovery through the dedicated operation supervisor', async () => {
     const { client, spawned } = createClient({ platform: 'linux' });
     const started = client.startItemDiscoveryRun({ all_stores: true });

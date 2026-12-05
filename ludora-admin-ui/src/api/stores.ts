@@ -1,6 +1,5 @@
+import { fetchAdminApi, readAdminResponse } from './apiFetch';
 import type { AdminRecord, StoreInput } from './client';
-
-const API_URL = import.meta.env.VITE_ADMIN_API_URL ?? 'http://127.0.0.1:4001';
 
 export type StoreProfileDetection = {
   ai_used: boolean;
@@ -21,12 +20,12 @@ export type StoreItemStatistics = {
 
 export const storeStatisticsApi = {
   getItemStatistics: async (storeId: string, signal?: AbortSignal): Promise<StoreItemStatistics> => {
-    const response = await fetch(`${API_URL}/stores/${encodeURIComponent(storeId)}/item-statistics`, {
-      credentials: 'include',
+    const path = `/stores/${encodeURIComponent(storeId)}/item-statistics`;
+    const response = await fetchAdminApi(path, {
       method: 'GET',
       signal
     });
-    return readResponse<StoreItemStatistics>(response);
+    return readResponse<StoreItemStatistics>(path, response, { signal });
   }
 };
 
@@ -37,17 +36,16 @@ export const storeCreationApi = {
 };
 
 async function sendJson<T>(path: string, body: unknown): Promise<T> {
-  const response = await fetch(`${API_URL}${path}`, {
+  const response = await fetchAdminApi(path, {
     body: JSON.stringify(body),
-    credentials: 'include',
     headers: { 'Content-Type': 'application/json' },
     method: 'POST'
   });
-  return readResponse<T>(response);
+  return readResponse<T>(path, response, { method: 'POST' });
 }
 
-async function readResponse<T>(response: Response): Promise<T> {
-  const payload = (await response.json().catch(() => ({}))) as {
+async function readResponse<T>(path: string, response: Response, init?: RequestInit): Promise<T> {
+  const payload = (await readAdminResponse(path, response, () => response.json(), init).catch(() => ({}))) as {
     data?: T;
     error?: { message?: string };
   };
