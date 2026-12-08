@@ -1,0 +1,11 @@
+{
+  "manifest_version": 3,
+  "name": "Import a website game into Ludora",
+  "version": "1.0.0",
+  "description": "Captures the active game page and opens a draft for review in Ludora Admin.",
+  "minimum_chrome_version": "110",
+  "permissions": ["activeTab", "scripting"],
+  "host_permissions": ["https://admin.ludora.bobbycrimson.com/*"],
+  "action": { "default_title": "Send this game page to Ludora Admin" },
+  "background": { "service_worker": "background.js" }
+}

@@ -218,6 +218,7 @@ const itemDetailFields: ItemDetailField[] = [
   { key: 'parent_item_id', label: 'Parent Item ID' },
   { key: 'bgg_id', label: 'BGG ID' },
   { gridColumn: { md: 'span 2' }, key: 'bgg_url', label: 'BGG URL' },
+  { gridColumn: { md: 'span 2' }, key: 'source_website_url', label: 'Source website', readOnly: true },
   { key: 'bgg_last_sync_at', label: 'BGG Last Sync At', readOnly: true },
   { key: 'year_published', label: 'Year Published' },
   { key: 'rating', label: 'Rating' },

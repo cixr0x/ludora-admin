@@ -40,6 +40,9 @@ import type { ProductDetailsEnrichmentService } from './productDetailsExtraction
 import type { StoreProfileDetectionService } from './storeProfileDetection/storeProfileDetectionService.js';
 import type { StoreItemUpdateScheduleManager } from './storeItemUpdateScheduleManager.js';
 import type { WebBotAuthService } from './webBotAuth/webBotAuthService.js';
+import { createWebsiteImportsRouter, websiteImportsPath } from './routes/websiteImports.js';
+import type { WebsiteExtraction } from './websiteImports/websiteExtraction.js';
+import type { WebsiteCoverService } from './websiteImports/websiteImage.js';
 
 type HttpError = Error & {
   status?: number;
@@ -69,6 +72,8 @@ type CreateAppOptions = {
   translationService?: TranslationService;
   verifiedSitemapStoreIds?: readonly string[];
   webBotAuthService?: WebBotAuthService;
+  websiteExtraction?: WebsiteExtraction;
+  websiteCoverService?: WebsiteCoverService;
 };
 
 export function createApp({
@@ -93,7 +98,9 @@ export function createApp({
   perStoreSchedule,
   translationService,
   verifiedSitemapStoreIds,
-  webBotAuthService
+  webBotAuthService,
+  websiteExtraction,
+  websiteCoverService
 }: CreateAppOptions): Express {
   const app = express();
 
@@ -102,6 +109,12 @@ export function createApp({
   app.post('/client-errors', suppressApiFailureLog, ...createClientErrorReportHandlers([
     'auth', 'ai', 'feedback', 'operations', 'items', 'stores', 'discovery', 'front-page', 'other'
   ]));
+  app.use(
+    websiteImportsPath,
+    markApiRoutePrefix(websiteImportsPath),
+    ...(adminAuth ? [requireAdminAuth(adminAuth)] : []),
+    createWebsiteImportsRouter(database, websiteExtraction, websiteCoverService)
+  );
   app.use(express.json());
   app.use(createHealthRouter());
   if (webBotAuthService) {

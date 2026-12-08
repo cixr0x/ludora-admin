@@ -46,6 +46,7 @@ export type AdminSection =
   | 'operations-item-embeddings'
   | 'operations-image-optimization'
   | 'items'
+  | 'website-import'
   | 'front-page-category-options'
   | 'front-page-category-products'
   | 'front-page-preview'
@@ -89,7 +90,8 @@ const navigationItems: NavigationItem[] = [
 ];
 
 function isNavigationItemSelected(item: NavigationItem, activeSection: AdminSection) {
-  return item.id === activeSection || Boolean(item.children?.some((child) => child.id === activeSection));
+  return item.id === activeSection || (item.id === 'items' && activeSection === 'website-import') ||
+    Boolean(item.children?.some((child) => child.id === activeSection));
 }
 
 type AdminLayoutProps = {

@@ -18,6 +18,7 @@ import { StoreItemDiscoveryLogPage } from './pages/StoreItemDiscoveryLogPage';
 import { StoreItemUpdateHistoryPage } from './pages/StoreItemUpdateHistoryPage';
 import { StoreItemUpdateMonitorPage } from './pages/StoreItemUpdateMonitorPage';
 import { StoresPage } from './pages/StoresPage';
+import { WebsiteImportPage } from './pages/WebsiteImportPage';
 
 const theme = createTheme({
   palette: {
@@ -56,6 +57,7 @@ const adminSections: AdminSection[] = [
   'operations-item-embeddings',
   'operations-image-optimization',
   'items',
+  'website-import',
   'front-page-category-options',
   'front-page-category-products',
   'front-page-categories',
@@ -161,6 +163,8 @@ function renderSection(
       return <OperationsPage operation="image_optimization" />;
     case 'items':
       return <ItemsPage selectedItemId={selectedId} onClearSelectedItemId={() => navigate('items')} />;
+    case 'website-import':
+      return <WebsiteImportPage id={selectedId} onOpenItem={navigateToItem} />;
     case 'front-page-category-options':
       return <FrontPageCategoryOptionsPage onOpenProducts={navigateToFrontPageCategoryProducts} />;
     case 'front-page-category-products':

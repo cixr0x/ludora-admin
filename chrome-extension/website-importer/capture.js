@@ -1,0 +1,141 @@
+// Chrome serializes this function into the active tab's isolated world.
+function captureWebsite(page = document, view = window) {
+  const textLimit = 12_000;
+  const selectionLimit = 4_000;
+  const metadata = [];
+  const images = [];
+  const headings = [];
+  const clean = (value, limit) => value.slice(0, limit * 2).replace(/\s+/gu, ' ').trim().slice(0, limit);
+  const ignored = 'script,style,template,noscript,iframe,form,input,textarea,select,button,[contenteditable]:not([contenteditable="false"]),[aria-hidden="true"],[hidden],nav,footer,aside,[role="navigation"]';
+
+  function addMetadata(key, value) {
+    if (typeof value !== 'string' || metadata.length >= 16) return;
+    const text = clean(value, 500);
+    if (text && !metadata.some((entry) => entry.key === key && entry.value === text)) metadata.push({ key, value: text });
+  }
+
+  function addImage(value) {
+    if (typeof value !== 'string' || !value || value.length > 1_500 || images.length >= 10) return;
+    try {
+      const url = new view.URL(value, page.baseURI);
+      if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) return;
+      url.hash = '';
+      if (url.href.length <= 1_500 && !images.includes(url.href)) images.push(url.href);
+    } catch {
+      // The page may contain relative URLs with malformed bases or invalid metadata.
+    }
+  }
+
+  for (const meta of Array.from(page.querySelectorAll('head meta')).slice(0, 120)) {
+    const key = (meta.getAttribute('property') || meta.getAttribute('name') || '').toLowerCase();
+    const content = meta.content;
+    if (['og:image', 'og:image:url', 'og:image:secure_url', 'twitter:image', 'twitter:image:src'].includes(key)) {
+      addImage(content);
+    } else if (['og:title', 'og:description', 'og:locale', 'description', 'twitter:title', 'twitter:description'].includes(key)) {
+      addMetadata(key, content);
+    }
+  }
+
+  if (page.documentElement.lang) addMetadata('html.lang', page.documentElement.lang);
+  for (const script of Array.from(page.querySelectorAll('script[type="application/ld+json"]')).slice(0, 12)) {
+    const source = script.textContent || '';
+    if (source.length > 45_000) continue;
+    try {
+      readStructured(JSON.parse(source));
+    } catch {
+      // Invalid structured metadata does not prevent capture.
+    }
+  }
+
+  function readStructured(input) {
+    const queue = [input];
+    for (let index = 0; index < queue.length && index < 60; index++) {
+      const entry = queue[index];
+      if (Array.isArray(entry)) {
+        queue.push(...entry.slice(0, 15));
+        continue;
+      }
+      if (!entry || typeof entry !== 'object') continue;
+      if (entry['@graph']) queue.push(entry['@graph']);
+      if (entry.mainEntity) queue.push(entry.mainEntity);
+      const type = Array.isArray(entry['@type']) ? entry['@type'] : [entry['@type']];
+      if (!type.some((value) => typeof value === 'string' && /(?:^|\/)(?:Product|IndividualProduct|Game|BoardGame)$/i.test(value))) continue;
+      for (const field of ['name', 'description', 'inLanguage', 'datePublished', 'numberOfPlayers', 'gamePlayMode', 'playTime', 'typicalAgeRange', 'publisher', 'brand', 'designer', 'creator', 'author', 'illustrator', 'genre']) {
+        const values = Array.isArray(entry[field]) ? entry[field].slice(0, 6) : [entry[field]];
+        for (const value of values) {
+          if (typeof value === 'number') addMetadata('schema.' + field, String(value));
+          else if (value && typeof value === 'object' && field === 'numberOfPlayers') {
+            for (const bound of ['minValue', 'maxValue', 'value']) {
+              if (typeof value[bound] === 'number' || typeof value[bound] === 'string') {
+                addMetadata('schema.numberOfPlayers.' + bound, String(value[bound]));
+              }
+            }
+          } else {
+            addMetadata('schema.' + field, typeof value === 'object' ? value?.name : value);
+          }
+        }
+      }
+      const candidates = Array.isArray(entry.image) ? entry.image.slice(0, 10) : [entry.image];
+      for (const candidate of candidates) addImage(typeof candidate === 'object' ? candidate?.contentUrl || candidate?.url : candidate);
+    }
+  }
+
+  const main = page.querySelector('main,[role="main"],article');
+  const root = main && visible(main) && !main.closest(ignored) ? main : page.body;
+  const selected = view.getSelection();
+  const range = selected?.rangeCount && !selected.isCollapsed ? selected.getRangeAt(0) : null;
+  let text = '';
+  let selection = '';
+  let currentHeading = null;
+  let headingText = '';
+
+  function visible(element) {
+    const style = view.getComputedStyle(element);
+    return style.display !== 'none' && style.visibility !== 'hidden' && style.visibility !== 'collapse' && style.opacity !== '0';
+  }
+
+  function collectHeading(nextHeading, value) {
+    if (currentHeading !== nextHeading) {
+      if (headingText && headings.length < 12) headings.push(headingText);
+      currentHeading = nextHeading;
+      headingText = '';
+    }
+    if (currentHeading && headings.length < 12) headingText = join(headingText, value, 200);
+  }
+
+  function join(existing, value, limit) {
+    return (existing ? existing + ' ' + value : value).slice(0, limit);
+  }
+
+  // Start at body so a deliberate selection can narrow content outside the main element.
+  if (page.body) {
+    const filter = view.NodeFilter;
+    const walker = page.createTreeWalker(page.body, filter.SHOW_ELEMENT | filter.SHOW_TEXT, {
+      acceptNode(node) {
+        if (node.nodeType === 1 && (node.matches(ignored) || !visible(node))) return filter.FILTER_REJECT;
+        return filter.FILTER_ACCEPT;
+      }
+    });
+    for (let node = walker.nextNode(), visited = 0; node && visited < 9_000; node = walker.nextNode(), visited++) {
+      if (node.nodeType === 1) {
+        if (root?.contains(node) && node.tagName === 'IMG') addImage(node.currentSrc || node.getAttribute('src'));
+        continue;
+      }
+      if (root?.contains(node) && text.length < textLimit) {
+        const value = clean(node.data, textLimit - text.length);
+        if (value) {
+          text = join(text, value, textLimit);
+          collectHeading(node.parentElement?.closest('h1,h2,h3,h4,[role="heading"]') || null, value);
+        }
+      }
+      if (range && selection.length < selectionLimit && range.intersectsNode(node)) {
+        const start = range.startContainer === node ? range.startOffset : 0;
+        const end = range.endContainer === node ? range.endOffset : node.length;
+        const value = clean(node.data.slice(start, Math.min(end, start + selectionLimit * 2)), selectionLimit - selection.length);
+        if (value) selection = join(selection, value, selectionLimit);
+      }
+    }
+  }
+  collectHeading(null, '');
+  return { sourceUrl: view.location.href, title: clean(page.title, 250), text, selection, headings, metadata, images };
+}

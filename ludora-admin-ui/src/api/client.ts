@@ -1,4 +1,8 @@
-import { fetchAdminApi, readAdminResponse } from './apiFetch';
+import { adminApiUrl, fetchAdminApi, readAdminResponse } from './apiFetch';
+import type {
+  WebsiteCatalogOption, WebsiteDuplicate, WebsiteImportCapture, WebsiteImportSuggestion,
+  WebsiteLookupKind, WebsiteReviewedGame, WebsiteReviewedTitles
+} from './websiteImportTypes';
 
 const INVALID_DATA_ERROR = 'Invalid API response: data must be an array';
 
@@ -13,8 +17,15 @@ type DataResponse<T> = {
 type ErrorResponse = {
   error?: {
     message?: string;
+    itemId?: string;
   };
 };
+
+export class WebsiteImportConflict extends Error {
+  constructor(message: string, public readonly itemId: string) {
+    super(message);
+  }
+}
 
 export type AdminRecord = Record<string, unknown>;
 
@@ -529,7 +540,7 @@ async function fetchEnvelope<T>(path: string, init?: RequestInit): Promise<DataR
     if (response.status === 401) {
       unauthorizedHandler?.();
     }
-    throw new Error(await readErrorMessage(response));
+    throw await readApiError(response);
   }
 
   return readAdminResponse(path, response, () => response.json(), init) as Promise<DataResponse<T>>;
@@ -541,21 +552,25 @@ async function fetchBlob(path: string): Promise<Blob> {
     if (response.status === 401) {
       unauthorizedHandler?.();
     }
-    throw new Error(await readErrorMessage(response));
+    throw await readApiError(response);
   }
   return readAdminResponse(path, response, () => response.blob());
 }
 
-async function readErrorMessage(response: Response): Promise<string> {
+async function readApiError(response: Response): Promise<Error> {
   try {
     const payload = (await response.json()) as ErrorResponse;
     if (payload.error?.message) {
-      return payload.error.message;
+      const id = payload.error.itemId;
+      if (response.status === 409 && typeof id === 'string' && /^[1-9]\d*$/.test(id)) {
+        return new WebsiteImportConflict(payload.error.message, id);
+      }
+      return new Error(payload.error.message);
     }
   } catch {
     // Fall back to the status code when the server does not return a JSON error envelope.
   }
-  return `Request failed with ${response.status}`;
+  return new Error('Request failed with ' + response.status);
 }
 
 async function fetchPagedRows<T extends AdminRecord>(
@@ -599,6 +614,10 @@ function sendJson<T>(path: string, method: 'PATCH' | 'POST', body: unknown): Pro
     headers: { 'Content-Type': 'application/json' },
     method
   });
+}
+
+function websiteImportPath(id: string) {
+  return '/admin/website-imports/' + encodeURIComponent(id);
 }
 
 function pagedPath(path: string, query: TableQuery) {
@@ -786,6 +805,19 @@ export const adminApi = {
   getListingCandidates: () => fetchRows('/discovery/listings'),
   generateDescription: (input: DescriptionGenerationInput) =>
     sendJson<DescriptionGenerationResult>('/admin/description-generations', 'POST', input),
+  getWebsiteImport: (id: string, signal?: AbortSignal) =>
+    fetchData<WebsiteImportCapture>(websiteImportPath(id), { signal }),
+  extractWebsiteImport: (id: string) =>
+    sendJson<WebsiteImportSuggestion>(websiteImportPath(id) + '/extract', 'POST', {}),
+  checkWebsiteDuplicates: (id: string, titles: WebsiteReviewedTitles, signal?: AbortSignal) =>
+    fetchData<WebsiteDuplicate[]>(websiteImportPath(id) + '/duplicates', {
+      method: 'POST', body: JSON.stringify(titles), headers: { 'Content-Type': 'application/json' }, signal
+    }),
+  getWebsiteImportOptions: (id: string, kind: WebsiteLookupKind, q: string, signal?: AbortSignal) =>
+    fetchData<WebsiteCatalogOption[]>(websiteImportPath(id) + '/options?' + new URLSearchParams({ kind, q }), { signal }),
+  websiteCoverUrl: (id: string, index: number) => adminApiUrl(websiteImportPath(id) + '/covers/' + index),
+  saveWebsiteImport: (id: string, draft: WebsiteReviewedGame) =>
+    sendJson<{ id: string }>(websiteImportPath(id) + '/save', 'POST', draft),
   getOfferReviews: () => fetchRows('/admin/discovery/offer-reviews'),
   getOfferReviewsPage: (query: TableQuery) => fetchPagedRows<AdminRecord>(pagedPath('/admin/discovery/offer-reviews', query), query),
   getNextOfferReview: (excludedCandidateIds: string[]) => {

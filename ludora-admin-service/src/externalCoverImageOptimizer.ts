@@ -360,17 +360,22 @@ async function inspectImage(url: string): Promise<RemoteImageInspection> {
   };
 }
 
-export async function downloadImageWithLimit(url: string): Promise<Buffer> {
-  const response = await fetch(url, {
+export async function downloadImageWithLimit(url: string, {
+  fetchImage = fetch as (url: string, options: RequestInit) => Promise<Response>,
+  maxDownloadBytes = DEFAULT_MAX_DOWNLOAD_BYTES,
+  timeoutMs = 30_000
+} = {}): Promise<Buffer> {
+  const response = await fetchImage(url, {
     headers: { ...userAgentHeaders(), 'Cache-Control': 'no-cache' },
-    signal: AbortSignal.timeout(30_000)
+    signal: AbortSignal.timeout(timeoutMs)
   });
   if (!response.ok) {
     throw new Error(`Could not download image: ${response.status} ${response.statusText}`);
   }
 
   const contentLength = numberOrNull(response.headers.get('content-length'));
-  if (contentLength !== null && contentLength > DEFAULT_MAX_DOWNLOAD_BYTES) {
+  if (contentLength !== null && contentLength > maxDownloadBytes) {
+    await response.body?.cancel();
     throw new Error(`Image is too large to download safely: ${contentLength} bytes`);
   }
   if (!response.body) {
@@ -387,7 +392,8 @@ export async function downloadImageWithLimit(url: string): Promise<Buffer> {
     }
     const chunk = Buffer.from(value);
     totalBytes += chunk.length;
-    if (totalBytes > DEFAULT_MAX_DOWNLOAD_BYTES) {
+    if (totalBytes > maxDownloadBytes) {
+      await reader.cancel();
       throw new Error(`Image exceeded safe download limit: ${totalBytes} bytes`);
     }
     chunks.push(chunk);

@@ -45,7 +45,7 @@ export async function fetchAdminApi(path: string, init?: RequestInit): Promise<R
   const startedAt = performance.now();
   let response: Response;
   try {
-    response = await fetch(`${apiUrl}${normalizedPath}`, { credentials: 'include', ...init });
+    response = await fetch(adminApiUrl(normalizedPath), { credentials: 'include', ...init });
   } catch (error) {
     reportError(normalizedPath, init, startedAt, error);
     throw error;
@@ -56,6 +56,10 @@ export async function fetchAdminApi(path: string, init?: RequestInit): Promise<R
     report(normalizedPath, init, startedAt, { kind: 'http', status: response.status, requestId: getRequestId(response) });
   }
   return response;
+}
+
+export function adminApiUrl(path: string): string {
+  return apiUrl + '/' + path.replace(/^\/+/, '');
 }
 
 export async function readAdminResponse<T>(path: string, response: Response, read: () => Promise<T>, init?: RequestInit): Promise<T> {

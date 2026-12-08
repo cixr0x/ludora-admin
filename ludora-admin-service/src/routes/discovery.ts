@@ -1280,7 +1280,7 @@ export function createDiscoveryRouter(
           thing_cache.raw_xml as bgg_thing_raw_xml,
           thing_cache.parsed_json as bgg_thing_parsed_json
         from (
-          select ${itemSelect}
+          select ${itemSelect}, to_jsonb(items)->>'source_website_url' as source_website_url
           from items
           where id = $1
         ) item_record

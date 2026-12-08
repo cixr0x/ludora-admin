@@ -47,6 +47,8 @@ import { createStoreItemUpdateScheduleService } from './storeItemUpdateScheduleS
 import { createOpenAiTranslationClient } from './translation/openAiTranslationClient.js';
 import { createTranslationService } from './translation/translationService.js';
 import { createWebBotAuthService } from './webBotAuth/webBotAuthService.js';
+import { createWebsiteExtraction } from './websiteImports/websiteExtraction.js';
+import { createWebsiteCoverService } from './websiteImports/websiteImage.js';
 
 const config = loadConfig();
 const internalApiToken = config.internalApiToken ?? randomBytes(32).toString('hex');
@@ -220,7 +222,9 @@ const app = createApp({
   perStoreSchedule,
   translationService,
   verifiedSitemapStoreIds,
-  webBotAuthService
+  webBotAuthService,
+  websiteExtraction: createWebsiteExtraction({ ...codexOptions, model: config.codexAiModel }),
+  websiteCoverService: createWebsiteCoverService(externalCoverImageOptimizerDependencies, catalogImageHasher)
 });
 
 const server = app.listen(config.port, config.host, () => {
