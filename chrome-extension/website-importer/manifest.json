@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Import a website game into Ludora",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Captures the active game page and opens a draft for review in Ludora Admin.",
   "minimum_chrome_version": "110",
   "permissions": ["activeTab", "scripting"],

@@ -31,6 +31,8 @@ chrome.action.onClicked.addListener(async (tab) => {
     const { data } = await response.json();
     if (typeof data?.id !== 'string' || !/^[a-f0-9-]{36}$/i.test(data.id)) throw new Error('Invalid capture reference');
     const review = new URL(adminTarget.ui);
+    // Fragments do not affect the HTTP cache key. Keep the capture reference in the fragment.
+    review.searchParams.set('website_import_reload', crypto.randomUUID());
     review.hash = 'website-import?id=' + encodeURIComponent(data.id);
     await chrome.tabs.create({ url: review.href });
   } catch {
