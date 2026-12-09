@@ -1777,97 +1777,79 @@ class DatabaseRepositoryTests(unittest.TestCase):
         self.assertEqual(error_params, ("BGG client is not configured", 58))
         self.assertEqual(connection.commits, 3)
 
-    def test_exhausted_match_recovers_only_a_new_successful_processing_state(self):
+    def test_exhausted_match_only_writes_an_error_when_processing_has_not_advanced(self):
         previous = datetime(2026, 12, 9, 12, 0, 0, 123456, tzinfo=timezone.utc)
-        completed = datetime(2026, 12, 9, 12, 0, 1, 654321, tzinfo=timezone.utc)
-        for scenario, is_new, prior_timestamp, new_error, status, recovery_available in [
-            ("new row without a match", True, None, None, 503, True),
-            ("new row matched", True, None, "", 503, True),
-            ("prior failure unchanged", False, previous, None, 503, True),
-            ("prior failure superseded by a match", False, previous, "", 503, True),
-            ("later failure", False, previous, "Admin matching failed", 503, True),
-            ("read fails after later match", False, previous, "", 503, False),
-            ("permanent HTTP failure after later match", False, previous, "", 403, True),
+        linked = datetime(2026, 12, 9, 12, 0, 1, 654321, tzinfo=timezone.utc)
+        terminal_error = "Admin item matcher failed with 503: Database temporarily unavailable"
+        for scenario, prior_timestamp, current_timestamp in [
+            ("new row unchanged", None, None),
+            ("new row linked", None, linked),
+            ("prior failure unchanged", previous, previous),
+            ("prior failure superseded by a link", previous, linked),
         ]:
             with self.subTest(scenario=scenario):
-                http_message = "Database temporarily unavailable" if status == 503 else "Forbidden"
-                terminal_error = f"Admin item matcher failed with {status}: {http_message}"
-                recovered = status == 503 and new_error == "" and recovery_available
                 prior_error = "Previous match failed" if prior_timestamp else ""
-                rows = [None, (42, "PENDING", None)] if is_new else [
+                rows = [None, (42, "PENDING", None)] if prior_timestamp is None else [
                     (42, "PENDING", None, "NONE", prior_timestamp, prior_error)
                 ]
+                if current_timestamp != prior_timestamp:
+                    # A read of the linked row can see classification before the full Admin match finishes.
+                    rows.append((True, True))
                 connection = FakeConnection(fetchone_rows=rows)
                 repository = DiscoveryRepository(connection)
-                record = replace(confirmed_store_item_record(), processed_at="2020-01-01T00:00:00Z")
+                record = replace(
+                    confirmed_store_item_record(), processed_at="2020-01-01T00:00:00Z",
+                    is_boardgame_confirmed=False,
+                )
                 trace_logger = Mock()
                 matcher = AdminItemMatcher(
                     "http://admin.test", repository, retry_transient_failures=True, trace_logger=trace_logger
                 )
                 cursor_execute = connection.cursor_instance.execute
-                current_timestamp = prior_timestamp
                 current_error = prior_error
-                called_recovery_read = False
+                stored_timestamp = prior_timestamp
 
                 def execute(sql, params):
-                    nonlocal current_error, called_recovery_read
+                    nonlocal current_error
                     cursor_execute(sql, params)
-                    current_value = str(current_timestamp) if current_timestamp is not None else None
                     if "set processing_error = %s" in sql:
-                        applied = "processed_at is not distinct from" not in sql or params[2] == current_value
+                        stored_value = str(stored_timestamp) if stored_timestamp is not None else None
+                        applied = "processed_at is not distinct from" not in sql or params[2] == stored_value
                         connection.cursor_instance.rowcount = int(applied)
                         if applied:
                             current_error = params[0]
-                    elif "select is_boardgame, is_boardgame_confirmed" in sql:
-                        called_recovery_read = True
-                        if not recovery_available:
-                            raise OSError("Database read disconnected")
-                        self.assertIn("processed_at is not null", sql)
-                        self.assertIn("processed_at is distinct from %s::timestamptz", sql)
-                        self.assertIn("coalesce(processing_error, '') = ''", sql)
-                        self.assertEqual(params, (42, str(prior_timestamp) if prior_timestamp is not None else None))
-                        if current_value is not None and current_value != params[1] and not current_error:
-                            connection.cursor_instance.fetchone_rows.append((False, True))
 
                 def fail_final_read(*_args, **_kwargs):
-                    nonlocal current_timestamp, current_error
-                    if new_error is not None:
-                        current_timestamp = completed
-                        current_error = new_error
+                    nonlocal stored_timestamp, current_error
+                    if current_timestamp != prior_timestamp:
+                        stored_timestamp = current_timestamp
+                        current_error = ""
                     raise HTTPError(
-                        "http://admin.test/discovery/listings/42/confirm-boardgame", status, http_message, {},
-                        io.BytesIO(json.dumps({"error": {"message": http_message}}).encode()),
-                    )
-
-                def prepare_candidate():
-                    return prepare_discovery_candidate(
-                        record, repository, item_classifier=lambda _: None, item_processor=matcher
+                        "http://admin.test/discovery/listings/42/confirm-boardgame", 503, "Service Unavailable", {},
+                        io.BytesIO(b'{"error":{"message":"Database temporarily unavailable"}}'),
                     )
 
                 with patch.object(connection.cursor_instance, "execute", side_effect=execute), patch(
                     "ludora.admin_matching.urlopen", side_effect=fail_final_read
                 ) as urlopen, patch("ludora.admin_matching.wait_for_discovery_delay"):
-                    if recovered:
-                        result = prepare_candidate()
-                        self.assertTrue(result.activate_if_ready)
-                        self.assertFalse(record.is_boardgame)
-                        self.assertTrue(record.is_boardgame_confirmed)
-                    else:
-                        with self.assertRaisesRegex(RuntimeError, f"^{terminal_error}$"):
-                            prepare_candidate()
+                    with self.assertRaisesRegex(RuntimeError, f"^{terminal_error}$"):
+                        prepare_discovery_candidate(
+                            record, repository, item_classifier=lambda _: None, item_processor=matcher
+                        )
 
-                self.assertEqual(urlopen.call_count, 4 if status == 503 else 1)
-                self.assertEqual(current_error, terminal_error if new_error is None else new_error)
-                self.assertEqual(called_recovery_read, new_error is not None and status == 503)
-                self.assertEqual(len(connection.cursor_instance.executions), 5 if called_recovery_read else 4)
+                self.assertEqual(urlopen.call_count, 4)
+                self.assertEqual(current_error, terminal_error if current_timestamp == prior_timestamp else "")
+                self.assertEqual(len(connection.cursor_instance.executions), 4)
+                self.assertEqual(connection.commits, 2)
                 expected_timestamp = str(prior_timestamp) if prior_timestamp is not None else None
                 self.assertEqual(record.processed_at, expected_timestamp)
-                sql, params = connection.cursor_instance.executions[3]
+                self.assertFalse(record.is_boardgame_confirmed)
+                sql, params = connection.cursor_instance.executions[-1]
                 self.assertIn("where id = %s and processed_at is not distinct from %s::timestamptz", " ".join(sql.split()))
                 self.assertEqual(params, (terminal_error, 42, expected_timestamp))
                 trace_logger.log.assert_called_with(
-                    "admin_matcher.request.recovered" if recovered else "admin_matcher.request.failed",
-                    candidate_id=42, error=terminal_error, source_url=record.source_url, status_code=status,
+                    "admin_matcher.request.failed", candidate_id=42, error=terminal_error,
+                    source_url=record.source_url, status_code=503,
                 )
 
     def test_lists_item_search_embedding_sources_with_taxonomy(self):

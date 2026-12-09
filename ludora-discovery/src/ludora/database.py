@@ -2371,8 +2371,8 @@ class DiscoveryRepository:
         error: str,
         *,
         expected_processed_at: str | None | _ProcessedAtGuard = _ProcessedAtGuard.UNGUARDED,
-    ) -> bool | None:
-        """Return whether a guarded write applied. Passing None expects SQL NULL."""
+    ) -> None:
+        """Record failure if the supplied processing snapshot still matches."""
         predicate = "where id = %s"
         params: tuple[str | int | None, ...] = (error, candidate_id)
         guarded = expected_processed_at is not _ProcessedAtGuard.UNGUARDED
@@ -2391,36 +2391,11 @@ class DiscoveryRepository:
                     """,
                     params,
                 )
-                updated = cursor.rowcount > 0 if guarded else None
             self.connection.commit()
         except Exception:
             if guarded:
                 self.connection.rollback()
             raise
-        return updated
-
-    def get_newer_completed_item_candidate_classification(
-        self, candidate_id: int, *, previous_processed_at: str | None
-    ) -> tuple[bool, bool] | None:
-        try:
-            with self.connection.cursor() as cursor:
-                cursor.execute(
-                    """
-                    select is_boardgame, is_boardgame_confirmed
-                    from store_items
-                    where id = %s
-                      and processed_at is not null
-                      and processed_at is distinct from %s::timestamptz
-                      and coalesce(processing_error, '') = ''
-                    """,
-                    (candidate_id, previous_processed_at),
-                )
-                row = cursor.fetchone()
-            self.connection.commit()
-        except Exception:
-            self.connection.rollback()
-            raise
-        return (row[0], row[1]) if row is not None else None
 
     def _mark_item_candidate_no_match(self, candidate_id: int, reasons: list[str]) -> None:
         with self.connection.cursor() as cursor:
