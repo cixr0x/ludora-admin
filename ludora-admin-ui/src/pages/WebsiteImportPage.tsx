@@ -27,13 +27,12 @@ type Draft = {
 };
 
 function makeDraft(suggestion?: WebsiteImportSuggestion | null): Draft {
-  const description = suggestion?.description ?? '';
   return {
     title: suggestion?.title ?? '',
     spanishTitle: '',
     itemType: suggestion?.itemType ?? '',
-    description,
-    descriptionEs: /^es(?:-|$)/i.test(suggestion?.language ?? '') ? description : '',
+    description: suggestion?.description ?? '',
+    descriptionEs: '',
     shortDescription: '',
     numbers: Object.fromEntries(websiteNumberFields.map(([field]) => [field, String(suggestion?.[field] ?? '')])) as Draft['numbers'],
     coverIndex: suggestion?.coverIndex ?? null,

@@ -70,3 +70,34 @@ it('preserves manual edits after retrying failed extraction and fills untouched 
   expect(screen.getByRole('spinbutton', { name: 'Minimum age' })).toHaveValue(12);
   expect(screen.getByLabelText('Title')).toHaveValue('Hand-edited title');
 });
+
+it('keeps a Spanish extract in the source field and generates Spanish copy only on request', async () => {
+  const sourceDescription = 'Reúne mercancías y comercia en el mercado del río.';
+  const generatedDescription = 'Intercambia mercancías para dominar el mercado.';
+  const generate = vi.fn((_body: unknown) => Response.json({
+    data: { description_es: generatedDescription, short_description: 'Comercia en el mercado.' }
+  }));
+  vi.stubGlobal('fetch', vi.fn(async (input: string, init?: RequestInit) => {
+    const path = new URL(String(input)).pathname;
+    if (path.endsWith('/extract')) return Response.json({
+      data: { ...suggestion, status: 'ready', language: 'es-MX', description: sourceDescription }
+    });
+    if (path.endsWith('/description-generations')) return generate(JSON.parse(String(init?.body)));
+    if (path.endsWith('/duplicates')) return Response.json({ data: [] });
+    return Response.json({ data: { ...capture, suggestion: null } });
+  }));
+  render(<WebsiteImportPage id="capture-3" onOpenItem={vi.fn()} />);
+
+  const source = await screen.findByRole('textbox', { name: 'Source description' });
+  const spanish = screen.getByRole('textbox', { name: 'Spanish description' });
+  expect(source).toHaveValue(sourceDescription);
+  expect(spanish).toHaveValue('');
+  expect(generate).not.toHaveBeenCalled();
+
+  fireEvent.click(screen.getByRole('button', { name: 'Generate Spanish description' }));
+  await waitFor(() => expect(spanish).toHaveValue(generatedDescription));
+  expect(source).toHaveValue(sourceDescription);
+  expect(generate).toHaveBeenCalledExactlyOnceWith({
+    boardgame_name: 'River Market', description_1: sourceDescription, description_2: ''
+  });
+});
