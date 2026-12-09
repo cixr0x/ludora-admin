@@ -24,7 +24,7 @@ import {
   Tooltip,
   Typography
 } from '@mui/material';
-import { Fragment, type FormEvent, type MouseEvent, useEffect, useRef, useState } from 'react';
+import { Fragment, type FormEvent, type MouseEvent, useEffect, useId, useRef, useState } from 'react';
 import {
   adminApi,
   type AdminRecord,
@@ -183,6 +183,12 @@ function itemThumbnail(record: AdminRecord) {
 
 function storeLabel(record: AdminRecord) {
   return field(record, ['store_name', 'store_domain', 'store_id']);
+}
+
+function storeListingLabel(record: AdminRecord) {
+  const title = field(record, ['title'], 'Store item');
+  const store = firstTextValue(record, ['store_name', 'store_domain']);
+  return store ? `${title} at ${store}` : title;
 }
 
 function LinkedStoreItemThumbnail({ imageUrl, title }: { imageUrl: string; title: string }) {
@@ -486,48 +492,31 @@ const baseLinkedCandidateColumns: DataTableColumn<AdminRecord>[] = [
   }
 ];
 
-function linkedCandidateColumns({
-  onStartCoverFlattening,
-  onStartCoverWorkflow,
-  startingCoverWorkflowId
-}: {
-  onStartCoverFlattening: (record: AdminRecord) => void;
-  onStartCoverWorkflow: (record: AdminRecord) => void;
-  startingCoverWorkflowId: string;
-}): DataTableColumn<AdminRecord>[] {
+function linkedCandidateColumns(onUnlink?: (row: AdminRecord) => void): DataTableColumn<AdminRecord>[] {
+  if (!onUnlink) {
+    return baseLinkedCandidateColumns;
+  }
+
   return [
     ...baseLinkedCandidateColumns,
     {
       align: 'center',
       filterable: false,
-      id: 'cover_workflow',
-      label: 'Cover',
+      id: 'actions',
+      label: 'Actions',
       mobilePreview: true,
       minWidth: 90,
       render: (row) => (
-        <Stack direction="row" justifyContent="center" spacing={0.5}>
-          <CoverWorkflowAction
-            record={row}
-            startingCoverWorkflowId={startingCoverWorkflowId}
-            onStartCoverWorkflow={onStartCoverWorkflow}
-          />
-          <Tooltip title={field(row, ['item_id'], '') && field(row, ['image_url'], '') ? 'Flatten cover' : 'Requires a linked item and image'}>
-            <span>
-              <IconButton
-                aria-label={`Flatten cover for ${field(row, ['title'], 'store item')}`}
-                disabled={!field(row, ['item_id'], '') || !field(row, ['image_url'], '')}
-                size="small"
-                sx={{ p: 0.5 }}
-                onClick={(event) => {
-                  event.stopPropagation();
-                  onStartCoverFlattening(row);
-                }}
-              >
-                <AutoFixHighIcon fontSize="small" />
-              </IconButton>
-            </span>
-          </Tooltip>
-        </Stack>
+        <Button
+          aria-label={`Unlink ${storeListingLabel(row)}`}
+          color="error"
+          disabled={!field(row, ['id'], '')}
+          size="small"
+          type="button"
+          onClick={() => onUnlink(row)}
+        >
+          Unlink
+        </Button>
       ),
       sortable: false
     }
@@ -646,42 +635,6 @@ function RelationshipDeleteAction({
   );
 }
 
-function CoverWorkflowAction({
-  onStartCoverWorkflow,
-  record,
-  startingCoverWorkflowId
-}: {
-  onStartCoverWorkflow: (record: AdminRecord) => void;
-  record: AdminRecord;
-  startingCoverWorkflowId: string;
-}) {
-  const storeItemId = field(record, ['id'], '');
-  const title = field(record, ['title'], 'store item');
-  const imageUrl = field(record, ['image_url'], '');
-  const itemId = field(record, ['item_id'], '');
-  const isStarting = storeItemId !== '' && storeItemId === startingCoverWorkflowId;
-  const canStart = Boolean(storeItemId && imageUrl && itemId && !isStarting);
-
-  return (
-    <Tooltip title={canStart ? 'Start cover workflow' : 'Requires a linked item and image'}>
-      <span>
-        <IconButton
-          aria-label={`Start cover workflow for ${title}`}
-          disabled={!canStart}
-          size="small"
-          sx={{ p: 0.5 }}
-          onClick={(event) => {
-            event.stopPropagation();
-            onStartCoverWorkflow(record);
-          }}
-        >
-          {isStarting ? <CircularProgress size={18} /> : <ImageSearchIcon fontSize="small" />}
-        </IconButton>
-      </span>
-    </Tooltip>
-  );
-}
-
 type ItemsPageProps = {
   detailOnly?: boolean;
   detailVariant?: ItemDetailVariant;
@@ -721,7 +674,6 @@ export function ItemsPage({
   const [isSaving, setIsSaving] = useState(false);
   const [saveError, setSaveError] = useState('');
   const [saveMessage, setSaveMessage] = useState('');
-  const [startingCoverWorkflowId, setStartingCoverWorkflowId] = useState('');
   const [startingItemCoverWorkflowId, setStartingItemCoverWorkflowId] = useState('');
   const [coverFlatteningRequest, setCoverFlatteningRequest] = useState<CoverFlatteningRequest | null>(null);
   const table = useServerTableState('canonical_name');
@@ -745,7 +697,6 @@ export function ItemsPage({
     setIsDeleting(false);
     setSaveError('');
     setSaveMessage('');
-    setStartingCoverWorkflowId('');
     setStartingItemCoverWorkflowId('');
     setViewMode(activeItemId ? 'form' : 'table');
     if (!activeItemId) {
@@ -810,7 +761,6 @@ export function ItemsPage({
     setLocalCoverWorkflowError('');
     setSaveError('');
     setSaveMessage('');
-    setStartingCoverWorkflowId('');
     setStartingItemCoverWorkflowId('');
     setViewMode('table');
     onClearSelectedItemId?.();
@@ -885,7 +835,6 @@ export function ItemsPage({
     setLinkedStoreItems([]);
     setRelationshipError('');
     setDeletingRelationshipId('');
-    setStartingCoverWorkflowId('');
     setStartingItemCoverWorkflowId('');
     setRelatedState('loading');
 
@@ -963,26 +912,6 @@ export function ItemsPage({
     }
   }
 
-  async function handleStartLocalCoverWorkflow(record: AdminRecord) {
-    const storeItemId = field(record, ['id'], '');
-    if (!storeItemId) {
-      return;
-    }
-
-    setStartingCoverWorkflowId(storeItemId);
-    setLocalCoverWorkflowError('');
-    setSaveMessage('');
-
-    try {
-      const workflow = await adminApi.startLocalCoverWorkflow(storeItemId);
-      setLocalCoverWorkflow(workflow);
-    } catch {
-      setLocalCoverWorkflowError('Cover workflow could not be started.');
-    } finally {
-      setStartingCoverWorkflowId('');
-    }
-  }
-
   async function handleStartItemLocalCoverWorkflow(item: AdminRecord) {
     const itemId = field(item, ['id'], '');
     if (!itemId) {
@@ -1035,15 +964,13 @@ export function ItemsPage({
     return result;
   }
 
-  function handleStartStoreItemCoverFlattening(record: AdminRecord) {
-    const storeItemId = field(record, ['id'], '');
-    if (!storeItemId) {
-      return;
-    }
-    setCoverFlatteningRequest({
-      id: storeItemId,
-      kind: 'store_item',
-      title: field(record, ['title'], 'Store item')
+  async function handleUnlinkStoreItem(itemId: string, storeItemId: string) {
+    await adminApi.unlinkItemStoreItem(itemId, storeItemId);
+    setLinkedStoreItems((current) => {
+      const remaining = current.filter((row) =>
+        field(row, ['id'], '') !== storeItemId || field(row, ['item_id'], '') !== itemId
+      );
+      return remaining.length === current.length ? current : remaining;
     });
   }
 
@@ -1249,13 +1176,11 @@ export function ItemsPage({
           onSave={handleSaveItem}
           onStartItemCoverFlattening={handleStartItemCoverFlattening}
           onStartItemLocalCoverWorkflow={handleStartItemLocalCoverWorkflow}
-          onStartStoreItemCoverFlattening={handleStartStoreItemCoverFlattening}
-          onStartLocalCoverWorkflow={handleStartLocalCoverWorkflow}
+          onUnlinkStoreItem={handleUnlinkStoreItem}
           onUnlinkStoreItems={handleUnlinkStoreItems}
           relatedState={relatedState}
           relationshipError={relationshipError}
           saveError={saveError}
-          startingCoverWorkflowId={startingCoverWorkflowId}
           startingItemCoverWorkflowId={startingItemCoverWorkflowId}
         />
       ) : null}
@@ -1306,13 +1231,11 @@ function ItemForm({
   onSave,
   onStartItemCoverFlattening,
   onStartItemLocalCoverWorkflow,
-  onStartLocalCoverWorkflow,
-  onStartStoreItemCoverFlattening,
+  onUnlinkStoreItem,
   onUnlinkStoreItems,
   relatedState,
   relationshipError,
   saveError,
-  startingCoverWorkflowId,
   startingItemCoverWorkflowId
 }: {
   detailVariant: ItemDetailVariant;
@@ -1335,13 +1258,11 @@ function ItemForm({
   onSave: (input: AdminRecord) => void;
   onStartItemCoverFlattening: (item: AdminRecord) => void;
   onStartItemLocalCoverWorkflow: (item: AdminRecord) => void;
-  onStartLocalCoverWorkflow: (record: AdminRecord) => void;
-  onStartStoreItemCoverFlattening: (record: AdminRecord) => void;
+  onUnlinkStoreItem: (itemId: string, storeItemId: string) => Promise<void>;
   onUnlinkStoreItems: (itemId: string) => Promise<UnlinkItemStoreItemsResult>;
   relatedState: LoadState;
   relationshipError: string;
   saveError: string;
-  startingCoverWorkflowId: string;
   startingItemCoverWorkflowId: string;
 }) {
   const title = field(item, ['canonical_name'], 'Item');
@@ -1689,24 +1610,30 @@ function ItemForm({
       </Dialog>
 
       <ItemRelations
+        key={itemId}
         deletingRelationshipId={deletingRelationshipId}
         isAddingRelationship={isAddingRelationship}
         itemRelationships={itemRelationships}
         itemTitle={title}
         onCreateRelationship={onCreateRelationship}
         onDeleteRelationship={onDeleteRelationship}
-        onUnlinkStoreItems={detailVariant === 'standard' && itemId ? () => onUnlinkStoreItems(itemId) : undefined}
         relationshipError={relationshipError}
         state={relatedState}
         storeItems={linkedStoreItems}
-        onStartCoverFlattening={onStartStoreItemCoverFlattening}
-        startingCoverWorkflowId={startingCoverWorkflowId}
         taxonomy={itemTaxonomy}
-        onStartCoverWorkflow={onStartLocalCoverWorkflow}
+        unlinkActions={detailVariant === 'standard' && itemId ? {
+          all: () => onUnlinkStoreItems(itemId),
+          one: (storeItemId) => onUnlinkStoreItem(itemId, storeItemId)
+        } : undefined}
       />
     </Stack>
   );
 }
+
+type UnlinkTarget = 'all' | { storeItemId: string; label: string };
+type UnlinkState =
+  | { status: 'idle' | 'empty' }
+  | { status: 'confirm' | 'unlinking' | 'error' | 'unlinked'; target: UnlinkTarget };
 
 function ItemRelations({
   deletingRelationshipId,
@@ -1715,14 +1642,11 @@ function ItemRelations({
   itemTitle,
   onCreateRelationship,
   onDeleteRelationship,
-  onStartCoverFlattening,
-  onUnlinkStoreItems,
   relationshipError,
   state,
   storeItems,
-  startingCoverWorkflowId,
   taxonomy,
-  onStartCoverWorkflow
+  unlinkActions
 }: {
   deletingRelationshipId: string;
   isAddingRelationship: boolean;
@@ -1730,30 +1654,48 @@ function ItemRelations({
   itemTitle: string;
   onCreateRelationship: (input: ItemRelationshipInput) => Promise<boolean>;
   onDeleteRelationship: (record: AdminRecord) => void;
-  onStartCoverFlattening: (record: AdminRecord) => void;
-  onUnlinkStoreItems?: () => Promise<UnlinkItemStoreItemsResult>;
   relationshipError: string;
   state: LoadState;
   storeItems: AdminRecord[];
-  startingCoverWorkflowId: string;
   taxonomy: ItemTaxonomy;
-  onStartCoverWorkflow: (record: AdminRecord) => void;
+  unlinkActions?: {
+    all: () => Promise<UnlinkItemStoreItemsResult>;
+    one: (storeItemId: string) => Promise<void>;
+  };
 }) {
-  const [unlinkState, setUnlinkState] = useState<'idle' | 'confirm' | 'unlinking' | 'error' | 'unlinked' | 'empty'>('idle');
-  const isUnlinking = unlinkState === 'unlinking';
+  const [unlinkState, setUnlinkState] = useState<UnlinkState>({ status: 'idle' });
+  const unlinkDescriptionId = useId();
+  const { status } = unlinkState;
+  const target = 'target' in unlinkState ? unlinkState.target : null;
+  const singleStoreItem = target === 'all' ? null : target;
+  const isUnlinking = status === 'unlinking';
 
   async function handleConfirmUnlink() {
-    if (!onUnlinkStoreItems || isUnlinking) {
+    if (!unlinkActions || !target || isUnlinking) {
       return;
     }
 
-    setUnlinkState('unlinking');
+    setUnlinkState({ status: 'unlinking', target });
     try {
-      const result = await onUnlinkStoreItems();
-      const changed = result.reset_store_item_count > 0 || result.deleted_additional_link_count > 0;
-      setUnlinkState(changed ? 'unlinked' : 'empty');
+      if (target === 'all') {
+        const result = await unlinkActions.all();
+        const changed = result.reset_store_item_count > 0 || result.deleted_additional_link_count > 0;
+        if (!changed) {
+          setUnlinkState({ status: 'empty' });
+          return;
+        }
+      } else {
+        await unlinkActions.one(target.storeItemId);
+      }
+      setUnlinkState({ status: 'unlinked', target });
     } catch {
-      setUnlinkState('error');
+      setUnlinkState({ status: 'error', target });
+    }
+  }
+
+  function handleCloseUnlink() {
+    if (!isUnlinking) {
+      setUnlinkState({ status: 'idle' });
     }
   }
 
@@ -1820,45 +1762,56 @@ function ItemRelations({
         <Typography variant="h6" sx={{ fontWeight: 700 }}>
           Linked Store Items
         </Typography>
-        {onUnlinkStoreItems ? (
-          <Button color="error" type="button" variant="outlined" onClick={() => setUnlinkState('confirm')}>
+        {unlinkActions ? (
+          <Button color="error" type="button" variant="outlined" onClick={() => setUnlinkState({ status: 'confirm', target: 'all' })}>
             Unlink all store items
           </Button>
         ) : null}
       </Stack>
-      {unlinkState === 'unlinked' ? <Alert severity="success">All store items unlinked.</Alert> : null}
-      {unlinkState === 'empty' ? <Alert severity="info">No linked store items.</Alert> : null}
+      {status === 'unlinked' ? <Alert severity="success">{singleStoreItem ? 'Store item unlinked.' : 'All store items unlinked.'}</Alert> : null}
+      {status === 'empty' ? <Alert severity="info">No linked store items.</Alert> : null}
       <DataTable
         ariaLabel="Linked store items"
-        columns={linkedCandidateColumns({ onStartCoverFlattening, onStartCoverWorkflow, startingCoverWorkflowId })}
+        columns={linkedCandidateColumns(unlinkActions ? (row) => {
+          setUnlinkState({
+            status: 'confirm',
+            target: { storeItemId: field(row, ['id'], ''), label: storeListingLabel(row) }
+          });
+        } : undefined)}
         defaultSortColumnId="last_updated"
         getRowKey={(row, index) => field(row, ['id'], String(index))}
         minWidth={1190}
         rows={storeItems}
       />
-      {onUnlinkStoreItems ? (
+      {unlinkActions ? (
         <Dialog
+          aria-describedby={unlinkDescriptionId}
           fullWidth
           maxWidth="sm"
-          open={unlinkState === 'confirm' || isUnlinking || unlinkState === 'error'}
-          onClose={() => !isUnlinking && setUnlinkState('idle')}
+          open={status === 'confirm' || isUnlinking || status === 'error'}
+          onClose={handleCloseUnlink}
         >
-          <DialogTitle>Unlink all store items</DialogTitle>
+          <DialogTitle>{singleStoreItem ? 'Unlink store item' : 'Unlink all store items'}</DialogTitle>
           <DialogContent>
             <Stack spacing={2}>
-              <Typography>
-                Unlink every store item from “{itemTitle}”, including additional links? Affected listings will return to
-                PENDING and their auto-list results will be cleared. The catalog item and store listings will be kept.
+              <Typography id={unlinkDescriptionId}>
+                {singleStoreItem
+                  ? <>Unlink “{singleStoreItem.label}” from “{itemTitle}”? The listing will return to PENDING. If this is a bundle,
+                    the offer will pause for its other catalog items until the listing has a primary item again and is approved.</>
+                  : <>Unlink every store item from “{itemTitle}”, including additional links? Affected listings will return to
+                    PENDING and their auto-list results will be cleared. The catalog item and store listings will be kept.</>}
               </Typography>
-              {unlinkState === 'error' ? <Alert severity="error">Store items could not be unlinked.</Alert> : null}
+              {status === 'error' ? (
+                <Alert severity="error">{singleStoreItem ? 'Store item could not be unlinked.' : 'Store items could not be unlinked.'}</Alert>
+              ) : null}
             </Stack>
           </DialogContent>
           <DialogActions>
-            <Button disabled={isUnlinking} type="button" onClick={() => setUnlinkState('idle')}>
+            <Button disabled={isUnlinking} type="button" onClick={handleCloseUnlink}>
               Cancel
             </Button>
             <Button color="error" disabled={isUnlinking} type="button" variant="contained" onClick={handleConfirmUnlink}>
-              {isUnlinking ? 'Unlinking...' : 'Unlink all store items'}
+              {isUnlinking ? 'Unlinking...' : singleStoreItem ? 'Unlink' : 'Unlink all store items'}
             </Button>
           </DialogActions>
         </Dialog>

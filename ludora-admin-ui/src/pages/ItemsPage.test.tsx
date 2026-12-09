@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ItemsPage } from './ItemsPage';
@@ -614,6 +614,8 @@ describe('ItemsPage', () => {
       : await screen.findByRole('table', { name: 'Linked store items' }));
     const candidateLink = storeItems.getByRole('link', { name: 'Coffee Rush' });
     expect(candidateLink).toHaveAttribute('href', '#listings?id=3365');
+    expect(storeItems.getByRole('button', { name: 'Unlink Coffee Rush at Caravana Game Shop' })).toBeVisible();
+    expect(storeItems.queryByRole('button', { name: /cover.*Coffee Rush/ })).not.toBeInTheDocument();
     expect(storeItems.getByText('Caravana Game Shop')).toBeInTheDocument();
     expect(storeItems.getByText('LISTED')).toBeInTheDocument();
     if (!mobile) {
@@ -634,91 +636,97 @@ describe('ItemsPage', () => {
     expect(candidateLink).toBeVisible();
   });
 
-  it('starts a local cover workflow from a linked store item image', async () => {
+  it('unlinks only the selected store item after confirmation and retry, preserving unsaved edits', async () => {
     const user = userEvent.setup();
-    const item = {
-      bgg_id: 377061,
-      bgg_url: 'https://boardgamegeek.com/boardgame/377061/coffee-rush',
-      canonical_name: 'Coffee Rush',
-      id: '77',
-      image_url: 'https://cf.geekdo-images.com/coffee.jpg',
-      item_type: 'base_game',
-      normalized_name: 'coffee rush',
-      status: 'active'
-    };
+    const item = { id: '77', canonical_name: 'Coffee Rush', canonical_name_es: 'Cafe Barista', item_type: 'base_game' };
+    const storeItems = [
+      { id: '3365', item_id: '77', title: 'Coffee Rush', store_name: 'Caravana Game Shop', listing_status: 'LISTED' },
+      { id: '3366', item_id: '77', title: 'Coffee Rush', store_domain: 'another-store.mx', listing_status: 'LISTED' }
+    ];
+    let resolveUnlink!: (response: Response) => void;
+    const unlinkResponse = new Promise<Response>((resolve) => { resolveUnlink = resolve; });
+    let attempts = 0;
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
-      const url = String(input);
-      if (pathOf(url) === '/items/77') {
-        return jsonResponse(item);
+      const path = pathOf(String(input));
+      if (path === '/items/77/store-items/3365' && init?.method === 'DELETE') {
+        attempts += 1;
+        if (attempts === 1) return new Response(null, { status: 500 });
+        return unlinkResponse;
       }
-      if (pathOf(url) === '/items/77/store-items') {
-        return jsonResponse([
-          {
-            availability: 'in_stock',
-            id: '3365',
-            image_url: 'https://store.mx/products/coffee-rush-box.jpg',
-            item_id: '77',
-            language: 'es',
-            last_updated: '2026-05-29T09:53:38.466Z',
-            price: '799.00',
-            source_url: 'https://store.mx/products/coffee-rush',
-            status: 'LISTED',
-            store_domain: 'caravanagameshop.com',
-            store_name: 'Caravana Game Shop',
-            title: 'Coffee Rush'
-          }
-        ]);
-      }
-      if (pathOf(url) === '/items/77/relationships') {
-        return jsonResponse([]);
-      }
-      if (pathOf(url) === '/items/77/taxonomy') {
-        return jsonResponse({
-          categories: [],
-          families: [],
-          mechanics: []
-        });
-      }
-      if (pathOf(url) === '/admin/local-cover-workflows' && init?.method === 'POST') {
-        return jsonResponse(
-          {
-            error: null,
-            expected_path: 'C:\\Users\\mcp13\\OneDrive\\Documentos\\boardgame\\coffeerush.es.webp',
-            expected_paths: [
-              'C:\\Users\\mcp13\\OneDrive\\Documentos\\boardgame\\coffeerush.en.webp',
-              'C:\\Users\\mcp13\\OneDrive\\Documentos\\boardgame\\coffeerush.es.webp'
-            ],
-            filename: 'coffeerush.es.webp',
-            item_id: 77,
-            public_url: 'https://ludora.s3.us-east-2.amazonaws.com/boardgame/coffeerush.es.webp',
-            source_path: 'C:\\Users\\mcp13\\OneDrive\\Documentos\\boardgame\\coffeerush.source.jpg',
-            status: 'waiting_for_edit',
-            store_item_id: 3365,
-            target_field: null,
-            workflow_id: 'cover-3365-77'
-          },
-          202
-        );
-      }
-      throw new Error(`Unexpected request: ${url}`);
+      if (path === '/items/77/store-items') return jsonResponse(storeItems);
+      if (path === '/items/77') return jsonResponse(item);
+      if (path === '/items/77/relationships') return jsonResponse([]);
+      if (path === '/items/77/taxonomy') return jsonResponse({ categories: [], families: [], mechanics: [] });
+      throw new Error(`Unexpected request: ${path}`);
     });
 
-    render(<ItemsPage selectedItemId="77" />);
+    render(<ItemsPage detailOnly selectedItemId="77" />);
 
-    const storeItemsTable = await screen.findByRole('table', { name: 'Linked store items' });
-    expect(within(storeItemsTable).getByRole('button', { name: 'Flatten cover for Coffee Rush' })).toBeEnabled();
-    await user.click(within(storeItemsTable).getByRole('button', { name: 'Start cover workflow for Coffee Rush' }));
+    const table = within(await screen.findByRole('table', { name: 'Linked store items' }));
+    const unlinkButton = table.getByRole('button', { name: 'Unlink Coffee Rush at Caravana Game Shop' });
+    const findDialog = () => screen.findByRole('dialog', { name: 'Unlink store item' });
+    fireEvent.change(screen.getByLabelText('Canonical Name ES'), { target: { value: 'Unsaved Spanish title' } });
 
-    expect(fetchMock).toHaveBeenCalledWith('http://127.0.0.1:4001/admin/local-cover-workflows', {
-      body: JSON.stringify({ store_item_id: '3365' }),
-      credentials: 'include',
-      headers: { 'Content-Type': 'application/json' },
-      method: 'POST'
+    await user.click(unlinkButton);
+    await user.click(within(await findDialog()).getByRole('button', { name: 'Cancel' }));
+    expect(attempts).toBe(0);
+
+    await user.click(unlinkButton);
+    const dialog = within(await findDialog());
+    const confirmation = dialog.getByText(/Coffee Rush at Caravana Game Shop.*return to PENDING/);
+    expect(confirmation).toHaveTextContent('the offer will pause for its other catalog items until the listing has a primary item again and is approved.');
+    await user.click(dialog.getByRole('button', { name: 'Unlink' }));
+    expect(await dialog.findByText('Store item could not be unlinked.')).toBeInTheDocument();
+    await user.click(dialog.getByRole('button', { name: 'Unlink' }));
+
+    expect(dialog.getByRole('button', { name: 'Unlinking...' })).toBeDisabled();
+    expect(dialog.getByRole('button', { name: 'Cancel' })).toBeDisabled();
+    expect(fetchMock.mock.calls.filter(([, init]) => init?.method === 'DELETE')).toEqual(
+      Array.from({ length: 2 }, () => [
+        'http://127.0.0.1:4001/items/77/store-items/3365',
+        expect.objectContaining({ method: 'DELETE' })
+      ])
+    );
+
+    resolveUnlink(jsonResponse({ id: '3365' }));
+    expect(await screen.findByText('Store item unlinked.')).toBeInTheDocument();
+    expect(await table.findByRole('button', { name: 'Unlink Coffee Rush at another-store.mx' })).toBeVisible();
+    expect(table.queryByRole('button', { name: 'Unlink Coffee Rush at Caravana Game Shop' })).not.toBeInTheDocument();
+    expect(table.getByRole('link', { name: 'Coffee Rush' })).toHaveAttribute('href', '#listings?id=3366');
+    expect(screen.getByLabelText('Canonical Name ES')).toHaveValue('Unsaved Spanish title');
+  });
+
+  it('keeps a reassigned store item visible after a stale unlink completes', async () => {
+    const user = userEvent.setup();
+    let resolveUnlink!: (response: Response) => void;
+    const unlinkResponse = new Promise<Response>((resolve) => { resolveUnlink = resolve; });
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const path = pathOf(String(input));
+      if (path === '/items/77/store-items/3365' && init?.method === 'DELETE') return unlinkResponse;
+      if (path === '/items/77') return jsonResponse({ id: '77', canonical_name: 'Coffee Rush' });
+      if (path === '/items/78') return jsonResponse({ id: '78', canonical_name: 'Coffee Rush Deluxe' });
+      if (path === '/items/77/store-items') {
+        return jsonResponse([{ id: '3365', item_id: '77', title: 'Original listing' }]);
+      }
+      if (path === '/items/78/store-items') {
+        return jsonResponse([{ id: '3365', item_id: '78', title: 'Reassigned listing' }]);
+      }
+      if (path.endsWith('/relationships')) return jsonResponse([]);
+      if (path.endsWith('/taxonomy')) return jsonResponse({ categories: [], families: [], mechanics: [] });
+      throw new Error(`Unexpected request: ${path}`);
     });
-    expect(await screen.findByText('Cover workflow started for coffeerush.es.webp.')).toBeInTheDocument();
-    expect(screen.getByText('Save the edited cover to one of:')).toBeInTheDocument();
-    expect(screen.getByText('C:\\Users\\mcp13\\OneDrive\\Documentos\\boardgame\\coffeerush.en.webp')).toBeInTheDocument();
-    expect(screen.getByText('C:\\Users\\mcp13\\OneDrive\\Documentos\\boardgame\\coffeerush.es.webp')).toBeInTheDocument();
+
+    const { rerender } = render(<ItemsPage detailOnly selectedItemId="77" />);
+    await user.click(await screen.findByRole('button', { name: 'Unlink Original listing' }));
+    await user.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Unlink' }));
+    expect(screen.getByRole('button', { name: 'Unlinking...' })).toBeDisabled();
+
+    rerender(<ItemsPage detailOnly selectedItemId="78" />);
+    await screen.findByRole('link', { name: 'Reassigned listing' });
+    await act(async () => resolveUnlink(jsonResponse({ id: '3365' })));
+
+    expect(screen.getByRole('link', { name: 'Reassigned listing' })).toBeVisible();
+    expect(screen.queryByText('Store item unlinked.')).not.toBeInTheDocument();
   });
 
   it('starts a local cover workflow from the item image', async () => {
@@ -1419,7 +1427,8 @@ describe('ItemsPage', () => {
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
       const path = pathOf(String(input));
       if (path === '/items/77') return jsonResponse(item);
-      if (path === '/items/77/store-items' || path === '/items/77/relationships') return jsonResponse([]);
+      if (path === '/items/77/store-items') return jsonResponse([{ id: '3365', item_id: '77', title: 'Coffee Rush at the store' }]);
+      if (path === '/items/77/relationships') return jsonResponse([]);
       if (path === '/items/77/taxonomy') return jsonResponse({ categories: [], families: [], mechanics: [] });
       throw new Error(`Unexpected request: ${path}`);
     });
@@ -1428,7 +1437,8 @@ describe('ItemsPage', () => {
 
     expect(await screen.findByLabelText('Short Description')).toHaveValue('Prepara bebidas contra reloj.');
     expect(await screen.findByRole('heading', { name: 'Linked Store Items' })).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Unlink all store items' })).not.toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'Coffee Rush at the store' })).toBeVisible();
+    expect(screen.queryByRole('button', { name: /^Unlink/ })).not.toBeInTheDocument();
   });
 
   it('confirms catalog item deletion and returns to the refreshed items table', async () => {

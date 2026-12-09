@@ -78,6 +78,7 @@ export const browserApiEndpoints = new Set([
   '/api/items/:id/relationships',
   '/api/items/:id/relationships/:relationshipId',
   '/api/items/:id/store-items',
+  '/api/items/:id/store-items/:storeItemId',
   '/api/items/:id/taxonomy',
   '/api/items/import-bgg-version',
   '/api/items/import-from-bgg',

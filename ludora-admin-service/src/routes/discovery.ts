@@ -1360,6 +1360,37 @@ export function createDiscoveryRouter(
     }
   });
 
+  router.delete('/items/:id/store-items/:storeItemId', async (request, response, next) => {
+    try {
+      const { id: itemId, storeItemId } = request.params;
+      if (!isPositiveBigintId(itemId)) {
+        throw httpError(400, 'id must be a positive bigint');
+      }
+      if (!isPositiveBigintId(storeItemId)) {
+        throw httpError(400, 'storeItemId must be a positive bigint');
+      }
+
+      await database.query(
+        `
+        with unlinked_store_item as (
+          update store_items store_item
+          set item_id = null, auto_list_result = null, listing_status = 'PENDING', last_updated = now()
+          where store_item.item_id = $1 and store_item.id = $2
+          returning store_item.id
+        )
+        delete from store_item_additional_items additional_item
+        using unlinked_store_item
+        where additional_item.item_id = $1 and additional_item.store_item_id = unlinked_store_item.id
+        `,
+        [itemId, storeItemId]
+      );
+
+      response.json({ data: { id: storeItemId } });
+    } catch (error) {
+      next(error);
+    }
+  });
+
   router.get('/items/:id/taxonomy', async (request, response, next) => {
     try {
       const [categories, mechanics, families] = await Promise.all([

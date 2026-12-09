@@ -1698,6 +1698,56 @@ describe('ludora admin service', () => {
     expect(query).not.toHaveBeenCalled();
   });
 
+  it('unlinks one primary store item and resets its listing for review', async () => {
+    const itemId = '9007199254740993';
+    const storeItemId = '9223372036854775807';
+    const query = vi.fn<Database['query']>().mockResolvedValue({ rows: [] });
+
+    const response = await request(createApp({ database: { query } }))
+      .delete(`/items/${itemId}/store-items/${storeItemId}`);
+
+    expect(response.status).toBe(200);
+    expect(response.body).toEqual({ data: { id: storeItemId } });
+    expect(query).toHaveBeenCalledTimes(1);
+    expect(query.mock.calls[0][1]).toEqual([itemId, storeItemId]);
+    const sql = normalizeSql(query.mock.calls[0][0]);
+    expect(sql).toContain(
+      "update store_items store_item set item_id = null, auto_list_result = null, listing_status = 'pending', last_updated = now() " +
+      'where store_item.item_id = $1 and store_item.id = $2 returning store_item.id'
+    );
+    expect(sql).toContain(
+      'delete from store_item_additional_items additional_item using unlinked_store_item ' +
+      'where additional_item.item_id = $1 and additional_item.store_item_id = unlinked_store_item.id'
+    );
+  });
+
+  it('accepts repeated unlink requests when the primary link is already absent', async () => {
+    const query = vi.fn<Database['query']>().mockResolvedValue({ rows: [] });
+    const app = createApp({ database: { query } });
+    const first = await request(app).delete('/items/77/store-items/3365');
+    const retry = await request(app).delete('/items/77/store-items/3365');
+
+    expect(first.status).toBe(200);
+    expect(retry.status).toBe(200);
+    expect(first.body).toEqual({ data: { id: '3365' } });
+    expect(retry.body).toEqual(first.body);
+    expect(query.mock.calls.map(([, params]) => params)).toEqual([['77', '3365'], ['77', '3365']]);
+  });
+
+  it.each([
+    ['0', '3365'],
+    ['9223372036854775808', '3365'],
+    ['77', '1e3'],
+    ['77', '9223372036854775808']
+  ])('rejects invalid single unlink IDs %s and %s before querying', async (itemId, storeItemId) => {
+    const query = vi.fn<Database['query']>().mockResolvedValue({ rows: [] });
+    const response = await request(createApp({ database: { query } }))
+      .delete(`/items/${itemId}/store-items/${storeItemId}`);
+
+    expect(response.status).toBe(400);
+    expect(query).not.toHaveBeenCalled();
+  });
+
   it('returns 404 when deleting an unknown catalog item', async () => {
     const database: Database = {
       query: async () => ({ rows: [] })

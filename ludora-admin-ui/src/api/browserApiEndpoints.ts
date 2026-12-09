@@ -78,6 +78,7 @@ const endpointTemplates = [
   '/items/:id/relationships',
   '/items/:id/relationships/:relationshipId',
   '/items/:id/store-items',
+  '/items/:id/store-items/:storeItemId',
   '/items/:id/taxonomy',
   '/items/import-bgg-version',
   '/items/import-from-bgg',

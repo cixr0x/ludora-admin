@@ -782,6 +782,8 @@ export const adminApi = {
   getItemStoreItems: (id: string) => fetchRows(`/items/${encodeURIComponent(id)}/store-items`),
   unlinkItemStoreItems: (id: string) =>
     fetchData<UnlinkItemStoreItemsResult>(`/items/${encodeURIComponent(id)}/store-items`, { method: 'DELETE' }),
+  unlinkItemStoreItem: (id: string, storeItemId: string) =>
+    fetchData<{ id: string }>(`/items/${encodeURIComponent(id)}/store-items/${encodeURIComponent(storeItemId)}`, { method: 'DELETE' }),
   getItemTaxonomy: (id: string) => fetchData<ItemTaxonomy>(`/items/${encodeURIComponent(id)}/taxonomy`),
   getItemsPage: (query: TableQuery) => fetchPagedRows<AdminRecord>(pagedPath('/items', query), query),
   importItemFromBggId: (bggId: string) =>
