@@ -195,6 +195,8 @@ class StoreDiscoveryOperationsTests(unittest.TestCase):
             repository,
             internal_api_token="internal-token",
             trace_logger=ANY,
+            retry_transient_failures=True,
+            cancellation_token=token,
         )
         admin_title_extractor.assert_called_once_with(
             "http://admin.test",

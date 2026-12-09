@@ -342,6 +342,8 @@ def _run_item_discovery_for_store(
                 repository,
                 internal_api_token=internal_api_token,
                 trace_logger=trace_logger,
+                retry_transient_failures=True,
+                cancellation_token=cancellation_token,
             )
             item_processor = _StoreItemDiscoveryTrackingProcessor(admin_item_matcher, tracking_repository)
             normalized_platform = platform.strip().casefold()

@@ -1,13 +1,21 @@
 from __future__ import annotations
 
 import json
-from typing import Protocol
+from http.client import HTTPException
+from typing import NoReturn, Protocol
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urljoin
 from urllib.request import Request, urlopen
+from uuid import uuid4
 
+from ludora.cancellation import CancellationToken, raise_if_cancelled
 from ludora.models import DiscoveryItemCandidateRecord
+from ludora.product_discovery_throttle import wait_for_discovery_delay
 from ludora.trace import NullTraceLogger, TraceLogger
+
+
+MAX_ADMIN_MATCH_RETRIES = 3
+ADMIN_MATCH_RETRY_DELAY_SECONDS = 2.5
 
 
 class ProcessingErrorRepository(Protocol):
@@ -24,12 +32,16 @@ class AdminItemMatcher:
         internal_api_token: str = "",
         timeout_seconds: float = 180,
         trace_logger: TraceLogger | None = None,
+        retry_transient_failures: bool = False,
+        cancellation_token: CancellationToken | None = None,
     ) -> None:
         self.admin_api_url = admin_api_url.rstrip("/")
         self.internal_api_token = internal_api_token.strip()
         self.repository = repository
         self.timeout_seconds = timeout_seconds
         self.trace_logger = trace_logger or NullTraceLogger()
+        self.retry_transient_failures = retry_transient_failures
+        self.cancellation_token = cancellation_token
 
     def process_candidate(self, candidate_id: int, record: DiscoveryItemCandidateRecord) -> None:
         if not record.is_boardgame:
@@ -45,10 +57,13 @@ class AdminItemMatcher:
             self._fail_candidate(candidate_id, "Admin item matcher is not configured")
 
         url = urljoin(f"{self.admin_api_url}/", f"discovery/listings/{quote(str(candidate_id))}/confirm-boardgame")
+        headers = _admin_headers(self.internal_api_token, self.trace_logger)
+        if self.retry_transient_failures:
+            headers["X-Ludora-Match-Request-Id"] = str(uuid4())
         request = Request(
             url,
             data=json.dumps({"confirmation_source": "automated"}).encode("utf-8"),
-            headers=_admin_headers(self.internal_api_token, self.trace_logger),
+            headers=headers,
             method="POST",
         )
         self.trace_logger.log(
@@ -60,31 +75,42 @@ class AdminItemMatcher:
             title=record.title,
             url=url,
         )
-        try:
-            with urlopen(request, timeout=self.timeout_seconds) as response:
-                response_body = response.read()
-            _apply_response_classification(record, response_body)
-            self.trace_logger.log("admin_matcher.request.completed", candidate_id=candidate_id, source_url=record.source_url)
-        except HTTPError as exc:
-            message = _http_error_message(exc)
-            self.trace_logger.log(
-                "admin_matcher.request.failed",
-                candidate_id=candidate_id,
-                error=message,
-                source_url=record.source_url,
-                status_code=exc.code,
-            )
-            self._fail_candidate(candidate_id, message)
-        except (OSError, TimeoutError, URLError, ValueError) as exc:
-            self.trace_logger.log(
-                "admin_matcher.request.failed",
-                candidate_id=candidate_id,
-                error=str(exc),
-                source_url=record.source_url,
-            )
-            self._fail_candidate(candidate_id, f"Admin item matcher failed: {exc}")
+        retries_remaining = MAX_ADMIN_MATCH_RETRIES if self.retry_transient_failures else 0
+        while True:
+            raise_if_cancelled(self.cancellation_token)
+            status_fields: dict[str, int] = {}
+            try:
+                with urlopen(request, timeout=self.timeout_seconds) as response:
+                    response_body = response.read()
+                _apply_response_classification(record, response_body)
+                self.trace_logger.log(
+                    "admin_matcher.request.completed", candidate_id=candidate_id, source_url=record.source_url
+                )
+                return
+            except HTTPError as exc:
+                message, retryable = _http_failure(exc)
+                error = message
+                status_fields["status_code"] = exc.code
+            except (OSError, ValueError) as exc:
+                error = str(exc)
+                message = f"Admin item matcher failed: {error}"
+                retryable = isinstance(exc.reason if isinstance(exc, URLError) else exc, TimeoutError)
 
-    def _fail_candidate(self, candidate_id: int, message: str) -> None:
+            raise_if_cancelled(self.cancellation_token)
+            will_retry = retries_remaining > 0 and retryable
+            self.trace_logger.log(
+                "admin_matcher.request.retrying" if will_retry else "admin_matcher.request.failed",
+                candidate_id=candidate_id,
+                error=error,
+                source_url=record.source_url,
+                **status_fields,
+            )
+            if not will_retry:
+                self._fail_candidate(candidate_id, message)
+            retries_remaining -= 1
+            wait_for_discovery_delay(ADMIN_MATCH_RETRY_DELAY_SECONDS, self.cancellation_token)
+
+    def _fail_candidate(self, candidate_id: int, message: str) -> NoReturn:
         self.repository.mark_item_candidate_processing_error(candidate_id, message)
         raise RuntimeError(message)
 
@@ -109,12 +135,15 @@ def _trace_headers(trace_logger: TraceLogger | None) -> dict[str, str]:
     return headers
 
 
-def _http_error_message(error: HTTPError) -> str:
-    body = error.read().decode("utf-8", errors="replace")
-    message = _json_error_message(body)
-    if message:
-        return f"Admin item matcher failed with {error.code}: {message}"
-    return f"Admin item matcher failed with {error.code}: {body or error.reason}"
+def _http_failure(error: HTTPError) -> tuple[str, bool]:
+    try:
+        with error:
+            body = error.read().decode("utf-8", errors="replace")
+    except (OSError, HTTPException):
+        body = ""
+    detail = _json_error_message(body)
+    retryable = error.code == 503 and detail == "Database temporarily unavailable"
+    return f"Admin item matcher failed with {error.code}: {detail or body or error.reason}", retryable
 
 
 def _json_error_message(body: str) -> str:
