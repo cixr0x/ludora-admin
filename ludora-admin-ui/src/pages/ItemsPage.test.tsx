@@ -6,6 +6,7 @@ import { ItemsPage } from './ItemsPage';
 describe('ItemsPage', () => {
   afterEach(() => {
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
   });
 
   it('shows the accessory flag as a read-only item detail', async () => {
@@ -536,7 +537,18 @@ describe('ItemsPage', () => {
     expect(screen.getByLabelText('Short Description')).toHaveValue(manualShortDescription);
   });
 
-  it('renders store items linked to the selected item', async () => {
+  it.each([
+    { view: 'desktop', mobile: false },
+    { view: 'mobile', mobile: true }
+  ])('renders linked store items and their thumbnails on $view', async ({ mobile }) => {
+    if (mobile) {
+      vi.stubGlobal('matchMedia', (query: string) => ({
+        addEventListener: vi.fn(),
+        matches: query.includes('max-width'),
+        removeEventListener: vi.fn()
+      }));
+    }
+
     const item = {
       bgg_id: 377061,
       bgg_url: 'https://boardgamegeek.com/boardgame/377061/coffee-rush',
@@ -557,6 +569,7 @@ describe('ItemsPage', () => {
           {
             availability: 'in_stock',
             id: '3365',
+            image_url: 'https://store.mx/products/coffee-rush-box.jpg',
             item_id: '77',
             language: 'es',
             last_updated: '2026-05-29T09:53:38.466Z',
@@ -566,6 +579,13 @@ describe('ItemsPage', () => {
             store_domain: 'caravanagameshop.com',
             store_name: 'Caravana Game Shop',
             title: 'Coffee Rush'
+          },
+          {
+            id: '3366',
+            image_url: null,
+            item_id: '77',
+            store_name: 'Another Game Shop',
+            title: 'Coffee Rush Spanish Edition'
           }
         ]);
       }
@@ -589,11 +609,29 @@ describe('ItemsPage', () => {
 
     expect(await screen.findByRole('heading', { name: 'Item Details' })).toBeInTheDocument();
 
-    const storeItemsTable = await screen.findByRole('table', { name: 'Linked store items' });
-    expect(within(storeItemsTable).getByRole('link', { name: 'Coffee Rush' })).toHaveAttribute('href', '#listings?id=3365');
-    expect(within(storeItemsTable).getByText('Caravana Game Shop')).toBeInTheDocument();
-    expect(within(storeItemsTable).getByText('LISTED')).toBeInTheDocument();
-    expect(within(storeItemsTable).getByText('799.00')).toBeInTheDocument();
+    const storeItems = within(mobile
+      ? await screen.findByRole('list', { name: 'Linked store items cards' })
+      : await screen.findByRole('table', { name: 'Linked store items' }));
+    const candidateLink = storeItems.getByRole('link', { name: 'Coffee Rush' });
+    expect(candidateLink).toHaveAttribute('href', '#listings?id=3365');
+    expect(storeItems.getByText('Caravana Game Shop')).toBeInTheDocument();
+    expect(storeItems.getByText('LISTED')).toBeInTheDocument();
+    if (!mobile) {
+      expect(storeItems.getByText('799.00')).toBeInTheDocument();
+    }
+
+    const candidate = within(candidateLink.closest('dd, td')!);
+    const thumbnail = candidate.getByRole('img', { name: 'Coffee Rush store image' });
+    expect(thumbnail).toBeVisible();
+    expect(thumbnail).toHaveAttribute('src', 'https://store.mx/products/coffee-rush-box.jpg');
+    expect(thumbnail).toHaveAttribute('loading', 'lazy');
+
+    const candidateWithoutImage = storeItems.getByRole('link', { name: 'Coffee Rush Spanish Edition' });
+    expect(candidateWithoutImage.closest('dd, td')?.querySelector('img')).toBeNull();
+
+    fireEvent.error(thumbnail);
+    expect(candidate.queryByRole('img')).not.toBeInTheDocument();
+    expect(candidateLink).toBeVisible();
   });
 
   it('starts a local cover workflow from a linked store item image', async () => {

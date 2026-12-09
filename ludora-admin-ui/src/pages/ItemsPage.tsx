@@ -153,6 +153,17 @@ function bggLink(record: AdminRecord) {
   );
 }
 
+const thumbnailSx = {
+  bgcolor: 'grey.100',
+  border: 1,
+  borderColor: 'divider',
+  borderRadius: 1,
+  display: 'block',
+  height: 44,
+  objectFit: 'contain',
+  width: 44
+} as const;
+
 function itemThumbnail(record: AdminRecord) {
   const imageUrl = field(record, ['image_url'], '');
   const itemName = field(record, ['canonical_name'], 'Item');
@@ -165,16 +176,7 @@ function itemThumbnail(record: AdminRecord) {
       alt={`${itemName} thumbnail`}
       component="img"
       src={imageUrl}
-      sx={{
-        bgcolor: 'grey.100',
-        border: 1,
-        borderColor: 'divider',
-        borderRadius: 1,
-        display: 'block',
-        height: 44,
-        objectFit: 'contain',
-        width: 44
-      }}
+      sx={thumbnailSx}
     />
   );
 }
@@ -183,14 +185,35 @@ function storeLabel(record: AdminRecord) {
   return field(record, ['store_name', 'store_domain', 'store_id']);
 }
 
-function candidateFormLink(record: AdminRecord) {
-  const id = field(record, ['id'], '');
-  const title = field(record, ['title'], 'Candidate');
-  if (!id) {
-    return title;
+function LinkedStoreItemThumbnail({ imageUrl, title }: { imageUrl: string; title: string }) {
+  const [failed, setFailed] = useState(false);
+  if (failed) {
+    return null;
   }
 
-  return <Link href={`#listings?id=${encodeURIComponent(id)}`}>{title}</Link>;
+  return (
+    <Box
+      alt={`${title} store image`}
+      component="img"
+      loading="lazy"
+      src={imageUrl}
+      sx={{ ...thumbnailSx, flexShrink: 0 }}
+      onError={() => setFailed(true)}
+    />
+  );
+}
+
+function linkedCandidateTitle(record: AdminRecord) {
+  const id = field(record, ['id'], '');
+  const imageUrl = textValue(record, 'image_url');
+  const title = field(record, ['title'], 'Candidate');
+
+  return (
+    <Stack alignItems="center" direction="row" spacing={1} sx={{ overflowWrap: 'anywhere' }}>
+      {imageUrl ? <LinkedStoreItemThumbnail key={imageUrl} imageUrl={imageUrl} title={title} /> : null}
+      {id ? <Link href={`#listings?id=${encodeURIComponent(id)}`}>{title}</Link> : title}
+    </Stack>
+  );
 }
 
 function relatedItemFormLink(record: AdminRecord) {
@@ -401,7 +424,8 @@ const baseLinkedCandidateColumns: DataTableColumn<AdminRecord>[] = [
     id: 'title',
     label: 'Candidate',
     minWidth: 220,
-    render: (row) => candidateFormLink(row),
+    mobilePreview: true,
+    render: (row) => linkedCandidateTitle(row),
     sortValue: (row) => field(row, ['title'])
   },
   {
