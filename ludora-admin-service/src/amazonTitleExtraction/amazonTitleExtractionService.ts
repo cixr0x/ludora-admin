@@ -17,12 +17,12 @@ export type AmazonTitleExtractionResult = AmazonTitleExtractionClientResult & {
 export type AmazonTitleExtractionClient = {
   extract(
     request: AmazonTitleExtractionRequest,
-    context: { model: string; promptVersion: string }
+    context: { model: string; promptVersion: string; signal?: AbortSignal }
   ): Promise<AmazonTitleExtractionClientResult>;
 };
 
 export type AmazonTitleExtractionService = {
-  extract(request: AmazonTitleExtractionRequest): Promise<AmazonTitleExtractionResult>;
+  extract(request: AmazonTitleExtractionRequest, signal?: AbortSignal): Promise<AmazonTitleExtractionResult>;
 };
 
 const DEFAULT_MODEL = 'gpt-5.4-nano';
@@ -36,9 +36,9 @@ export function createAmazonTitleExtractionService(
   const promptVersion = options.promptVersion ?? DEFAULT_PROMPT_VERSION;
 
   return {
-    async extract(request): Promise<AmazonTitleExtractionResult> {
+    async extract(request, signal): Promise<AmazonTitleExtractionResult> {
       const normalizedRequest = normalizeRequest(request);
-      const extracted = await client.extract(normalizedRequest, { model, promptVersion });
+      const extracted = await client.extract(normalizedRequest, { model, promptVersion, signal });
       return {
         gameTitle: typeof extracted.gameTitle === 'string' ? extracted.gameTitle.trim() : '',
         metadata: normalizeMetadata(extracted.metadata),

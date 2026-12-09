@@ -196,7 +196,12 @@ class StoreDiscoveryOperationsTests(unittest.TestCase):
             internal_api_token="internal-token",
             trace_logger=ANY,
         )
-        admin_title_extractor.assert_called_once_with("http://admin.test", internal_api_token="internal-token")
+        admin_title_extractor.assert_called_once_with(
+            "http://admin.test",
+            internal_api_token="internal-token",
+            retry_timeouts=True,
+            cancellation_token=token,
+        )
         codex_api_item_classifier.assert_called_once_with(
             model="classifier-model",
             base_url="http://127.0.0.1:3001/v1",

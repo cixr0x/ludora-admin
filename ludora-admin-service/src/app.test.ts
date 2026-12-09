@@ -1,4 +1,7 @@
+import { once } from 'node:events';
 import fs from 'node:fs';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -7,7 +10,12 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { createApp } from './app.js';
 import type { CoverFlatteningWorkflow, CoverFlatteningWorkflowManager } from './coverFlatteningWorkflow.js';
-import type { AmazonTitleExtractionRequest, AmazonTitleExtractionService } from './amazonTitleExtraction/amazonTitleExtractionService.js';
+import {
+  createAmazonTitleExtractionService,
+  type AmazonTitleExtractionRequest,
+  type AmazonTitleExtractionService
+} from './amazonTitleExtraction/amazonTitleExtractionService.js';
+import { createOpenAiAmazonTitleExtractionClient } from './amazonTitleExtraction/openAiAmazonTitleExtractionClient.js';
 import type { DescriptionGenerationRequest, DescriptionGenerationService } from './descriptionGeneration/descriptionGenerationService.js';
 import type { Database } from './db.js';
 import { DiscoveryOperationError, type DiscoveryOperationsClient, type StoreDiscoveryRun } from './discoveryOperations.js';
@@ -4325,6 +4333,51 @@ describe('ludora admin service', () => {
         sourceUrl: 'https://www.amazon.com.mx/dp/B0TEST1234'
       }
     ]);
+  });
+
+  it('closes the CodexAPI request when the Amazon title extraction caller disconnects', async () => {
+    const codexServer = createServer((request) => request.resume());
+    codexServer.listen(0, '127.0.0.1');
+    await once(codexServer, 'listening');
+    const codexAddress = codexServer.address() as AddressInfo;
+    const amazonTitleExtractionService = createAmazonTitleExtractionService(
+      createOpenAiAmazonTitleExtractionClient({ baseURL: `http://127.0.0.1:${codexAddress.port}/v1` })
+    );
+    const adminServer = createServer(createApp({
+      amazonTitleExtractionService,
+      database: idleDatabase(),
+      adminAuth: { ...authOptions, internalApiToken: 'internal-test-token' }
+    }));
+    adminServer.listen(0, '127.0.0.1');
+    await once(adminServer, 'listening');
+    const adminAddress = adminServer.address() as AddressInfo;
+    const caller = new AbortController();
+
+    try {
+      const upstream = once(codexServer, 'request', { signal: AbortSignal.timeout(2000) });
+      const extraction = fetch(`http://127.0.0.1:${adminAddress.port}/admin/ai/amazon-title-extractions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Ludora-Internal-Token': 'internal-test-token' },
+        body: JSON.stringify({
+          amazon_title: 'La Compania de los Juegos | Yokai Pagoda | Juego en Espanol',
+          source_url: 'https://www.amazon.com.mx/dp/B0TEST1234'
+        }),
+        signal: caller.signal
+      }).catch((error: unknown) => error);
+
+      const [, codexResponse] = await upstream as [IncomingMessage, ServerResponse];
+      const upstreamClosed = once(codexResponse, 'close', { signal: AbortSignal.timeout(2000) });
+      caller.abort();
+      await expect(extraction).resolves.toMatchObject({ name: 'AbortError' });
+      await upstreamClosed;
+      expect(codexResponse.writableFinished).toBe(false);
+    } finally {
+      caller.abort();
+      await Promise.all([adminServer, codexServer].map((server) => new Promise<void>((resolve, reject) => {
+        server.close((error) => error ? reject(error) : resolve());
+        server.closeAllConnections();
+      })));
+    }
   });
 
   it('returns 503 when Amazon title extraction is not configured', async () => {

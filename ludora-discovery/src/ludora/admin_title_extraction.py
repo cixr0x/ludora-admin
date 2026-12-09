@@ -1,18 +1,36 @@
 from __future__ import annotations
 
 import json
+from http.client import HTTPException
 from urllib.error import HTTPError, URLError
 from urllib.parse import urljoin
 from urllib.request import Request, urlopen
 
+from ludora.cancellation import CancellationToken, raise_if_cancelled
 from ludora.models import DiscoveryItemCandidateRecord
+from ludora.product_discovery_throttle import wait_for_discovery_delay
+
+
+MAX_TITLE_EXTRACTION_TIMEOUT_RETRIES = 3
+# Allow CodexAPI to clean up a disconnected model call before starting the next one.
+TITLE_EXTRACTION_RETRY_DELAY_SECONDS = 2.5
 
 
 class AdminAmazonTitleExtractor:
-    def __init__(self, admin_api_url: str, *, internal_api_token: str = "", timeout_seconds: float = 60) -> None:
+    def __init__(
+        self,
+        admin_api_url: str,
+        *,
+        internal_api_token: str = "",
+        timeout_seconds: float = 60,
+        retry_timeouts: bool = False,
+        cancellation_token: CancellationToken | None = None,
+    ) -> None:
         self.admin_api_url = admin_api_url.rstrip("/")
         self.internal_api_token = internal_api_token.strip()
         self.timeout_seconds = timeout_seconds
+        self.retry_timeouts = retry_timeouts
+        self.cancellation_token = cancellation_token
 
     def extract_title(self, record: DiscoveryItemCandidateRecord) -> str:
         if not self.admin_api_url:
@@ -32,18 +50,28 @@ class AdminAmazonTitleExtractor:
             headers=_admin_headers(self.internal_api_token),
             method="POST",
         )
-        try:
-            with urlopen(request, timeout=self.timeout_seconds) as response:
-                game_title = _game_title_from_response(response.read().decode("utf-8", errors="replace"))
-                if not game_title:
-                    raise RuntimeError("Admin Amazon title extractor returned an empty game title")
-                return game_title
-        except HTTPError as exc:
-            raise RuntimeError(_http_error_message(exc)) from exc
-        except (OSError, TimeoutError, URLError) as exc:
-            raise RuntimeError(f"Admin Amazon title extractor failed: {exc}") from exc
-        except (ValueError, json.JSONDecodeError) as exc:
-            raise RuntimeError(f"Admin Amazon title extractor returned an invalid response: {exc}") from exc
+        retries_remaining = MAX_TITLE_EXTRACTION_TIMEOUT_RETRIES if self.retry_timeouts else 0
+        while True:
+            raise_if_cancelled(self.cancellation_token)
+            try:
+                with urlopen(request, timeout=self.timeout_seconds) as response:
+                    game_title = _game_title_from_response(response.read().decode("utf-8", errors="replace"))
+                    if not game_title:
+                        raise RuntimeError("Admin Amazon title extractor returned an empty game title")
+                    return game_title
+            except HTTPError as exc:
+                if not retries_remaining or exc.code != 504:
+                    raise RuntimeError(_http_error_message(exc)) from exc
+                exc.close()
+            except OSError as exc:
+                reason = exc.reason if isinstance(exc, URLError) else exc
+                if not retries_remaining or not isinstance(reason, TimeoutError):
+                    raise RuntimeError(f"Admin Amazon title extractor failed: {exc}") from exc
+            except ValueError as exc:
+                raise RuntimeError(f"Admin Amazon title extractor returned an invalid response: {exc}") from exc
+
+            retries_remaining -= 1
+            wait_for_discovery_delay(TITLE_EXTRACTION_RETRY_DELAY_SECONDS, self.cancellation_token)
 
 
 def _admin_headers(internal_api_token: str) -> dict[str, str]:
@@ -54,7 +82,11 @@ def _admin_headers(internal_api_token: str) -> dict[str, str]:
 
 
 def _http_error_message(error: HTTPError) -> str:
-    body = error.read().decode("utf-8", errors="replace")
+    try:
+        with error:
+            body = error.read().decode("utf-8", errors="replace")
+    except (OSError, HTTPException):
+        body = ""
     message = _json_error_message(body)
     if message:
         return f"Admin Amazon title extractor failed with {error.code}: {message}"
@@ -69,7 +101,11 @@ def _game_title_from_response(body: str) -> str:
     if not isinstance(data, dict):
         return ""
     game_title = data.get("game_title")
-    return str(game_title).strip() if game_title else ""
+    if game_title is None:
+        return ""
+    if not isinstance(game_title, str):
+        raise ValueError("game title must be a string")
+    return game_title.strip()
 
 
 def _json_error_message(body: str) -> str:

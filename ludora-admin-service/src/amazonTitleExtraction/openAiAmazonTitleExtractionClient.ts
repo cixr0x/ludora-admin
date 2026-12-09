@@ -58,7 +58,7 @@ export function createOpenAiAmazonTitleExtractionClient(
             }
           }
         }
-      });
+      }, { signal: context.signal });
 
       return parseAmazonTitleExtractionOutput(response.output_text);
     }

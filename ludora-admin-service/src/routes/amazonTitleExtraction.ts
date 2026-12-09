@@ -6,12 +6,21 @@ export function createAmazonTitleExtractionRouter(amazonTitleExtractionService?:
   const router = Router();
 
   router.post('/admin/ai/amazon-title-extractions', async (request, response, next) => {
+    if (response.destroyed) return;
+    const controller = new AbortController();
+    const abortExtraction = () => controller.abort();
+    response.once('close', abortExtraction);
+
     try {
       if (!amazonTitleExtractionService) {
         throw httpError(503, 'Amazon title extraction service is not configured');
       }
 
-      const result = await amazonTitleExtractionService.extract(parseAmazonTitleExtractionInput(request.body));
+      const result = await amazonTitleExtractionService.extract(
+        parseAmazonTitleExtractionInput(request.body),
+        controller.signal
+      );
+      if (controller.signal.aborted) return;
       response.status(201).json({
         data: {
           game_title: result.gameTitle,
@@ -21,7 +30,9 @@ export function createAmazonTitleExtractionRouter(amazonTitleExtractionService?:
         }
       });
     } catch (error) {
-      next(error);
+      if (!controller.signal.aborted) next(error);
+    } finally {
+      response.off('close', abortExtraction);
     }
   });
 

@@ -346,7 +346,12 @@ def _run_item_discovery_for_store(
             item_processor = _StoreItemDiscoveryTrackingProcessor(admin_item_matcher, tracking_repository)
             normalized_platform = platform.strip().casefold()
             item_title_extractor = (
-                AdminAmazonTitleExtractor(admin_api_url, internal_api_token=internal_api_token).extract_title
+                AdminAmazonTitleExtractor(
+                    admin_api_url,
+                    internal_api_token=internal_api_token,
+                    retry_timeouts=True,
+                    cancellation_token=cancellation_token,
+                ).extract_title
                 if normalized_platform in {"amazon", "amazon_brand"}
                 else None
             )

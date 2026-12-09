@@ -69,6 +69,7 @@ describe('OpenAI Amazon title extraction client', () => {
     });
 
     const client = createOpenAiAmazonTitleExtractionClient({ baseURL: 'http://127.0.0.1:3001/v1' });
+    const { signal } = new AbortController();
     const result = await client.extract(
       {
         amazonTitle:
@@ -80,7 +81,7 @@ describe('OpenAI Amazon title extraction client', () => {
         },
         sourceUrl: 'https://www.amazon.com.mx/dp/B0TEST1234'
       },
-      { model: 'gpt-5.4-nano', promptVersion: 'amazon-title-v1' }
+      { model: 'gpt-5.4-nano', promptVersion: 'amazon-title-v1', signal }
     );
 
     expect(result.gameTitle).toBe('Yokai Pagoda');
@@ -94,7 +95,8 @@ describe('OpenAI Amazon title extraction client', () => {
             type: 'json_schema'
           })
         })
-      })
+      }),
+      { signal }
     );
   });
 });
