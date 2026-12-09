@@ -856,6 +856,15 @@ describe('ItemsPage', () => {
     };
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = String(input);
+      if (pathOf(url) === '/items' && new URL(url).searchParams.get('filter_name') === 'Original de Café') {
+        return jsonResponse([
+          item,
+          null,
+          { id: 'invalid', canonical_name: 'Invalid result' },
+          { id: '89', canonical_name: '  ' },
+          { id: '88', canonical_name: 'Coffee Rush Original', canonical_name_es: 'Original de Café' }
+        ]);
+      }
       if (pathOf(url) === '/items/77') {
         return jsonResponse(item);
       }
@@ -932,10 +941,24 @@ describe('ItemsPage', () => {
 
     await user.click(within(addRelationshipForm).getByRole('combobox', { name: /relationship type/i }));
     await user.click(screen.getByRole('option', { name: 'Implemented by' }));
-    await user.type(within(addRelationshipForm).getByRole('spinbutton', { name: /related item id/i }), '88');
-    await user.click(within(addRelationshipForm).getByRole('button', { name: 'Add Relationship' }));
+    const relatedItem = within(addRelationshipForm).getByRole('combobox', { name: 'Related Item' });
+    const addButton = within(addRelationshipForm).getByRole('button', { name: 'Add Relationship' });
+    await user.type(relatedItem, 'Original de Café');
+
+    const option = await screen.findByRole('option', { name: /Coffee Rush Original.*Original de Café.*#88/i });
+    expect(within(screen.getByRole('listbox')).getAllByRole('option')).toHaveLength(1);
+    expect(addButton).toBeDisabled();
+    fireEvent.submit(addRelationshipForm);
+    expect(fetchMock.mock.calls.some(([url, init]) =>
+      pathOf(String(url)) === '/items/77/relationships' && init?.method === 'POST'
+    )).toBe(false);
+
+    await user.click(option);
+    await user.click(addButton);
 
     expect(await screen.findByText('Relationship added.')).toBeInTheDocument();
+    expect(relatedItem).toHaveValue('');
+    expect(addButton).toBeDisabled();
     expect(within(relationshipsTable).getByText('Coffee Rush Original')).toBeInTheDocument();
     expect(within(relationshipsTable).getByText('Implemented by')).toBeInTheDocument();
 
@@ -976,6 +999,12 @@ describe('ItemsPage', () => {
     };
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = String(input);
+      if (pathOf(url) === '/items' && new URL(url).searchParams.get('filter_id') === '88') {
+        return jsonResponse([
+          { id: 88, canonical_name: 'Coffee Rush Original' },
+          { id: '188', canonical_name: 'Coffee Rush Original' }
+        ]);
+      }
       if (pathOf(url) === '/items/77') {
         return jsonResponse(item);
       }
@@ -1029,7 +1058,8 @@ describe('ItemsPage', () => {
     const addRelationshipForm = screen.getByRole('form', { name: 'Add item relationship' });
     await user.click(within(addRelationshipForm).getByRole('combobox', { name: /relationship type/i }));
     await user.click(screen.getByRole('option', { name: 'Implements' }));
-    await user.type(within(addRelationshipForm).getByRole('spinbutton', { name: /related item id/i }), '88');
+    await user.type(within(addRelationshipForm).getByRole('combobox', { name: 'Related Item' }), '#88');
+    await user.click(await screen.findByRole('option', { name: /Coffee Rush.*#88$/i }));
     await user.click(within(addRelationshipForm).getByRole('button', { name: 'Add Relationship' }));
 
     expect(await screen.findByText('Relationship added.')).toBeInTheDocument();
@@ -1064,6 +1094,12 @@ describe('ItemsPage', () => {
     };
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = String(input);
+      if (pathOf(url) === '/items' && new URL(url).searchParams.get('filter_id') === '88') {
+        return jsonResponse([
+          { id: 88, canonical_name: 'Coffee Rush Original' },
+          { id: '188', canonical_name: 'Coffee Rush Original' }
+        ]);
+      }
       if (pathOf(url) === '/items/77') {
         return jsonResponse(item);
       }
@@ -1121,7 +1157,8 @@ describe('ItemsPage', () => {
     const addRelationshipForm = screen.getByRole('form', { name: 'Add item relationship' });
     await user.click(within(addRelationshipForm).getByRole('combobox', { name: /relationship type/i }));
     await user.click(screen.getByRole('option', { name: 'Implements' }));
-    await user.type(within(addRelationshipForm).getByRole('spinbutton', { name: /related item id/i }), '88');
+    await user.type(within(addRelationshipForm).getByRole('combobox', { name: 'Related Item' }), '#88');
+    await user.click(await screen.findByRole('option', { name: /Coffee Rush.*#88$/i }));
     await user.click(within(addRelationshipForm).getByRole('button', { name: 'Add Relationship' }));
 
     expect(await screen.findByText('Relationship added.')).toBeInTheDocument();
@@ -1155,6 +1192,9 @@ describe('ItemsPage', () => {
     };
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = String(input);
+      if (pathOf(url) === '/items' && new URL(url).searchParams.get('filter_id') === '88') {
+        return jsonResponse([{ id: '88', canonical_name: 'Coffee Rush' }]);
+      }
       if (pathOf(url) === '/items/77') {
         return jsonResponse(item);
       }
@@ -1210,7 +1250,8 @@ describe('ItemsPage', () => {
     expect(within(relationshipsTable).getByText('Extended by')).toBeInTheDocument();
 
     const addRelationshipForm = screen.getByRole('form', { name: 'Add item relationship' });
-    await user.type(within(addRelationshipForm).getByRole('spinbutton', { name: /related item id/i }), '88');
+    await user.type(within(addRelationshipForm).getByRole('combobox', { name: 'Related Item' }), '#88');
+    await user.click(await screen.findByRole('option', { name: /Coffee Rush.*#88$/i }));
     await user.click(within(addRelationshipForm).getByRole('button', { name: 'Add Relationship' }));
 
     expect(await screen.findByText('Relationship added.')).toBeInTheDocument();
@@ -1228,6 +1269,87 @@ describe('ItemsPage', () => {
       source: 'admin',
       source_ref: ''
     });
+  });
+
+  it('keeps newer relationship search results when an older request finishes later', async () => {
+    const user = userEvent.setup();
+    const item = { id: '77', canonical_name: 'Coffee Rush', item_type: 'base_game' };
+    let resolveOlderSearch!: (response: Response) => void;
+    const olderSearch = new Promise<Response>((resolve) => { resolveOlderSearch = resolve; });
+    const olderSearchStarted = vi.fn();
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const { pathname, searchParams } = new URL(String(input));
+      if (pathname === '/items/77') return jsonResponse(item);
+      if (pathname === '/items/77/store-items' || pathname === '/items/77/relationships') return jsonResponse([]);
+      if (pathname === '/items/77/taxonomy') return jsonResponse({ categories: [], families: [], mechanics: [] });
+      if (pathname === '/items' && searchParams.get('filter_name') === 'Coffee') {
+        olderSearchStarted();
+        return olderSearch;
+      }
+      if (pathname === '/items' && searchParams.get('filter_name') === '#Tea') {
+        return jsonResponse([{ id: '91', canonical_name: '#Tea Garden' }]);
+      }
+      throw new Error(`Unexpected request: ${input}`);
+    });
+
+    render(<ItemsPage detailOnly selectedItemId="77" />);
+
+    const addRelationshipForm = within(await screen.findByRole('form', { name: 'Add item relationship' }));
+    const relatedItem = addRelationshipForm.getByRole('combobox', { name: 'Related Item' });
+    await user.type(relatedItem, 'Coffee');
+    await waitFor(() => expect(olderSearchStarted).toHaveBeenCalled());
+
+    await user.clear(relatedItem);
+    await user.type(relatedItem, '#Tea');
+    expect(await screen.findByRole('option', { name: /#Tea Garden.*#91/i })).toBeInTheDocument();
+    await act(async () => { resolveOlderSearch(jsonResponse([{ id: '88', canonical_name: 'Coffee Rush Original' }])); });
+    expect(screen.queryByRole('option', { name: /Coffee Rush Original/i })).not.toBeInTheDocument();
+    expect(screen.getByRole('option', { name: /#Tea Garden.*#91/i })).toBeInTheDocument();
+  });
+
+  it('keeps the chosen related item after a failed save in the embedded item review', async () => {
+    const user = userEvent.setup();
+    const item = { id: '77', canonical_name: 'Coffee Rush', item_type: 'base_game' };
+    let resolveSave!: (response: Response) => void;
+    const saveResponse = new Promise<Response>((resolve) => { resolveSave = resolve; });
+    const saveRelationship = vi.fn(() => saveResponse);
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const { pathname, searchParams } = new URL(String(input));
+      if (pathname === '/items/77') return jsonResponse(item);
+      if (pathname === '/items/77/relationships' && init?.method === 'POST') return saveRelationship();
+      if (pathname === '/items/77/store-items' || pathname === '/items/77/relationships') return jsonResponse([]);
+      if (pathname === '/items/77/taxonomy') return jsonResponse({ categories: [], families: [], mechanics: [] });
+      if (pathname === '/items' && searchParams.get('filter_id') === '88') {
+        return jsonResponse([
+          { id: '88', canonical_name: 'Coffee Rush Original' },
+          { id: '188', canonical_name: 'Coffee Rush Original' }
+        ]);
+      }
+      throw new Error(`Unexpected request: ${input}`);
+    });
+
+    render(<ItemsPage detailOnly detailVariant="review" selectedItemId="77" />);
+
+    const form = await screen.findByRole('form', { name: 'Add item relationship' });
+    const relatedItem = within(form).getByRole('combobox', { name: 'Related Item' });
+    const addButton = within(form).getByRole('button', { name: 'Add Relationship' });
+    await user.type(relatedItem, '#88');
+    const option = await screen.findByRole('option', { name: /Coffee Rush Original.*#88$/i });
+    const selectedLabel = option.textContent;
+    expect(within(screen.getByRole('listbox')).getAllByRole('option')).toHaveLength(1);
+    await user.click(option);
+    await user.click(addButton);
+
+    expect(within(form).getByRole('button', { name: 'Adding...' })).toBeDisabled();
+    fireEvent.submit(form);
+    expect(saveRelationship).toHaveBeenCalledTimes(1);
+    await act(async () => { resolveSave(new Response(null, { status: 500 })); });
+
+    expect(await within(form).findByText('Relationship could not be added.')).toBeInTheDocument();
+    expect(relatedItem).toHaveValue(selectedLabel);
+    expect(addButton).toBeEnabled();
+    await user.type(relatedItem, 'X');
+    expect(addButton).toBeDisabled();
   });
 
   it('shows full BGG edition titles, filters by nickname, and imports the keyboard selection', async () => {

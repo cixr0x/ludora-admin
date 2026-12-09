@@ -36,6 +36,7 @@ import {
   type UnlinkItemStoreItemsResult
 } from '../api/client';
 import { BggVersionPicker } from '../components/BggVersionPicker';
+import { CATALOG_ITEM_SEARCH_LIMIT } from '../components/catalogItemSearch';
 import { CoverFlatteningDialog, type CoverFlatteningRequest } from '../components/CoverFlatteningDialog';
 import { DataTable, type DataTableColumn } from '../components/DataTable';
 import { FloatingSuccessAlert } from '../components/FloatingSuccessAlert';
@@ -1613,6 +1614,7 @@ function ItemForm({
         key={itemId}
         deletingRelationshipId={deletingRelationshipId}
         isAddingRelationship={isAddingRelationship}
+        itemId={itemId}
         itemRelationships={itemRelationships}
         itemTitle={title}
         onCreateRelationship={onCreateRelationship}
@@ -1638,6 +1640,7 @@ type UnlinkState =
 function ItemRelations({
   deletingRelationshipId,
   isAddingRelationship,
+  itemId,
   itemRelationships,
   itemTitle,
   onCreateRelationship,
@@ -1650,6 +1653,7 @@ function ItemRelations({
 }: {
   deletingRelationshipId: string;
   isAddingRelationship: boolean;
+  itemId: string;
   itemRelationships: AdminRecord[];
   itemTitle: string;
   onCreateRelationship: (input: ItemRelationshipInput) => Promise<boolean>;
@@ -1742,6 +1746,7 @@ function ItemRelations({
       <ItemRelationshipForm
         error={relationshipError}
         isAdding={isAddingRelationship}
+        itemId={itemId}
         onCreateRelationship={onCreateRelationship}
       />
       <DataTable
@@ -1820,22 +1825,108 @@ function ItemRelations({
   );
 }
 
+type RelatedItemOption = { id: string; label: string };
+
+function relatedItemOptions(rows: AdminRecord[], currentItemId: string, searchedItemId: string | undefined) {
+  const options = new Map<string, RelatedItemOption>();
+  for (const row of rows) {
+    if (!row || typeof row !== 'object') {
+      continue;
+    }
+
+    const rawId = row.id;
+    const isNumericId = typeof rawId === 'number' && Number.isSafeInteger(rawId);
+    const id = typeof rawId === 'string' || isNumericId ? String(rawId) : '';
+    if (!/^[1-9]\d*$/.test(id) || id === currentItemId || (searchedItemId && id !== searchedItemId) || options.has(id)) {
+      continue;
+    }
+
+    const name = typeof row.canonical_name === 'string' ? row.canonical_name.trim() : '';
+    const nameEs = typeof row.canonical_name_es === 'string' ? row.canonical_name_es.trim() : '';
+    const title = name && nameEs && name !== nameEs ? `${name} / ${nameEs}` : name || nameEs;
+    if (title) {
+      options.set(id, { id, label: `${title} · #${id}` });
+    }
+  }
+  return [...options.values()];
+}
+
 function ItemRelationshipForm({
   error,
   isAdding,
+  itemId,
   onCreateRelationship
 }: {
   error: string;
   isAdding: boolean;
+  itemId: string;
   onCreateRelationship: (input: ItemRelationshipInput) => Promise<boolean>;
 }) {
+  const [selectedItem, setSelectedItem] = useState<RelatedItemOption | null>(null);
+  const [inputValue, setInputValue] = useState('');
+  const [searchResult, setSearchResult] = useState<{ query: string; options: RelatedItemOption[]; failed: boolean } | null>(null);
+  const isSubmitting = useRef(false);
+  const query = selectedItem ? '' : inputValue.trim();
+  const searchedItemId = /^#([1-9]\d*)$/.exec(query)?.[1];
+  const canSearch = query.length >= 2;
+  const activeResult = searchResult?.query === query ? searchResult : null;
+
+  useEffect(() => {
+    setSearchResult(null);
+    if (!canSearch) {
+      return;
+    }
+
+    let ignore = false;
+    const timeoutId = window.setTimeout(async () => {
+      try {
+        const page = await adminApi.getItemsPage({
+          filters: searchedItemId ? { id: searchedItemId } : { name: query },
+          page: 0,
+          // The ID filter matches substrings. In ascending order, the exact positive ID comes first.
+          pageSize: searchedItemId ? 1 : CATALOG_ITEM_SEARCH_LIMIT,
+          sortColumnId: searchedItemId ? 'id' : 'canonical_name',
+          sortDirection: 'asc'
+        });
+        if (!ignore) {
+          setSearchResult({ query, options: relatedItemOptions(page.rows, itemId, searchedItemId), failed: false });
+        }
+      } catch {
+        if (!ignore) {
+          setSearchResult({ query, options: [], failed: true });
+        }
+      }
+    }, 200);
+
+    return () => {
+      ignore = true;
+      window.clearTimeout(timeoutId);
+    };
+  }, [canSearch, itemId, query, searchedItemId]);
+
+  const noOptionsText = !canSearch
+    ? 'Enter at least 2 characters or an item ID such as #123.'
+    : activeResult?.failed
+      ? 'Catalog search failed. Change your search to try again.'
+      : 'No matching items.';
+
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (!selectedItem || isAdding || isSubmitting.current) {
+      return;
+    }
+
     const form = event.currentTarget;
-    const input = relationshipInputFromForm(new FormData(form));
-    const created = await onCreateRelationship(input);
-    if (created) {
-      form.reset();
+    const input = relationshipInputFromForm(new FormData(form), selectedItem.id);
+    isSubmitting.current = true;
+    try {
+      if (await onCreateRelationship(input)) {
+        form.reset();
+        setSelectedItem(null);
+        setInputValue('');
+      }
+    } finally {
+      isSubmitting.current = false;
     }
   }
 
@@ -1848,13 +1939,14 @@ function ItemRelationshipForm({
             display: 'grid',
             gap: 1.5,
             gridTemplateColumns: {
-              md: '1.2fr 1fr auto',
+              md: '1fr 1.2fr auto',
               xs: '1fr'
             }
           }}
         >
           <TextField
             defaultValue={relationshipChoices[0].value}
+            disabled={isAdding}
             fullWidth
             label="Relationship Type"
             name="relationship_choice"
@@ -1868,8 +1960,35 @@ function ItemRelationshipForm({
               </MenuItem>
             ))}
           </TextField>
-          <TextField fullWidth label="Related Item ID" name="related_item_id" required size="small" type="number" />
-          <Button disabled={isAdding} startIcon={<AddIcon />} type="submit" variant="contained">
+          <Autocomplete
+            clearOnBlur={false}
+            disabled={isAdding}
+            filterOptions={(options) => options}
+            filterSelectedOptions
+            getOptionKey={(option) => option.id}
+            getOptionLabel={(option) => option.label}
+            inputValue={inputValue}
+            isOptionEqualToValue={(option, value) => option.id === value.id}
+            loading={canSearch && !activeResult}
+            loadingText="Searching catalog items..."
+            noOptionsText={noOptionsText}
+            openOnFocus
+            options={selectedItem ? [selectedItem] : activeResult?.options ?? []}
+            size="small"
+            value={selectedItem}
+            onChange={(_event, option) => {
+              setSelectedItem(option);
+              setInputValue(option?.label ?? '');
+            }}
+            onInputChange={(_event, value, reason) => {
+              if (reason === 'input' || reason === 'clear') {
+                setSelectedItem(null);
+                setInputValue(value);
+              }
+            }}
+            renderInput={(params) => <TextField {...params} label="Related Item" placeholder="Search by name or #ID" />}
+          />
+          <Button disabled={!selectedItem || isAdding} startIcon={<AddIcon />} type="submit" variant="contained">
             {isAdding ? 'Adding...' : 'Add Relationship'}
           </Button>
         </Box>
@@ -1913,12 +2032,12 @@ function relationshipTypeLabel(record: AdminRecord) {
   return choice?.label ?? field(record, ['link_type']);
 }
 
-function relationshipInputFromForm(formData: FormData): ItemRelationshipInput {
+function relationshipInputFromForm(formData: FormData, relatedItemId: string): ItemRelationshipInput {
   const choice = relationshipChoices.find((candidate) => candidate.value === String(formData.get('relationship_choice'))) ?? relationshipChoices[0];
   return {
     direction: choice.direction,
     link_type: choice.link_type,
-    related_item_id: String(formData.get('related_item_id') ?? '').trim(),
+    related_item_id: relatedItemId,
     source: 'admin',
     source_ref: ''
   };
