@@ -143,6 +143,7 @@ class AdminItemMatcherTests(unittest.TestCase):
         repository.mark_item_candidate_processing_error.assert_called_once_with(
             42,
             "Admin item matcher failed with 503: Item matching service is not configured",
+            expected_processed_at=None,
         )
 
     def test_does_not_retry_an_http_error_when_its_body_stalls(self):
@@ -165,7 +166,9 @@ class AdminItemMatcherTests(unittest.TestCase):
                 urlopen.assert_called_once()
                 wait.assert_not_called()
                 self.assertTrue(body.closed)
-                repository.mark_item_candidate_processing_error.assert_called_once_with(42, message)
+                repository.mark_item_candidate_processing_error.assert_called_once_with(
+                    42, message, expected_processed_at=None
+                )
 
     def test_retries_exact_database_unavailable_response(self):
         repository = Mock()
@@ -240,7 +243,7 @@ class AdminItemMatcherTests(unittest.TestCase):
         self.assertEqual(urlopen.call_count, 4)
         self.assertEqual(wait.call_count, 3)
         self.assertTrue(all(error.fp.closed for error in errors))
-        repository.mark_item_candidate_processing_error.assert_called_once_with(42, message)
+        repository.mark_item_candidate_processing_error.assert_called_once_with(42, message, expected_processed_at=None)
 
     def test_records_the_original_socket_timeout_error_after_four_attempts(self):
         repository = Mock()
@@ -254,7 +257,9 @@ class AdminItemMatcherTests(unittest.TestCase):
 
         self.assertEqual(urlopen.call_count, 4)
         self.assertEqual(wait.call_count, 3)
-        repository.mark_item_candidate_processing_error.assert_called_once_with(42, "Admin item matcher failed: timed out")
+        repository.mark_item_candidate_processing_error.assert_called_once_with(
+            42, "Admin item matcher failed: timed out", expected_processed_at=None
+        )
 
     def test_cancellation_during_retry_delay_stops_the_match_without_recording_an_error(self):
         token = CancellationToken()

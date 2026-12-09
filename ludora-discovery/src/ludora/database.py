@@ -5,6 +5,7 @@ import os
 from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
+from enum import Enum, auto
 from typing import Any, Sequence
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
@@ -59,6 +60,10 @@ class ItemCandidateUpsertResult:
     created: bool = False
     changed: bool = False
     activate_if_ready: bool = False
+
+
+class _ProcessedAtGuard(Enum):
+    UNGUARDED = auto()
 
 
 @dataclass(frozen=True)
@@ -1498,6 +1503,7 @@ class DiscoveryRepository:
                     activate_if_ready=pending_discovery,
                 )
             record.store_item_id = result.candidate_id
+            record.processed_at = str(existing[4]) if existing and existing[4] is not None else None
         self.connection.commit()
         return result
 
@@ -2359,19 +2365,62 @@ class DiscoveryRepository:
     def mark_item_candidate_match_not_found(self, candidate_id: int, reasons: list[str]) -> None:
         self._mark_item_candidate_no_match(candidate_id, reasons)
 
-    def mark_item_candidate_processing_error(self, candidate_id: int, error: str) -> None:
-        with self.connection.cursor() as cursor:
-            cursor.execute(
-                """
-                update store_items
-                set processing_error = %s,
-                    processed_at = now(),
-                    last_updated = now()
-                where id = %s
-                """,
-                (error, candidate_id),
-            )
-        self.connection.commit()
+    def mark_item_candidate_processing_error(
+        self,
+        candidate_id: int,
+        error: str,
+        *,
+        expected_processed_at: str | None | _ProcessedAtGuard = _ProcessedAtGuard.UNGUARDED,
+    ) -> bool | None:
+        """Return whether a guarded write applied. Passing None expects SQL NULL."""
+        predicate = "where id = %s"
+        params: tuple[str | int | None, ...] = (error, candidate_id)
+        guarded = expected_processed_at is not _ProcessedAtGuard.UNGUARDED
+        if guarded:
+            predicate += " and processed_at is not distinct from %s::timestamptz"
+            params += (expected_processed_at,)
+        try:
+            with self.connection.cursor() as cursor:
+                cursor.execute(
+                    f"""
+                    update store_items
+                    set processing_error = %s,
+                        processed_at = now(),
+                        last_updated = now()
+                    {predicate}
+                    """,
+                    params,
+                )
+                updated = cursor.rowcount > 0 if guarded else None
+            self.connection.commit()
+        except Exception:
+            if guarded:
+                self.connection.rollback()
+            raise
+        return updated
+
+    def get_newer_completed_item_candidate_classification(
+        self, candidate_id: int, *, previous_processed_at: str | None
+    ) -> tuple[bool, bool] | None:
+        try:
+            with self.connection.cursor() as cursor:
+                cursor.execute(
+                    """
+                    select is_boardgame, is_boardgame_confirmed
+                    from store_items
+                    where id = %s
+                      and processed_at is not null
+                      and processed_at is distinct from %s::timestamptz
+                      and coalesce(processing_error, '') = ''
+                    """,
+                    (candidate_id, previous_processed_at),
+                )
+                row = cursor.fetchone()
+            self.connection.commit()
+        except Exception:
+            self.connection.rollback()
+            raise
+        return (row[0], row[1]) if row is not None else None
 
     def _mark_item_candidate_no_match(self, candidate_id: int, reasons: list[str]) -> None:
         with self.connection.cursor() as cursor:

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 from http.client import HTTPException
-from typing import NoReturn, Protocol
+from typing import Protocol
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urljoin
 from urllib.request import Request, urlopen
@@ -19,7 +19,14 @@ ADMIN_MATCH_RETRY_DELAY_SECONDS = 2.5
 
 
 class ProcessingErrorRepository(Protocol):
-    def mark_item_candidate_processing_error(self, candidate_id: int, error: str) -> None:
+    def mark_item_candidate_processing_error(
+        self, candidate_id: int, error: str, *, expected_processed_at: str | None = ...
+    ) -> bool | None:
+        ...
+
+    def get_newer_completed_item_candidate_classification(
+        self, candidate_id: int, *, previous_processed_at: str | None
+    ) -> tuple[bool, bool] | None:
         ...
 
 
@@ -53,8 +60,11 @@ class AdminItemMatcher:
             )
             return
 
+        expected_processed_at = record.processed_at
         if not self.admin_api_url:
-            self._fail_candidate(candidate_id, "Admin item matcher is not configured")
+            message = "Admin item matcher is not configured"
+            self._write_candidate_error(candidate_id, message, expected_processed_at)
+            raise RuntimeError(message)
 
         url = urljoin(f"{self.admin_api_url}/", f"discovery/listings/{quote(str(candidate_id))}/confirm-boardgame")
         headers = _admin_headers(self.internal_api_token, self.trace_logger)
@@ -97,22 +107,49 @@ class AdminItemMatcher:
                 retryable = isinstance(exc.reason if isinstance(exc, URLError) else exc, TimeoutError)
 
             raise_if_cancelled(self.cancellation_token)
-            will_retry = retries_remaining > 0 and retryable
-            self.trace_logger.log(
-                "admin_matcher.request.retrying" if will_retry else "admin_matcher.request.failed",
-                candidate_id=candidate_id,
-                error=error,
-                source_url=record.source_url,
+            failure_fields = dict(
+                candidate_id=candidate_id, error=error, source_url=record.source_url,
                 **status_fields,
             )
-            if not will_retry:
-                self._fail_candidate(candidate_id, message)
-            retries_remaining -= 1
-            wait_for_discovery_delay(ADMIN_MATCH_RETRY_DELAY_SECONDS, self.cancellation_token)
+            if retries_remaining > 0 and retryable:
+                self.trace_logger.log("admin_matcher.request.retrying", **failure_fields)
+                retries_remaining -= 1
+                wait_for_discovery_delay(ADMIN_MATCH_RETRY_DELAY_SECONDS, self.cancellation_token)
+                continue
 
-    def _fail_candidate(self, candidate_id: int, message: str) -> NoReturn:
+            recover_completion = self.retry_transient_failures and retryable
+            if not recover_completion:
+                self.trace_logger.log("admin_matcher.request.failed", **failure_fields)
+
+            classification = None
+            try:
+                updated = self._write_candidate_error(candidate_id, message, expected_processed_at)
+                if recover_completion and updated is False:
+                    classification = self.repository.get_newer_completed_item_candidate_classification(
+                        candidate_id, previous_processed_at=expected_processed_at
+                    )
+            except Exception as persistence_error:
+                if self.retry_transient_failures:
+                    raise RuntimeError(message) from persistence_error
+                raise
+            finally:
+                if recover_completion:
+                    self.trace_logger.log(
+                        "admin_matcher.request.recovered" if classification is not None else "admin_matcher.request.failed",
+                        **failure_fields,
+                    )
+            if classification is not None:
+                record.is_boardgame, record.is_boardgame_confirmed = classification
+                return
+            raise RuntimeError(message)
+
+    def _write_candidate_error(self, candidate_id: int, message: str, expected_processed_at: str | None) -> bool | None:
+        if self.retry_transient_failures:
+            return self.repository.mark_item_candidate_processing_error(
+                candidate_id, message, expected_processed_at=expected_processed_at
+            )
         self.repository.mark_item_candidate_processing_error(candidate_id, message)
-        raise RuntimeError(message)
+        return None
 
 
 def _admin_headers(internal_api_token: str, trace_logger: TraceLogger | None = None) -> dict[str, str]:
