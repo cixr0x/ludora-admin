@@ -8,6 +8,7 @@ import type { Database } from '../db.js';
 import type { CatalogImageHasher } from '../catalogImageHash.js';
 import type { ImageSimilarityService } from '../imageSimilarity/imageSimilarityService.js';
 import type { ListingImageQueryHasher, ListingImageQueryVariant } from '../listingImageQueryHash.js';
+import { runCatalogMatchPreview, type CatalogMatchAgentClient, type CatalogMatchPreviewResult } from './catalogMatchPreview.js';
 import { rankLocalCatalogMatches, LOCAL_IMAGE_MATCH_THRESHOLDS, type CatalogItemForMatching } from './localCatalogMatcher.js';
 import { nullTraceLogger, type TraceLogger } from '../trace.js';
 import {
@@ -42,6 +43,7 @@ export type ItemMatchingService = {
   ): Promise<void>;
   generateMatchCandidates(discoveryItemCandidateId: number): Promise<ItemMatchCandidateRow[]>;
   listMatchCandidates(discoveryItemCandidateId: number): Promise<ItemMatchCandidateRow[]>;
+  previewCatalogMatch?(discoveryItemCandidateId: number): Promise<CatalogMatchPreviewResult>;
   matchWithAi?(
     discoveryItemCandidateId: number,
     options?: ManualAiMatchOptions
@@ -77,6 +79,7 @@ type DiscoveryItemCandidateRow = {
   min_players?: number | null;
   processing_error?: string | null;
   publisher?: string | null;
+  source_url?: string | null;
   store_name?: string | null;
   title: string;
 };
@@ -103,15 +106,20 @@ const MAX_LOCAL_MATCH_CANDIDATES = 100;
 const MAX_LIVE_BGG_THING_FETCHES = 10;
 const MAX_NEAREST_IMAGE_ITEMS = 20;
 
-export type ItemMatchingDependencies = {
+type LocalMatchImageDependencies = {
+  catalogImageHasher?: CatalogImageHasher;
+  listingImageQueryHasher?: ListingImageQueryHasher;
+  imageSimilarityService?: ImageSimilarityService;
+};
+
+export type ItemMatchingDependencies = LocalMatchImageDependencies & {
   aiBggMatchingService?: AiBggMatchingService;
   autoListEvaluationService: AutoListEvaluationService;
   bggClient?: BggClient;
   bggItemImporter?: BggItemImporter;
   bggMatchCache: BggMatchCache;
-  catalogImageHasher?: CatalogImageHasher;
-  listingImageQueryHasher?: ListingImageQueryHasher;
-  imageSimilarityService?: ImageSimilarityService;
+  catalogMatchAgentClient?: CatalogMatchAgentClient;
+  catalogMatchPreviewImages?: LocalMatchImageDependencies;
 };
 
 export function createItemMatchingService(
@@ -120,6 +128,17 @@ export function createItemMatchingService(
 ): ItemMatchingService {
   const { aiBggMatchingService, autoListEvaluationService, bggClient, bggItemImporter, bggMatchCache } = dependencies;
   return {
+    async previewCatalogMatch(discoveryItemCandidateId) {
+      if (!dependencies.catalogMatchAgentClient) {
+        throw httpError(503, 'Catalog match preview is not configured');
+      }
+      const candidate = await loadDiscoveryItemCandidate(database, discoveryItemCandidateId);
+      const images = dependencies.catalogMatchPreviewImages ?? {};
+      const local = bestAcceptedMatch(await generateLocalMatches(database, candidate, images));
+      const localMatch = local?.itemId ? { itemId: local.itemId, name: local.matchedName, score: local.matchScore } : null;
+      return runCatalogMatchPreview(database, dependencies.catalogMatchAgentClient, candidate, localMatch, images.imageSimilarityService);
+    },
+
     async confirmBoardgameAndMatch(
       discoveryItemCandidateId: number,
       options: ConfirmBoardgameOptions = {}
@@ -563,7 +582,7 @@ async function loadDiscoveryItemCandidate(database: Database, discoveryItemCandi
   const result = await database.query(
     `
     select si.id, si.title, si.image_url, si.publisher, si.item_type, si.min_players, si.max_players, si.language,
-           si.is_boardgame_confirmed, si.match_source, si.processing_error, s.name as store_name
+           si.is_boardgame_confirmed, si.match_source, si.processing_error, s.name as store_name, si.source_url
     from store_items si
     left join stores s on s.id = si.store_id
     where si.id = $1
@@ -577,7 +596,7 @@ async function loadDiscoveryItemCandidate(database: Database, discoveryItemCandi
   return row;
 }
 
-async function generateLocalMatches(database: Database, candidate: DiscoveryItemCandidateRow, dependencies: ItemMatchingDependencies, traceLogger: TraceLogger = nullTraceLogger): Promise<GeneratedMatchCandidate[]> {
+async function generateLocalMatches(database: Database, candidate: DiscoveryItemCandidateRow, dependencies: LocalMatchImageDependencies, traceLogger: TraceLogger = nullTraceLogger): Promise<GeneratedMatchCandidate[]> {
   const directItems = await findLocalCatalogNameItems(database, candidate, 'direct');
   const matchCandidate = discoveryCandidateForMatch(candidate);
   const hasAcceptedDirect = directItems.some((item) => scoreLocalItem(matchCandidate, item, 'direct').matchScore >= LOCAL_AUTO_MATCH_SCORE_THRESHOLD);

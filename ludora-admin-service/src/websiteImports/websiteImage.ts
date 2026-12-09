@@ -18,12 +18,31 @@ export type WebsiteCoverService = {
 const maxCoverPixels = 24_000_000;
 const rasterFormats = new Set(['jpeg', 'png', 'webp', 'gif', 'heif', 'tiff']);
 
+function downloadPublicWebsiteImage(url: string): Promise<Buffer> {
+  return downloadImageWithLimit(url, {
+    fetchImage: fetchPublicWebsiteImage, maxDownloadBytes: 8 * 1024 * 1024, timeoutMs: 10_000
+  });
+}
+
+async function verifyRasterImage(input: Buffer): Promise<void> {
+  if (!hasRasterSignature(input)) throw new Error('The candidate is not a supported raster image');
+  const metadata = await sharp(input, { limitInputPixels: maxCoverPixels }).metadata();
+  if (!metadata.format || !rasterFormats.has(metadata.format) || !metadata.width || !metadata.height ||
+      metadata.width * metadata.height > maxCoverPixels) {
+    throw new Error('The candidate is not a supported raster image');
+  }
+}
+
+export async function downloadPublicWebsiteRasterImage(url: string): Promise<Buffer> {
+  const image = await downloadPublicWebsiteImage(url);
+  await verifyRasterImage(image);
+  return image;
+}
+
 export function createWebsiteCoverService(
   dependencies: ManagedCoverDependencies,
   hasher?: CatalogImageHasher,
-  download = (url: string) => downloadImageWithLimit(url, {
-    fetchImage: fetchPublicWebsiteImage, maxDownloadBytes: 8 * 1024 * 1024, timeoutMs: 10_000
-  })
+  download = downloadPublicWebsiteImage
 ): WebsiteCoverService {
   const slots = Array.from({ length: 3 }, () => ({ tail: Promise.resolve(), pending: 0 }));
   return {
@@ -34,12 +53,7 @@ export function createWebsiteCoverService(
       const task = slot.tail.then(async () => {
         try {
           const input = await download(url);
-          if (!hasRasterSignature(input)) throw new Error('The candidate is not a supported raster image');
-          const metadata = await sharp(input, { limitInputPixels: maxCoverPixels }).metadata();
-          if (!metadata.format || !rasterFormats.has(metadata.format) || !metadata.width || !metadata.height ||
-              metadata.width * metadata.height > maxCoverPixels) {
-            throw new Error('The candidate is not a supported raster image');
-          }
+          await verifyRasterImage(input);
           return await dependencies.optimizeImage(input, { maxBytes: 100 * 1024, maxDimension: 800 });
         } catch {
           throw websiteError(422, 'This cover could not be verified. Choose another cover or save without one.');

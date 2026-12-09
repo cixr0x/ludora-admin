@@ -25,6 +25,7 @@ import {
 import { createOpenAiDescriptionGenerationClient } from './descriptionGeneration/openAiDescriptionGenerationClient.js';
 import { createDiscoveryOperationsClient } from './discoveryOperationsClient.js';
 import { createNodeExternalCoverImageOptimizerDependencies, optimizeExternalCoverImages } from './externalCoverImageOptimizer.js';
+import { createCodexCatalogMatchClient } from './itemMatching/codexCatalogMatchClient.js';
 import { createItemMatchingService } from './itemMatching/itemMatchingService.js';
 import {
   createImageSimilarityService,
@@ -48,7 +49,7 @@ import { createOpenAiTranslationClient } from './translation/openAiTranslationCl
 import { createTranslationService } from './translation/translationService.js';
 import { createWebBotAuthService } from './webBotAuth/webBotAuthService.js';
 import { createWebsiteExtraction } from './websiteImports/websiteExtraction.js';
-import { createWebsiteCoverService } from './websiteImports/websiteImage.js';
+import { createWebsiteCoverService, downloadPublicWebsiteRasterImage } from './websiteImports/websiteImage.js';
 
 const config = loadConfig();
 const internalApiToken = config.internalApiToken ?? randomBytes(32).toString('hex');
@@ -179,6 +180,22 @@ const autoListEvaluationService = createAutoListEvaluationService(database, auto
   imageSimilarityService,
   model: config.codexAiModel
 });
+const previewImageOptions = {
+  downloadImage: downloadPublicWebsiteRasterImage,
+  packageDir: config.discoveryRunner.packageDir,
+  pythonExecutable: config.discoveryRunner.pythonExecutable
+};
+const previewListingHasher = createNodeListingImageQueryHasher(previewImageOptions);
+const previewCatalogHasher = createNodeCatalogImageHasher({ ...previewImageOptions, maxDecodePixels: 16_000_000 });
+const catalogMatchPreviewImages = {
+  listingImageQueryHasher: previewListingHasher,
+  catalogImageHasher: previewCatalogHasher,
+  imageSimilarityService: createImageSimilarityService({
+    ...createNodeImageSimilarityDependencies(previewImageOptions),
+    listingImageQueryHasher: previewListingHasher,
+    catalogImageHasher: previewCatalogHasher
+  })
+};
 const itemMatchingService = createItemMatchingService(database, {
   aiBggMatchingService,
   autoListEvaluationService,
@@ -186,6 +203,8 @@ const itemMatchingService = createItemMatchingService(database, {
   bggItemImporter,
   bggMatchCache,
   catalogImageHasher,
+  catalogMatchAgentClient: createCodexCatalogMatchClient({ ...codexOptions, model: config.codexAiModel }),
+  catalogMatchPreviewImages,
   listingImageQueryHasher,
   imageSimilarityService
 });

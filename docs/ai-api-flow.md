@@ -29,6 +29,7 @@ LUDORA_INTERNAL_API_TOKEN=optional_shared_internal_token
 - `POST /admin/translations`
 - `POST /admin/description-generations`
 - `POST /admin/discovery/item-candidates/:id/product-details`
+- `POST /admin/discovery/item-candidates/:id/catalog-match-preview` (on-demand catalog matching experiment)
 - `POST /admin/ai/amazon-title-extractions`
 - `POST /admin/store-profile-detections` (website metadata first, AI only for unresolved store fields)
 - `POST /admin/cover-flattening-workflows/:workflowId/ai-candidate` (uses `gpt-6.2-sol` with `xhigh` reasoning and the selected source as an `input_image`)
@@ -50,6 +51,12 @@ During store discovery, the classifier uses a 60-second client socket timeout on
 The classifier used for store item update redirects makes one request with a 150-second socket timeout. Shared Node generative clients use `maxRetries: 0`.
 
 Item embeddings are intentionally different. CodexAPI does not support embeddings, so embedding runs use the official OpenAI embeddings endpoint only, with `OPENAI_API_KEY` and `OPENAI_EMBEDDING_MODEL`. `CODEX_API_BASE_URL` and its legacy aliases do not apply to embeddings.
+
+## Catalog match preview
+
+Send an authenticated `POST /admin/discovery/item-candidates/:id/catalog-match-preview` with no request body. The ID is the Discovery store item ID. The preview loads the saved listing and returns the current local match, ranked linked retailer titles for the full incoming title, and the agent’s proposed item with its evidence. The agent can reformulate searches, inspect catalog item relationships and editions, and compare the incoming cover with a catalog or retrieved retailer cover.
+
+The linked titles are search candidates. Inspect the agent’s `listingIds`, `imageEvidence`, and `actions` to see which records support a proposed match. Shared artwork, a similarity score, and an unavailable cover leave the edition uncertain. Use `needs_review` for conflicting or incomplete evidence and `no_match` when the agent found no plausible catalog item. The preview reads catalog data without linking, listing, or importing the item.
 
 ## AI BGG matcher and BGG cache/import flow
 

@@ -2686,6 +2686,18 @@ export function createDiscoveryRouter(
     }
   });
 
+  router.post('/admin/discovery/item-candidates/:id/catalog-match-preview', async (request, response, next) => {
+    try {
+      if (!itemMatchingService?.previewCatalogMatch) {
+        throw httpError(503, 'Catalog match preview is not configured');
+      }
+      const result = await itemMatchingService.previewCatalogMatch(integerPathParam(request.params.id));
+      response.set('Cache-Control', 'no-store').json({ data: result });
+    } catch (error) {
+      next(error);
+    }
+  });
+
   router.post('/admin/discovery/item-candidates/:id/match-candidates', async (request, response, next) => {
     try {
       if (!itemMatchingService) {
