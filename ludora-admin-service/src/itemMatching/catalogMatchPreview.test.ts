@@ -32,6 +32,24 @@ const expansion = {
   image_url: 'https://catalog.example/front.webp'
 };
 
+const barrioListing = {
+  ...listing,
+  id: 183114,
+  title: 'Barrio Juego de cartas y construcción',
+  item_type: 'unknown'
+};
+const barrio = {
+  ...expansion,
+  id: '3622',
+  title: 'Barrio',
+  title_es: '',
+  item_type: 'base_game',
+  parent_item_id: null
+};
+const sameProduct = {
+  product: 'consistent', edition: 'inconclusive', editionLabel: null, notes: 'The two covers visibly identify Barrio.'
+};
+
 function databaseFixture() {
   return { query: vi.fn<Database['query']>().mockImplementation(async (sql) => {
     if (sql.includes('from store_items')) return { rows: [offer] };
@@ -46,7 +64,196 @@ function clientFixture(...actions: unknown[]) {
   return { decide, compareImages: vi.fn<CatalogMatchAgentClient['compareImages']>() };
 }
 
+function barrioDatabase() {
+  return { query: vi.fn<Database['query']>().mockImplementation(async (sql) => ({
+    rows: sql.includes('from store_items') ? [] : [barrio]
+  })) };
+}
+
 describe('catalog match preview', () => {
+  it('automatically compares Barrio while inspecting it and makes the evidence available to the next agent decision', async () => {
+    const client = clientFixture(
+      { action: 'search_catalog', query: 'Barrio' },
+      { action: 'get_catalog_item', itemId: 3622 }
+    );
+    client.compareImages.mockResolvedValue(sameProduct);
+    const seeEvidence = vi.fn();
+    client.decide.mockImplementationOnce(async (_listing, observations) => {
+      seeEvidence([...observations]);
+      return { action: 'finish', status: 'match', itemId: 3622, edition: null, listingIds: [], notes: 'Verified the cover.' };
+    });
+
+    const result = await runCatalogMatchPreview(barrioDatabase(), client, barrioListing, null);
+
+    expect(client.compareImages).toHaveBeenCalledExactlyOnceWith(barrioListing.image_url, barrio.image_url, expect.any(AbortSignal));
+    expect(seeEvidence.mock.calls[0]?.[0]).toContainEqual(expect.objectContaining({
+      action: 'automatic_compare_images',
+      result: expect.objectContaining({ itemId: 3622, visual: sameProduct })
+    }));
+    expect(result.agent).toMatchObject({ status: 'match', itemId: 3622 });
+  });
+
+  it('compares an exact-title proposal made without inspection and rejects a conflicting product cover', async () => {
+    const client = clientFixture(
+      { action: 'search_catalog', query: 'Barrio' },
+      { action: 'finish', status: 'match', itemId: 3622, edition: null, listingIds: [], notes: 'Exact title.' }
+    );
+    client.compareImages.mockResolvedValue({
+      product: 'conflict', edition: 'inconclusive', editionLabel: null, notes: 'The incoming cover shows a different product.'
+    });
+
+    const result = await runCatalogMatchPreview(barrioDatabase(), client, { ...barrioListing, title: 'Barrio' }, null);
+
+    expect(client.compareImages).toHaveBeenCalledOnce();
+    expect(result.agent).toMatchObject({
+      status: 'needs_review',
+      imageEvidence: [{ itemId: 3622, visual: { product: 'conflict' } }]
+    });
+  });
+
+  it('keeps an exact-name match when no incoming cover is available and records that check once', async () => {
+    const client = clientFixture(
+      { action: 'search_catalog', query: 'Barrio' },
+      { action: 'get_catalog_item', itemId: 3622 },
+      { action: 'finish', status: 'match', itemId: 3622, edition: null, listingIds: [], notes: 'Exact title.' }
+    );
+
+    const result = await runCatalogMatchPreview(barrioDatabase(), client, { ...barrioListing, title: 'Barrio', image_url: '' }, null);
+
+    expect(client.compareImages).not.toHaveBeenCalled();
+    expect(result.agent).toMatchObject({
+      status: 'match', itemId: 3622, edition: null,
+      imageEvidence: [{ itemId: 3622, visual: { product: 'inconclusive' } }]
+    });
+  });
+
+  it.each([null, barrioListing.image_url])('uses a retrieved linked photo when the canonical image is unavailable or identical (%j)', async (cover) => {
+    const linked = { ...offer, item_id: '3622', title: barrioListing.title };
+    const database = barrioDatabase();
+    database.query.mockImplementation(async (sql) => ({
+      rows: sql.includes('from store_items')
+        ? [{ ...offer, id: '404', image_url: 'https://other.example/wrong.webp' }, linked]
+        : [{ ...barrio, image_url: cover }]
+    }));
+    const client = clientFixture(
+      { action: 'get_catalog_item', itemId: 3622 },
+      { action: 'compare_images', itemId: 3622, referenceListingId: 30215 },
+      { action: 'finish', status: 'match', itemId: 3622, edition: null, listingIds: [], notes: 'Verified the linked cover.' }
+    );
+    client.compareImages.mockResolvedValue(sameProduct);
+
+    const result = await runCatalogMatchPreview(database, client, barrioListing, null);
+
+    expect(client.compareImages).toHaveBeenCalledExactlyOnceWith(barrioListing.image_url, linked.image_url, expect.any(AbortSignal));
+    expect(result.agent).toMatchObject({
+      status: 'match', itemId: 3622,
+      imageEvidence: [{ itemId: 3622, referenceListingId: 30215, visual: sameProduct }]
+    });
+    expect(result.agent.actions).toContainEqual(expect.objectContaining({
+      action: 'automatic_compare_images',
+      trigger: 'get_catalog_item',
+      result: expect.objectContaining({ referenceListingId: 30215 })
+    }));
+  });
+
+  it.each([
+    { fallbackWorks: true, status: 'match' },
+    { fallbackWorks: false, status: 'needs_review' }
+  ])('tries one distinct linked photo after a canonical comparison error and records both attempts ($status)', async ({ fallbackWorks, status }) => {
+    const linked = { ...offer, item_id: barrio.id, title: barrioListing.title };
+    const database = barrioDatabase();
+    database.query.mockImplementation(async (sql) => ({
+      rows: sql.includes('from store_items')
+        ? [{ ...linked, id: '2', image_url: barrio.image_url }, linked, { ...linked, id: '3', image_url: 'https://other.example/third.webp' }]
+        : [barrio]
+    }));
+    const client = clientFixture(
+      { action: 'get_catalog_item', itemId: 3622 },
+      { action: 'finish', status: 'match', itemId: 3622, edition: null, listingIds: [], notes: 'Attempted a cover comparison.' }
+    );
+    client.compareImages.mockRejectedValueOnce(new Error('Canonical cover could not be downloaded'));
+    if (fallbackWorks) client.compareImages.mockResolvedValueOnce(sameProduct);
+    else client.compareImages.mockRejectedValueOnce(new Error('Linked cover could not be downloaded'));
+
+    const result = await runCatalogMatchPreview(database, client, barrioListing, null);
+
+    expect(client.compareImages.mock.calls.map(([, url]) => url)).toEqual([barrio.image_url, linked.image_url]);
+    expect(result.agent).toMatchObject({
+      status,
+      imageEvidence: [
+        { referenceListingId: null, referenceUrl: barrio.image_url, visionStatus: 'unavailable' },
+        { referenceListingId: 30215, referenceUrl: linked.image_url, visionStatus: fallbackWorks ? 'completed' : 'unavailable' }
+      ]
+    });
+    expect(result.agent.actions.filter(({ action }) => action === 'automatic_compare_images')).toHaveLength(2);
+  });
+
+  it.each(['inconclusive', 'conflict'] as const)('preserves a completed %s vision result without checking a linked fallback', async (product) => {
+    const database = barrioDatabase();
+    database.query.mockImplementation(async (sql) => ({
+      rows: sql.includes('from store_items') ? [{ ...offer, item_id: barrio.id }] : [barrio]
+    }));
+    const client = clientFixture(
+      { action: 'finish', status: 'match', itemId: 3622, edition: null, listingIds: [], notes: 'Exact title.' }
+    );
+    client.compareImages.mockResolvedValue({ ...sameProduct, product });
+
+    const result = await runCatalogMatchPreview(database, client, { ...barrioListing, title: 'Barrio' }, null);
+
+    expect(client.compareImages).toHaveBeenCalledExactlyOnceWith(barrioListing.image_url, barrio.image_url, expect.any(AbortSignal));
+    expect(result.agent).toMatchObject({
+      status: product === 'conflict' ? 'needs_review' : 'match',
+      imageEvidence: [{ referenceListingId: null, visionStatus: 'completed', visual: { product } }]
+    });
+  });
+
+  it('checks another contender and its mandatory fallback after exhausting the optional reference budget', async () => {
+    const otherItem = { ...barrio, id: '3623', title: 'Barrio Deluxe', image_url: 'https://catalog.example/other.webp' };
+    const references = [1, 2, 3].map((id) => ({
+      ...offer, id: String(id), item_id: otherItem.id, image_url: `https://other.example/${id}.webp`
+    }));
+    const linked = { ...offer, item_id: barrio.id };
+    const database = barrioDatabase();
+    database.query.mockImplementation(async (sql, params) => {
+      if (sql.includes('from store_items')) return { rows: [...references, linked] };
+      if (sql.includes('with names')) return { rows: [barrio, otherItem] };
+      return { rows: [params?.[0] === 3622 ? barrio : otherItem] };
+    });
+    const client = clientFixture(
+      { action: 'search_catalog', query: 'Barrio' },
+      { action: 'get_catalog_item', itemId: 3623 },
+      { action: 'compare_images', itemId: 3623, referenceListingId: 1 },
+      { action: 'compare_images', itemId: 3623, referenceListingId: 2 },
+      { action: 'compare_images', itemId: 3623, referenceListingId: 3 },
+      { action: 'compare_images', itemId: 3623, referenceListingId: 1 },
+      { action: 'get_catalog_item', itemId: 3622 },
+      { action: 'finish', status: 'match', itemId: 3622, edition: null, listingIds: [], notes: 'Compared both contenders.' }
+    );
+    client.compareImages.mockImplementation(async (_incoming, reference) => {
+      if (reference === barrio.image_url) throw new Error('Canonical cover unavailable.');
+      return sameProduct;
+    });
+
+    const result = await runCatalogMatchPreview(database, client, barrioListing, null);
+
+    expect(client.compareImages.mock.calls.map(([, url]) => url)).toEqual([
+      otherItem.image_url, references[0].image_url, references[1].image_url, barrio.image_url, linked.image_url
+    ]);
+    expect(result.agent).toMatchObject({ status: 'match', itemId: 3622 });
+  });
+
+  it('skips automatic checks for retrieved items that conflict with the listing type', async () => {
+    const client = clientFixture(
+      { action: 'search_catalog', query: 'Barrio' },
+      { action: 'get_catalog_item', itemId: 3622 },
+      { action: 'finish', status: 'match', itemId: 3622, edition: null, listingIds: [], notes: 'Conflicting type.' }
+    );
+    const result = await runCatalogMatchPreview(barrioDatabase(), client, { ...barrioListing, item_type: 'expansion' }, null);
+
+    expect(client.compareImages).not.toHaveBeenCalled();
+    expect(result.agent.status).toBe('needs_review');
+  });
+
   it('reformulates the query, retrieves the expansion, and grounds Ironclad in a linked offer', async () => {
     const database = databaseFixture();
     const client = clientFixture(

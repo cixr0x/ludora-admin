@@ -33,8 +33,12 @@ type ImageEvidence = {
   sourceUrl: string | null;
   similarity: number | null;
   hashSimilarity: number | null;
+  visionStatus: 'completed' | 'unavailable' | 'not_compared';
   visual: VisionDecision;
 };
+
+type ImageReference = Pick<ImageEvidence, 'referenceListingId' | 'referenceUrl' | 'sourceUrl'>;
+type AutomaticImageTrigger = 'get_catalog_item' | 'finish';
 
 type ToolAction =
   | { action: 'search_catalog'; query: string }
@@ -43,7 +47,7 @@ type ToolAction =
   | { action: 'compare_images'; itemId: number; referenceListingId: number | null };
 
 type AgentAction = ToolAction | ({ action: 'finish' } & MatchDecision);
-type Observation = { action: string; request?: ToolAction; result: unknown };
+type Observation = { action: string; request?: ToolAction; trigger?: AutomaticImageTrigger; result: unknown };
 
 export type CatalogMatchAgentClient = {
   decide(listing: CatalogMatchListing, observations: Observation[], signal: AbortSignal): Promise<unknown>;
@@ -58,7 +62,7 @@ export type CatalogMatchPreviewResult = {
 };
 
 const maxAgentTurns = 8;
-const maxImageComparisons = 2;
+const maxAdditionalImageComparisons = 2;
 
 export async function runCatalogMatchPreview(
   database: Database,
@@ -75,6 +79,8 @@ export async function runCatalogMatchPreview(
   const seenOffers = new Map<number, LinkedCatalogListing>();
   const details = new Map<number, CatalogMatchItem>();
   const usedActions = new Set<string>();
+  const listingImageUrl = boundedUrl(listing.image_url);
+  let additionalImageComparisons = 0;
   let linkedListingCandidates: LinkedCatalogListing[] = [];
 
   function rememberOffers(offers: LinkedCatalogListing[]): void {
@@ -88,6 +94,72 @@ export async function runCatalogMatchPreview(
     const item = details.get(id) ?? await waitFor(tools.getCatalogItem(id), signal);
     if (item) details.set(id, item);
     return item;
+  }
+
+  function canCompare(referenceUrl: string | null): boolean {
+    return Boolean(listingImageUrl && referenceUrl && referenceUrl !== listingImageUrl);
+  }
+
+  function hasComparedCover(itemId: number): boolean {
+    return images.some((image) => image.itemId === itemId && canCompare(image.referenceUrl));
+  }
+
+  function findLinkedImageReference(itemId: number, excludedUrl?: string | null): ImageReference | null {
+    for (const offer of seenOffers.values()) {
+      if (offer.item_id === itemId && offer.image_url !== excludedUrl && canCompare(offer.image_url)) {
+        return linkedImageReference(offer);
+      }
+    }
+    return null;
+  }
+
+  function defaultImageReference(item: CatalogMatchItem): ImageReference {
+    const covers = listing.language === 'es' ? [item.image_url_es, item.image_url] : [item.image_url, item.image_url_es];
+    const distinctCover = covers.find(canCompare);
+    if (distinctCover) return { referenceUrl: distinctCover, referenceListingId: null, sourceUrl: null };
+    return findLinkedImageReference(item.id)
+      ?? { referenceUrl: covers.find(Boolean) ?? null, referenceListingId: null, sourceUrl: null };
+  }
+
+  async function compareCover(itemId: number, reference: ImageReference, mode: 'automatic' | 'requested'): Promise<ImageEvidence | null> {
+    const previousPair = images.find((image) => image.itemId === itemId && image.referenceUrl === reference.referenceUrl);
+    if (previousPair) {
+      const sameReference = images.find((image) => image.itemId === itemId
+        && image.referenceUrl === reference.referenceUrl && image.referenceListingId === reference.referenceListingId);
+      if (sameReference) return sameReference;
+      const evidence = { ...previousPair, ...reference };
+      images.push(evidence);
+      return evidence;
+    }
+    if (mode === 'requested' && canCompare(reference.referenceUrl) && hasComparedCover(itemId)) {
+      if (additionalImageComparisons >= maxAdditionalImageComparisons) return null;
+      additionalImageComparisons++;
+    }
+    const evidence = await collectImageEvidence(listingImageUrl, itemId, reference, client, signal, imageSimilarity);
+    images.push(evidence);
+    return evidence;
+  }
+
+  async function recordAutomaticComparison(itemId: number, reference: ImageReference, trigger: AutomaticImageTrigger): Promise<ImageEvidence | null> {
+    const evidence = await compareCover(itemId, reference, 'automatic');
+    observations.push({ action: 'automatic_compare_images', trigger, result: evidence });
+    return evidence;
+  }
+
+  async function ensureCoverEvidence(item: CatalogMatchItem | null, trigger: AutomaticImageTrigger): Promise<void> {
+    if (!item || !hasCompatibleType(listing, item)) return;
+    const comparisons = images.filter((image) => image.itemId === item.id && canCompare(image.referenceUrl));
+    let primary: ImageEvidence | null = comparisons[0] ?? null;
+    if (!primary) {
+      const reference = defaultImageReference(item);
+      if (images.some((image) => image.itemId === item.id
+        && image.referenceUrl === reference.referenceUrl && image.referenceListingId === reference.referenceListingId)) return;
+      primary = await recordAutomaticComparison(item.id, reference, trigger);
+    }
+    if (primary?.visionStatus !== 'unavailable' || primary.referenceListingId !== null || signal.aborted
+      || comparisons.some((image) => image.referenceUrl !== primary.referenceUrl)) return;
+    const alternate = findLinkedImageReference(item.id, primary.referenceUrl);
+    if (alternate) await recordAutomaticComparison(item.id, alternate, trigger);
   }
 
   function result(decision: MatchDecision): CatalogMatchPreviewResult {
@@ -117,12 +189,15 @@ export async function runCatalogMatchPreview(
           return result({ status: step.status, itemId: null, edition: null, listingIds: [], notes: step.notes });
         }
         const item = step.itemId !== null && seenItems.has(step.itemId) ? await loadDetails(step.itemId) : null;
+        await ensureCoverEvidence(item, 'finish');
         return result(validateDecision(step, listing, item, seenOffers, images, localMatch?.itemId));
       }
 
-      const key = actionKey(step);
-      if (usedActions.has(key)) return result(review('The agent repeated the same catalog action.'));
-      usedActions.add(key);
+      if (step.action !== 'compare_images') {
+        const key = actionKey(step);
+        if (usedActions.has(key)) return result(review('The agent repeated the same catalog action.'));
+        usedActions.add(key);
+      }
       let observation: unknown;
       switch (step.action) {
         case 'search_catalog': {
@@ -144,19 +219,22 @@ export async function runCatalogMatchPreview(
             if (item.parent_item_id) seenItems.add(item.parent_item_id);
             if (item.edition_of_item_id) seenItems.add(item.edition_of_item_id);
           }
-          observation = item;
-          break;
+          observations.push({ action: step.action, request: step, result: item });
+          await ensureCoverEvidence(item, 'get_catalog_item');
+          continue;
         }
         case 'compare_images': {
-          if (images.length >= maxImageComparisons) return result(review('The image comparison limit was reached.'));
           const item = seenItems.has(step.itemId) ? await loadDetails(step.itemId) : null;
           const offer = step.referenceListingId !== null ? seenOffers.get(step.referenceListingId) : undefined;
           if (!item || (step.referenceListingId !== null && offer?.item_id !== step.itemId)) {
             return result(review('The image reference was outside the retrieved catalog evidence.'));
           }
-          const image = await collectImageEvidence(listing, item, offer, client, signal, imageSimilarity);
-          images.push(image);
-          observation = image;
+          if (!hasCompatibleType(listing, item)) {
+            observation = { reason: 'The incoming listing type conflicts with the requested catalog item.' };
+            break;
+          }
+          const reference = offer ? linkedImageReference(offer) : defaultImageReference(item);
+          observation = await compareCover(item.id, reference, 'requested') ?? { reason: 'The additional image comparison limit was reached.' };
           break;
         }
       }
@@ -168,27 +246,29 @@ export async function runCatalogMatchPreview(
   }
 }
 
+function linkedImageReference(offer: LinkedCatalogListing): ImageReference {
+  return { referenceListingId: offer.id, referenceUrl: offer.image_url, sourceUrl: offer.source_url || null };
+}
+
 function providerSignal(signal: AbortSignal): AbortSignal {
   return AbortSignal.any([signal, AbortSignal.timeout(35_000)]);
 }
 
 async function collectImageEvidence(
-  listing: CatalogMatchListing,
-  item: CatalogMatchItem,
-  offer: LinkedCatalogListing | undefined,
+  listingUrl: string | null,
+  itemId: number,
+  reference: ImageReference,
   client: CatalogMatchAgentClient,
   signal: AbortSignal,
   imageSimilarity: Pick<ImageSimilarityService, 'estimate'> | undefined
 ): Promise<ImageEvidence> {
-  const listingUrl = boundedUrl(listing.image_url);
-  const referenceUrl = offer ? offer.image_url : (listing.language === 'es' ? item.image_url_es || item.image_url : item.image_url || item.image_url_es);
+  const { referenceUrl } = reference;
   const image: ImageEvidence = {
-    itemId: item.id,
-    referenceListingId: offer?.id ?? null,
-    referenceUrl,
-    sourceUrl: offer?.source_url || null,
+    itemId,
+    ...reference,
     similarity: null,
     hashSimilarity: null,
+    visionStatus: 'not_compared',
     visual: { product: 'inconclusive', edition: 'inconclusive', editionLabel: null, notes: 'One or both images are unavailable.' }
   };
   if (!listingUrl || !referenceUrl) return image;
@@ -196,16 +276,18 @@ async function collectImageEvidence(
     return { ...image, visual: { ...image.visual, notes: 'Both records reference the same image; this does not identify an edition.' } };
   }
 
+  signal.throwIfAborted();
   const modelSignal = providerSignal(signal);
   const [comparison, vision] = await Promise.allSettled([
     imageSimilarity ? waitFor(imageSimilarity.estimate(referenceUrl, listingUrl, { includeHashSimilarity: true }), modelSignal) : undefined,
-    waitFor(client.compareImages(listingUrl, referenceUrl, modelSignal), modelSignal).then(parseVision)
+    waitFor(Promise.resolve().then(() => client.compareImages(listingUrl, referenceUrl, modelSignal)), modelSignal).then(parseVision)
   ]);
   if (comparison.status === 'fulfilled' && comparison.value) {
     const result = comparison.value;
     image.similarity = result.score;
     image.hashSimilarity = result.hash_similarity?.status === 'ready' ? result.hash_similarity.score : null;
   }
+  image.visionStatus = vision.status === 'fulfilled' ? 'completed' : 'unavailable';
   image.visual = vision.status === 'fulfilled' ? vision.value : { ...image.visual, notes: 'The visual comparison was unavailable.' };
   return image;
 }
@@ -221,6 +303,10 @@ function modelListing(listing: CatalogMatchListing): CatalogMatchListing {
   };
 }
 
+function hasCompatibleType(listing: CatalogMatchListing, item: CatalogMatchItem): boolean {
+  return !listing.item_type || listing.item_type === 'unknown' || item.item_type === listing.item_type;
+}
+
 function validateDecision(
   decision: MatchDecision,
   listing: CatalogMatchListing,
@@ -230,7 +316,7 @@ function validateDecision(
   localItemId?: number
 ): MatchDecision {
   if (!item) return review('The proposed catalog item was not verified by the catalog tools.');
-  if (listing.item_type && listing.item_type !== 'unknown' && item.item_type !== listing.item_type) {
+  if (!hasCompatibleType(listing, item)) {
     return review('The incoming listing type conflicts with the proposed catalog item.');
   }
   const citedOffers = decision.listingIds.map((id) => offers.get(id));
@@ -322,12 +408,11 @@ function review(notes: string): MatchDecision {
   return { status: 'needs_review', itemId: null, edition: null, listingIds: [], notes };
 }
 
-function actionKey(action: ToolAction): string {
+function actionKey(action: Exclude<ToolAction, { action: 'compare_images' }>): string {
   switch (action.action) {
     case 'search_catalog': return `${action.action}:${normalizeTitle(action.query)}`;
     case 'search_linked_listings': return `${action.action}:${action.itemId}:${normalizeTitle(action.query)}`;
     case 'get_catalog_item': return `${action.action}:${action.itemId}`;
-    case 'compare_images': return `${action.action}:${action.itemId}:${action.referenceListingId}`;
   }
 }
 
