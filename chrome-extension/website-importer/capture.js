@@ -2,12 +2,15 @@
 function captureWebsite(page = document, view = window) {
   const textLimit = 12_000;
   const selectionLimit = 4_000;
+  const headingLimit = 12;
+  const headingTextLimit = 200;
+  const nodeLimit = 9_000;
   const metadata = [];
   const images = [];
-  const headings = [];
+  const headingTexts = new Map();
   const clean = (value, limit) => value.slice(0, limit * 2).replace(/\s+/gu, ' ').trim().slice(0, limit);
   const ignored = 'script,style,template,noscript,iframe,form,input,textarea,select,button,[contenteditable]:not([contenteditable="false"]),nav,footer,aside,[role="navigation"]';
-  const ignoredForVisibleContent = `${ignored},[aria-hidden="true"],[hidden]`;
+  const hiddenAttributes = '[aria-hidden="true"],[hidden]';
 
   function addMetadata(key, value) {
     if (typeof value !== 'string' || metadata.length >= 16) return;
@@ -81,64 +84,77 @@ function captureWebsite(page = document, view = window) {
     }
   }
 
-  const main = page.querySelector('main,[role="main"],article');
-  const root = main && visible(main) && !main.closest(ignoredForVisibleContent) ? main : page.body;
+  const root = Array.from(page.querySelectorAll('main,[role="main"],article')).find(isVisibleContentRoot) || page.body;
   const selected = view.getSelection();
   const range = selected?.rangeCount && !selected.isCollapsed ? selected.getRangeAt(0) : null;
   let text = '';
   let selection = '';
-  let currentHeading = null;
-  let headingText = '';
 
-  function visible(element) {
+  function hidden(element) {
+    if (element.matches(hiddenAttributes)) return true;
     const style = view.getComputedStyle(element);
-    return style.display !== 'none' && style.visibility !== 'hidden' && style.visibility !== 'collapse' && style.opacity !== '0';
+    return style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse' || style.opacity === '0';
   }
 
-  function collectHeading(nextHeading, value) {
-    if (currentHeading !== nextHeading) {
-      if (headingText && headings.length < 12) headings.push(headingText);
-      currentHeading = nextHeading;
-      headingText = '';
+  function isVisibleContentRoot(element) {
+    for (let current = element; current; current = current.parentElement) {
+      if (current.matches(ignored) || hidden(current)) return false;
+      if (current === page.body) return true;
     }
-    if (currentHeading && headings.length < 12) headingText = join(headingText, value, 200);
+    return false;
+  }
+
+  function collectText(node) {
+    if (text.length < textLimit) {
+      const value = clean(node.data, textLimit - text.length);
+      if (value) text = join(text, value, textLimit);
+    }
+
+    const heading = node.parentElement?.closest('h1,h2,h3,h4,[role="heading"]');
+    if (!heading) return;
+    const previous = headingTexts.get(heading) || '';
+    if ((!previous && headingTexts.size >= headingLimit) || previous.length >= headingTextLimit) return;
+    const value = clean(node.data, headingTextLimit - previous.length);
+    if (value) headingTexts.set(heading, join(previous, value, headingTextLimit));
   }
 
   function join(existing, value, limit) {
     return (existing ? existing + ' ' + value : value).slice(0, limit);
   }
 
-  function* walkContent(start, ignoreElement) {
-    if (!start) return;
+  function* walkContent(roots, ignoreElement) {
     const filter = view.NodeFilter;
-    const walker = page.createTreeWalker(start, filter.SHOW_ELEMENT | filter.SHOW_TEXT, {
-      acceptNode(node) {
-        if (node.nodeType === 1 && ignoreElement(node)) return filter.FILTER_REJECT;
-        return filter.FILTER_ACCEPT;
+    let visited = 0;
+    for (const start of roots) {
+      if (!start) continue;
+      const walker = page.createTreeWalker(start, filter.SHOW_ELEMENT | filter.SHOW_TEXT, {
+        acceptNode(node) {
+          if (node.nodeType === 1 && ignoreElement(node)) return filter.FILTER_REJECT;
+          return filter.FILTER_ACCEPT;
+        }
+      });
+      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        yield node;
+        if (++visited >= nodeLimit) return;
       }
-    });
-    for (let node = walker.nextNode(), visited = 0; node && visited < 9_000; node = walker.nextNode(), visited++) {
-      yield node;
     }
   }
 
-  for (const node of walkContent(root, (element) => element.matches(ignored))) {
-    if (node.nodeType !== 3) continue;
-    const value = clean(node.data, textLimit - text.length);
-    if (value) {
-      text = join(text, value, textLimit);
-      collectHeading(node.parentElement?.closest('h1,h2,h3,h4,[role="heading"]') || null, value);
-      if (text.length >= textLimit) break;
-    }
+  const hiddenSections = [];
+  function ignoreVisibleElement(element) {
+    if (element.matches(ignored)) return true;
+    if (!hidden(element)) return false;
+    if (hiddenSections.length < nodeLimit && root?.contains(element)) hiddenSections.push(element);
+    return true;
   }
-  collectHeading(null, '');
 
   // Start at body so a deliberate selection can narrow content outside the main element.
-  for (const node of walkContent(page.body, (element) => element.matches(ignoredForVisibleContent) || !visible(element))) {
+  for (const node of walkContent([page.body], ignoreVisibleElement)) {
     if (node.nodeType === 1) {
       if (root?.contains(node) && node.tagName === 'IMG') addImage(node.currentSrc || node.getAttribute('src'));
       continue;
     }
+    if (root?.contains(node)) collectText(node);
     if (range && selection.length < selectionLimit && range.intersectsNode(node)) {
       const start = range.startContainer === node ? range.startOffset : 0;
       const end = range.endContainer === node ? range.endOffset : node.length;
@@ -146,5 +162,13 @@ function captureWebsite(page = document, view = window) {
       if (value) selection = join(selection, value, selectionLimit);
     }
   }
+
+  // Use the remaining capacity for hidden sections pruned from the visible walk.
+  if (text.length < textLimit || headingTexts.size < headingLimit) {
+    for (const node of walkContent(hiddenSections, (element) => element.matches(ignored))) {
+      if (node.nodeType === 3) collectText(node);
+    }
+  }
+  const headings = Array.from(headingTexts.values());
   return { sourceUrl: view.location.href, title: clean(page.title, 250), text, selection, headings, metadata, images };
 }

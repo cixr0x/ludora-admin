@@ -84,3 +84,40 @@ test('bounds long text, image candidates and large structured metadata', () => {
   assert.equal(capture.images.length, 10);
   assert.equal(capture.metadata.length, 0);
 });
+
+test('gives visible text and headings priority over bulky collapsed content', () => {
+  const hiddenHeadings = Array.from({ length: 14 }, (_, index) => `<h2>Hidden detail ${index + 1}</h2>`).join('');
+  const { window } = new JSDOM(`
+    <body><main>
+      <section hidden>${hiddenHeadings}<p>${'x'.repeat(25_000)}</p>${'<span></span>'.repeat(9_000)}</section>
+      <h1>River Market</h1><h2>Game details</h2><p>2–4 players</p>
+    </main></body>
+  `, { url: 'https://publisher.example/game' });
+
+  const capture = captureWebsite(window.document, window);
+  const expectedStart = 'River Market Game details 2–4 players Hidden detail 1 ';
+  assert.equal(capture.text.slice(0, expectedStart.length), expectedStart);
+  assert.equal(capture.text.length, 12_000);
+  assert.deepEqual(Array.from(capture.headings.slice(0, 3)), ['River Market', 'Game details', 'Hidden detail 1']);
+  assert.equal(capture.headings.length, 12);
+});
+
+test('chooses the visible game root when a hidden quick-view article comes first', () => {
+  const { window } = new JSDOM(`
+    <head><style>.quick-view { display: none; }</style></head>
+    <body>
+      <div class="quick-view"><article><h2>Other game</h2><img src="/other-game.jpg"></article></div>
+      <main>
+        <h1>River Market</h1><p>2–4 players</p>
+        <p hidden>Plays in 30 minutes</p>
+        <img src="/box.jpg">
+      </main>
+      <section>Unrelated content</section>
+    </body>
+  `, { url: 'https://publisher.example/game' });
+
+  const capture = captureWebsite(window.document, window);
+  assert.equal(capture.text, 'River Market 2–4 players Plays in 30 minutes');
+  assert.deepEqual(Array.from(capture.headings), ['River Market']);
+  assert.deepEqual(Array.from(capture.images), ['https://publisher.example/box.jpg']);
+});
