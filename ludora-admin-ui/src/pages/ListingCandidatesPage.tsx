@@ -72,7 +72,8 @@ type BatchSelectionOptions = {
 };
 
 const offerReviewSleepStorageKey = 'ludora.admin.offerReviewSleeps';
-const offerReviewSleepDurationMs = 60 * 60 * 1000;
+const offerReviewSleepDurationHours = 24;
+const offerReviewSleepDurationMs = offerReviewSleepDurationHours * 60 * 60 * 1000;
 
 function readOfferReviewSleeps() {
   const sleeps = new Map<string, number>();
@@ -1986,7 +1987,7 @@ function ItemCandidateForm({
                 Reject listing
               </Button>
               {listingStatus === 'PENDING' && onSleep ? (
-                <Tooltip title="Skip this offer in automatic review for one hour">
+                <Tooltip title={`Skip this offer in automatic review for ${offerReviewSleepDurationHours} hours`}>
                   <span>
                     <Button
                       disabled={

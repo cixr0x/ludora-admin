@@ -88,7 +88,7 @@ describe('ListingCandidatesPage review navigation', () => {
     }
   );
 
-  it('includes a sleeping offer until exactly one hour after the click', async () => {
+  it('excludes a sleeping offer from automatic review until exactly 24 hours after the click', async () => {
     const now = vi.spyOn(Date, 'now').mockReturnValue(1_800_000_000_000);
     const onOpen = vi.fn();
     const requests = mockReviewRequests('LISTED', { next: () => '921' });
@@ -103,13 +103,13 @@ describe('ListingCandidatesPage review navigation', () => {
     await waitFor(() => expect(onOpen).toHaveBeenCalledTimes(2));
     reviewAfterClockChange.unmount();
 
-    now.mockReturnValue(1_800_003_599_999);
+    now.mockReturnValue(1_800_086_399_999);
     const laterReview = render(<ListingCandidatesPage detailMode="review" selectedCandidateId="922" onOpenCandidate={onOpen} />);
     await clickEnabled('Approve listing');
     await waitFor(() => expect(onOpen).toHaveBeenCalledTimes(3));
     laterReview.unmount();
 
-    now.mockReturnValue(1_800_003_600_000);
+    now.mockReturnValue(1_800_086_400_000);
     render(<ListingCandidatesPage detailMode="review" selectedCandidateId="922" onOpenCandidate={onOpen} />);
     await clickEnabled('Approve listing');
     await waitFor(() => expect(onOpen).toHaveBeenCalledTimes(4));
