@@ -6,7 +6,8 @@ function captureWebsite(page = document, view = window) {
   const images = [];
   const headings = [];
   const clean = (value, limit) => value.slice(0, limit * 2).replace(/\s+/gu, ' ').trim().slice(0, limit);
-  const ignored = 'script,style,template,noscript,iframe,form,input,textarea,select,button,[contenteditable]:not([contenteditable="false"]),[aria-hidden="true"],[hidden],nav,footer,aside,[role="navigation"]';
+  const ignored = 'script,style,template,noscript,iframe,form,input,textarea,select,button,[contenteditable]:not([contenteditable="false"]),nav,footer,aside,[role="navigation"]';
+  const ignoredForVisibleContent = `${ignored},[aria-hidden="true"],[hidden]`;
 
   function addMetadata(key, value) {
     if (typeof value !== 'string' || metadata.length >= 16) return;
@@ -81,7 +82,7 @@ function captureWebsite(page = document, view = window) {
   }
 
   const main = page.querySelector('main,[role="main"],article');
-  const root = main && visible(main) && !main.closest(ignored) ? main : page.body;
+  const root = main && visible(main) && !main.closest(ignoredForVisibleContent) ? main : page.body;
   const selected = view.getSelection();
   const range = selected?.rangeCount && !selected.isCollapsed ? selected.getRangeAt(0) : null;
   let text = '';
@@ -107,35 +108,43 @@ function captureWebsite(page = document, view = window) {
     return (existing ? existing + ' ' + value : value).slice(0, limit);
   }
 
-  // Start at body so a deliberate selection can narrow content outside the main element.
-  if (page.body) {
+  function* walkContent(start, ignoreElement) {
+    if (!start) return;
     const filter = view.NodeFilter;
-    const walker = page.createTreeWalker(page.body, filter.SHOW_ELEMENT | filter.SHOW_TEXT, {
+    const walker = page.createTreeWalker(start, filter.SHOW_ELEMENT | filter.SHOW_TEXT, {
       acceptNode(node) {
-        if (node.nodeType === 1 && (node.matches(ignored) || !visible(node))) return filter.FILTER_REJECT;
+        if (node.nodeType === 1 && ignoreElement(node)) return filter.FILTER_REJECT;
         return filter.FILTER_ACCEPT;
       }
     });
     for (let node = walker.nextNode(), visited = 0; node && visited < 9_000; node = walker.nextNode(), visited++) {
-      if (node.nodeType === 1) {
-        if (root?.contains(node) && node.tagName === 'IMG') addImage(node.currentSrc || node.getAttribute('src'));
-        continue;
-      }
-      if (root?.contains(node) && text.length < textLimit) {
-        const value = clean(node.data, textLimit - text.length);
-        if (value) {
-          text = join(text, value, textLimit);
-          collectHeading(node.parentElement?.closest('h1,h2,h3,h4,[role="heading"]') || null, value);
-        }
-      }
-      if (range && selection.length < selectionLimit && range.intersectsNode(node)) {
-        const start = range.startContainer === node ? range.startOffset : 0;
-        const end = range.endContainer === node ? range.endOffset : node.length;
-        const value = clean(node.data.slice(start, Math.min(end, start + selectionLimit * 2)), selectionLimit - selection.length);
-        if (value) selection = join(selection, value, selectionLimit);
-      }
+      yield node;
+    }
+  }
+
+  for (const node of walkContent(root, (element) => element.matches(ignored))) {
+    if (node.nodeType !== 3) continue;
+    const value = clean(node.data, textLimit - text.length);
+    if (value) {
+      text = join(text, value, textLimit);
+      collectHeading(node.parentElement?.closest('h1,h2,h3,h4,[role="heading"]') || null, value);
+      if (text.length >= textLimit) break;
     }
   }
   collectHeading(null, '');
+
+  // Start at body so a deliberate selection can narrow content outside the main element.
+  for (const node of walkContent(page.body, (element) => element.matches(ignoredForVisibleContent) || !visible(element))) {
+    if (node.nodeType === 1) {
+      if (root?.contains(node) && node.tagName === 'IMG') addImage(node.currentSrc || node.getAttribute('src'));
+      continue;
+    }
+    if (range && selection.length < selectionLimit && range.intersectsNode(node)) {
+      const start = range.startContainer === node ? range.startOffset : 0;
+      const end = range.endContainer === node ? range.endOffset : node.length;
+      const value = clean(node.data.slice(start, Math.min(end, start + selectionLimit * 2)), selectionLimit - selection.length);
+      if (value) selection = join(selection, value, selectionLimit);
+    }
+  }
   return { sourceUrl: view.location.href, title: clean(page.title, 250), text, selection, headings, metadata, images };
 }
