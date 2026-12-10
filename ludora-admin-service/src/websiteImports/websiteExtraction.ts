@@ -101,7 +101,9 @@ export function parseWebsiteExtraction(output: string, capture: WebsiteCapture):
 
 function verifiedDescription(value: unknown, capture: WebsiteCapture): string | null {
   const { selection, sourceDescription } = capture;
-  if (sourceDescription && (!selection || normalizeSpacing(selection) === normalizeSpacing(sourceDescription))) return sourceDescription;
+  if (sourceDescription && (!selection || selection.replace(/\s+/gu, '') === sourceDescription.replace(/\s+/gu, ''))) {
+    return sourceDescription;
+  }
   if (!selection && sourceDescription === null) return null;
   const quote = readSourceDescription(value);
   if (!quote) return null;

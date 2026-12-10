@@ -16,9 +16,12 @@ function captureWebsite(page = document, view = window) {
   const ignored = 'script,style,template,noscript,iframe,form,input,textarea,select,button,[contenteditable]:not([contenteditable="false"]),nav,footer,aside,[role="navigation"]';
   const hiddenAttributes = '[aria-hidden="true"],[hidden]';
   const descriptionSelector = '[itemprop~="description"],.product__description,.product-description';
+  const productCardSelector = '.product-card';
   const root = Array.from(page.querySelectorAll('main,[role="main"],article')).find(isVisibleContentRoot) || page.body;
-  const mainHeading = Array.from(root?.querySelectorAll('h1') ?? []).find((heading) =>
-    !nestedItemScope(heading) && isVisibleContentRoot(heading));
+  const visibleHeadings = Array.from(root?.querySelectorAll('h1') ?? []).filter((heading) =>
+    !nestedAncestor(heading, productCardSelector) && isVisibleContentRoot(heading));
+  const mainHeading = visibleHeadings.find((heading) => !nestedAncestor(heading, '[itemscope]')) ??
+    (visibleHeadings.length === 1 ? visibleHeadings[0] : undefined);
   const headingName = normalizeName(mainHeading?.textContent);
   const pageName = normalizeName(page.querySelector('head meta[property="og:title"]')?.content || page.title);
 
@@ -139,18 +142,21 @@ function captureWebsite(page = document, view = window) {
     return name === pageName || pageName.startsWith(name + ' | ');
   }
 
-  function nestedItemScope(element) {
-    const scope = element.closest('[itemscope]');
-    return scope && scope !== root && root?.contains(scope) ? scope : null;
+  function nestedAncestor(element, selector) {
+    const ancestor = element.closest(selector);
+    return ancestor && ancestor !== root && root?.contains(ancestor) ? ancestor : null;
   }
 
   function isEligibleDescription(element) {
     if (!element.matches(descriptionSelector)) return false;
-    const scope = nestedItemScope(element);
+    const scope = nestedAncestor(element, '[itemscope]');
     const nameProperty = scope && Array.from(scope.querySelectorAll('[itemprop~="name"]')).find((property) =>
       property.closest('[itemscope]') === scope);
     const name = normalizeName(nameProperty?.getAttribute('content') ?? nameProperty?.textContent);
-    if ((scope && !isMainGameName(name)) || element.querySelector(ignored)) {
+    const card = nestedAncestor(element, productCardSelector);
+    const cardName = normalizeName(card?.querySelector('h1,h2,h3,h4,h5,h6,[role="heading"]')?.textContent);
+    const unrelatedCard = cardName && (headingName || pageName) && !isMainGameName(cardName);
+    if ((scope && !isMainGameName(name)) || unrelatedCard || element.querySelector(ignored)) {
       descriptionRejected = true;
       return false;
     }
@@ -249,7 +255,8 @@ function captureWebsite(page = document, view = window) {
   const hiddenDescriptionElements = [];
   for (const node of walkContent(hiddenSections, (element) => element.matches(ignored), true)) {
     if (node.nodeType === 3) collectText(node);
-    else if (!renderedDescriptions.size && hiddenDescriptionElements.length < 2 && isEligibleDescription(node)) {
+    else if (!renderedDescriptions.size && hiddenDescriptionElements.length < 2 &&
+      !hiddenDescriptionElements.some((description) => description.contains(node)) && isEligibleDescription(node)) {
       hiddenDescriptionElements.push(node);
     }
   }

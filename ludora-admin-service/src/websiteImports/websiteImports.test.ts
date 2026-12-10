@@ -121,10 +121,12 @@ describe('website game capture and extraction', () => {
   });
 
   it('preserves paragraph breaks when the selection covers the complete source description', () => {
-    const copy = 'Trade at River Market!\n\nWatch the river.';
-    const selection = 'Trade at River Market! Watch the river.';
+    const copy = '¡Bienvenidos a River Market!\n\nIntercambia mercancías.';
+    const selection = '¡ Bienvenidos a River Market! Intercambia mercancías .';
     const capture = parseWebsiteCapture({ ...captureInput, selection, sourceDescription: copy });
     expect(parseWebsiteExtraction(JSON.stringify(modelExtraction), capture)).toEqual({ ...extraction, description: copy });
+    expect(parseWebsiteExtraction(JSON.stringify(modelExtraction), { ...capture, selection: selection.replace('¡ ', '') }))
+      .toEqual(extraction);
   });
 
   it('authenticates cover previews and exposes only validated captured candidates', async () => {

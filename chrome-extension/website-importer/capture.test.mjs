@@ -195,22 +195,40 @@ test('a related product description cannot replace the main game’s publisher c
       <section itemscope itemtype="https://schema.org/Product">
         <h2 itemprop="name">Desert Camp</h2><p itemprop="description">${relatedProduct.description}</p>
       </section>
+      <article class="product-card"><h3>Dragon Crown</h3><p class="product-description">Claim the Dragon Crown.</p></article>
     </main></body>
   `, { url: 'https://publisher.example/game' });
-  const description = window.document.querySelector('[itemprop="description"]');
-  Object.defineProperty(description, 'innerText', { value: relatedProduct.description });
+  for (const description of window.document.querySelectorAll('[itemprop="description"],.product-description')) {
+    Object.defineProperty(description, 'innerText', { value: description.textContent });
+  }
 
   assert.equal(captureWebsite(window.document, window).sourceDescription, mainProduct.description);
   window.document.querySelector('script').textContent = JSON.stringify(relatedProduct);
   assert.equal(captureWebsite(window.document, window).sourceDescription, null);
 });
 
+test('uses the primary product heading within a microdata scope', () => {
+  const copy = 'Trade at River Market. Watch the river!';
+  const { window } = new JSDOM(`
+    <head><title>River Market – Publisher</title></head>
+    <body><main><div itemscope itemtype="https://schema.org/Product">
+      <h1 itemprop="name">River Market</h1><p itemprop="description">${copy}</p>
+    </div></main></body>
+  `, { url: 'https://publisher.example/game' });
+  const description = window.document.querySelector('[itemprop="description"]');
+  Object.defineProperty(description, 'innerText', { value: copy });
+
+  assert.equal(captureWebsite(window.document, window).sourceDescription, copy);
+});
+
 test('captures paragraph and line breaks from a collapsed publisher description', () => {
   const { window } = new JSDOM(`
     <body><main><h1>River Market</h1>
       <section hidden class="product-description">
-        <p>Welcome to <strong>River Market!</strong></p>
-        <p>Trade wisely.<br>Watch the river.</p>
+        <div itemprop="description">
+          <p>Welcome to <strong>River Market!</strong></p>
+          <p>Trade wisely.<br>Watch the river.</p>
+        </div>
       </section>
     </main></body>
   `, { url: 'https://publisher.example/game' });
