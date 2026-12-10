@@ -33,7 +33,8 @@ export function WebsiteEvidenceQuote({ quote, label }: { quote: string; label: s
         {expanded ? quote : preview}
       </Box>{' '}
       <Link component="button" type="button" variant="inherit" aria-expanded={expanded} aria-controls={quoteId}
-        aria-label={`${action} evidence for ${label}`} onClick={() => setExpandedQuote(expanded ? undefined : quote)}>
+        aria-label={`${action} evidence for ${label}`} onKeyDown={(event) => event.stopPropagation()}
+        onClick={() => setExpandedQuote(expanded ? undefined : quote)}>
         {action}
       </Link>
     </>

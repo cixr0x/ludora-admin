@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, expect, it, vi } from 'vitest';
 import { WebsiteImportPage } from './WebsiteImportPage';
@@ -60,9 +60,12 @@ it('shows Unicode-safe evidence previews and expands full quotes without submitt
   const categoryQuote = `${'Category details. '.repeat(16)}Details about the category.`;
   const saveDraft = vi.fn(() => Response.json({ data: { id: '16' } }));
   vi.stubGlobal('fetch', vi.fn(async (input: string) => {
-    const path = new URL(String(input)).pathname;
+    const { pathname: path, searchParams } = new URL(String(input));
     if (path.endsWith('/duplicates')) return Response.json({ data: [] });
-    if (path.endsWith('/options')) return Response.json({ error: { message: 'Lookup unavailable.' } }, { status: 503 });
+    if (path.endsWith('/options')) {
+      return searchParams.get('kind') === 'publisher' ? Response.json({ data: [] }) :
+        Response.json({ error: { message: 'Lookup unavailable.' } }, { status: 503 });
+    }
     if (path.endsWith('/save')) return saveDraft();
     return Response.json({ data: {
       ...capture, suggestion: { ...suggestion, status: 'ready', evidence: {
@@ -80,7 +83,7 @@ it('shows Unicode-safe evidence previews and expands full quotes without submitt
 
   const showPlayers = screen.getByRole('button', { name: 'Show more evidence for Minimum players' });
   expect(showPlayers).toHaveAttribute('aria-expanded', 'false');
-  showPlayers.focus();
+  act(() => showPlayers.focus());
   await user.keyboard('{Enter}');
   expect(screen.getByText(playerQuote)).toBeVisible();
   const hidePlayers = screen.getByRole('button', { name: 'Show less evidence for Minimum players' });
@@ -89,8 +92,21 @@ it('shows Unicode-safe evidence previews and expands full quotes without submitt
   expect(screen.getByText(`${prefix}…`)).toBeVisible();
   expect(screen.queryByText(playerQuote)).not.toBeInTheDocument();
 
-  fireEvent.click(screen.getByRole('button', { name: 'Show more evidence for Publishers' }));
+  const publisher = screen.getByRole('combobox', { name: 'Publishers' });
+  await user.type(publisher, 'Uncommitted publisher');
+  const showPublisher = screen.getByRole('button', { name: 'Show more evidence for Publishers' });
+  await user.tab();
+  expect(showPublisher).toHaveFocus();
+  await user.keyboard('{Enter}');
+  expect(publisher).toHaveValue('Uncommitted publisher');
+  expect(screen.queryByText('Uncommitted publisher')).not.toBeInTheDocument();
   expect(screen.getByText(publisherQuote)).toBeVisible();
+
+  await user.click(publisher);
+  await user.click(screen.getByRole('button', { name: 'Show less evidence for Publishers' }));
+  expect(showPublisher).toHaveFocus();
+  expect(publisher).toHaveValue('Uncommitted publisher');
+  expect(screen.queryByText(publisherQuote)).not.toBeInTheDocument();
   fireEvent.click(screen.getByRole('button', { name: 'Show more evidence for Categories' }));
   expect(screen.getByText(categoryQuote)).toBeVisible();
   const categories = screen.getByRole('combobox', { name: 'Categories' });
