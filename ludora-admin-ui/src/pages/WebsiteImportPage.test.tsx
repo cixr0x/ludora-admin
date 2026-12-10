@@ -1,4 +1,5 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { afterEach, expect, it, vi } from 'vitest';
 import { WebsiteImportPage } from './WebsiteImportPage';
 
@@ -49,6 +50,53 @@ it('requires confirmation, shows source evidence and conflicts, and saves the ed
   expect(await screen.findByRole('button', { name: 'Open saved item' })).toBeInTheDocument();
   fireEvent.click(screen.getByRole('button', { name: 'Open saved item' }));
   expect(onOpenItem).toHaveBeenCalledWith('16');
+});
+
+it('shows Unicode-safe evidence previews and expands full quotes without submitting', async () => {
+  const user = userEvent.setup();
+  const prefix = `${'x'.repeat(259)}👩🏽‍🚀`;
+  const playerQuote = `${prefix} <b>Full quote</b>`;
+  const publisherQuote = `${'Publisher details. '.repeat(16)}Details about the publisher.`;
+  const categoryQuote = `${'Category details. '.repeat(16)}Details about the category.`;
+  const saveDraft = vi.fn(() => Response.json({ data: { id: '16' } }));
+  vi.stubGlobal('fetch', vi.fn(async (input: string) => {
+    const path = new URL(String(input)).pathname;
+    if (path.endsWith('/duplicates')) return Response.json({ data: [] });
+    if (path.endsWith('/options')) return Response.json({ error: { message: 'Lookup unavailable.' } }, { status: 503 });
+    if (path.endsWith('/save')) return saveDraft();
+    return Response.json({ data: {
+      ...capture, suggestion: { ...suggestion, status: 'ready', evidence: {
+        minPlayers: playerQuote, maxPlayers: '2–4 players', publishers: publisherQuote, categoryNames: categoryQuote
+      } }
+    } });
+  }));
+  render(<WebsiteImportPage id="long-evidence" onOpenItem={vi.fn()} />);
+
+  expect(await screen.findByText(`${prefix}…`)).toBeVisible();
+  expect(screen.getByRole('spinbutton', { name: 'Maximum players' })).toHaveAccessibleDescription('2–4 players');
+  expect(screen.getByRole('combobox', { name: 'Designers' })).toHaveAccessibleDescription('Search the catalog or press Enter to add a name.');
+  fireEvent.click(screen.getByRole('checkbox', { name: 'I reviewed the title and item type' }));
+  await waitFor(() => expect(screen.getByRole('button', { name: 'Save draft' })).toBeEnabled());
+
+  const showPlayers = screen.getByRole('button', { name: 'Show more evidence for Minimum players' });
+  expect(showPlayers).toHaveAttribute('aria-expanded', 'false');
+  showPlayers.focus();
+  await user.keyboard('{Enter}');
+  expect(screen.getByText(playerQuote)).toBeVisible();
+  const hidePlayers = screen.getByRole('button', { name: 'Show less evidence for Minimum players' });
+  expect(hidePlayers).toHaveAttribute('aria-expanded', 'true');
+  fireEvent.click(hidePlayers);
+  expect(screen.getByText(`${prefix}…`)).toBeVisible();
+  expect(screen.queryByText(playerQuote)).not.toBeInTheDocument();
+
+  fireEvent.click(screen.getByRole('button', { name: 'Show more evidence for Publishers' }));
+  expect(screen.getByText(publisherQuote)).toBeVisible();
+  fireEvent.click(screen.getByRole('button', { name: 'Show more evidence for Categories' }));
+  expect(screen.getByText(categoryQuote)).toBeVisible();
+  const categories = screen.getByRole('combobox', { name: 'Categories' });
+  await user.type(categories, 'Card game');
+  await waitFor(() => expect(categories).toHaveAccessibleDescription('Lookup failed. Edit the search to try again.'));
+  expect(saveDraft).not.toHaveBeenCalled();
 });
 
 it('preserves manual edits after retrying failed extraction and fills untouched fields', async () => {

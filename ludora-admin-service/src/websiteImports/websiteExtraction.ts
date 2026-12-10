@@ -88,8 +88,15 @@ export function parseWebsiteExtraction(output: string, capture: WebsiteCapture):
     ...capture.metadata.map(({ value }) => value)]
     .map(normalizeQuote);
   const evidence = Object.fromEntries(evidenceFields.map((field) => {
-    const quote = optionalText(evidenceRecord[field], 260, field + ' evidence');
-    if (quote && !source.some((value) => value.includes(normalizeQuote(quote)))) throw new Error('Evidence does not match the capture');
+    const value = evidenceRecord[field];
+    if (value !== null && (typeof value !== 'string' || value.includes('\u0000'))) {
+      throw websiteError(400, field + ' evidence must be text or null.');
+    }
+    const quote = value?.trim() || null;
+    if (quote) {
+      const normalizedQuote = normalizeQuote(quote);
+      if (!source.some((entry) => entry.includes(normalizedQuote))) throw new Error('Evidence does not match the capture');
+    }
     return [field, quote];
   })) as Omit<WebsiteSuggestion['evidence'], 'description'>;
   if (numericFields.some((field) => numbers[field] !== null && !evidence[field])) {

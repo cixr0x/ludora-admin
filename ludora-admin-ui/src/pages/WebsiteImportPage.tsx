@@ -8,6 +8,7 @@ import {
   type WebsiteImportSuggestion, type WebsiteNamedChoice, type WebsiteReviewedGame
 } from '../api/websiteImportTypes';
 import { WebsiteNamedPicker, WebsiteParentPicker, WebsiteTaxonomyPicker } from './WebsiteCatalogPickers';
+import { WebsiteEvidenceQuote } from './WebsiteEvidenceQuote';
 
 type Draft = {
   title: string;
@@ -259,10 +260,12 @@ function WebsiteImportReview({ id, onOpenItem }: { id: string; onOpenItem: (id: 
                 <Typography variant="h6" component="h2">Game details</Typography>
                 <Box sx={{ display: 'grid', gap: 2, gridTemplateColumns: { xs: '1fr', md: '1fr 1fr' } }}>
                   <TextField label="Title" value={draft.title} disabled={busy} inputProps={{ maxLength: 200 }}
-                    helperText={evidence.title} onChange={(event) => change('title', event.target.value)} />
+                    helperText={evidence.title && <WebsiteEvidenceQuote quote={evidence.title} label="Title" />}
+                    onChange={(event) => change('title', event.target.value)} />
                   <TextField label="Spanish title" value={draft.spanishTitle} disabled={busy} inputProps={{ maxLength: 200 }}
                     onChange={(event) => change('spanishTitle', event.target.value)} />
-                  <TextField select label="Item type" value={draft.itemType} disabled={busy} helperText={evidence.itemType}
+                  <TextField select label="Item type" value={draft.itemType} disabled={busy}
+                    helperText={evidence.itemType && <WebsiteEvidenceQuote quote={evidence.itemType} label="Item type" />}
                     onChange={(event) => change('itemType', event.target.value as Draft['itemType'])}>
                     <MenuItem value="">Choose an item type</MenuItem>
                     <MenuItem value="base_game">Base game</MenuItem>
@@ -275,12 +278,18 @@ function WebsiteImportReview({ id, onOpenItem }: { id: string; onOpenItem: (id: 
                 <Box sx={{ display: 'grid', gap: 2, gridTemplateColumns: { xs: '1fr', sm: '1fr 1fr', lg: '1fr 1fr 1fr' } }}>
                   {websiteNumberFields.map(([field, label]) => (
                     <TextField key={field} label={label} type="number" disabled={busy} value={draft.numbers[field]}
-                      helperText={evidence[field]} inputProps={{ step: 1, min: field === 'minAge' ? 0 : 1 }}
+                      helperText={evidence[field] && <WebsiteEvidenceQuote quote={evidence[field]} label={label} />}
+                      inputProps={{ step: 1, min: field === 'minAge' ? 0 : 1 }}
                       onChange={(event) => changeNumber(field, event.target.value)} />
                   ))}
                 </Box>
                 <TextField multiline minRows={3} label="Source description" value={draft.description} disabled={busy}
-                  helperText={[suggestion?.language, evidence.description].filter(Boolean).join(' · ') || undefined}
+                  helperText={evidence.description ? (
+                    <>
+                      {suggestion?.language && `${suggestion.language} · `}
+                      <WebsiteEvidenceQuote quote={evidence.description} label="Source description" />
+                    </>
+                  ) : suggestion?.language}
                   inputProps={{ maxLength: 6000 }} onChange={(event) => change('description', event.target.value)} />
                 {descriptionError && <Alert severity="error">{descriptionError}</Alert>}
                 <Box>

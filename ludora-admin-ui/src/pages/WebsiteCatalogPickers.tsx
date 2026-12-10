@@ -2,6 +2,9 @@ import { Alert, Autocomplete, Button, Stack, TextField } from '@mui/material';
 import { useEffect, useState } from 'react';
 import { adminApi } from '../api/client';
 import type { WebsiteCatalogOption, WebsiteLookupKind, WebsiteNamedChoice } from '../api/websiteImportTypes';
+import { WebsiteEvidenceQuote } from './WebsiteEvidenceQuote';
+
+const lookupError = 'Lookup failed. Edit the search to try again.';
 
 function useCatalogOptions(id: string, kind: WebsiteLookupKind, query: string) {
   const [result, setResult] = useState<{ query: string; options: WebsiteCatalogOption[]; failed?: boolean }>();
@@ -57,7 +60,8 @@ export function WebsiteNamedPicker({ id, kind, label, value, disabled, evidence,
         return <li key={key} {...attributes}>{option.name} (#{option.id})</li>;
       }}
       renderInput={(params) => <TextField {...params} label={label} error={failed}
-        helperText={failed ? 'Lookup failed. Edit the search to try again.' : evidence || 'Search the catalog or press Enter to add a name.'} />}
+        helperText={failed ? lookupError : evidence ?
+          <WebsiteEvidenceQuote quote={evidence} label={label} /> : 'Search the catalog or press Enter to add a name.'} />}
     />
   );
 }
@@ -91,7 +95,7 @@ export function WebsiteTaxonomyPicker({ id, kind, label, value, disabled, sugges
         onInputChange={(_event, next, reason) => { if (reason !== 'blur') setQuery(next); }}
         onChange={(_event, next) => onChange(next.slice(0, 20))}
         renderInput={(params) => <TextField {...params} label={label} error={failed}
-          helperText={failed ? 'Lookup failed. Edit the search to try again.' : evidence} />}
+          helperText={failed ? lookupError : evidence && <WebsiteEvidenceQuote quote={evidence} label={label} />} />}
       />
     </Stack>
   );

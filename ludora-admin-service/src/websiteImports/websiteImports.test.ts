@@ -81,6 +81,20 @@ describe('website game capture and extraction', () => {
     }
   });
 
+  it('returns complete evidence beyond the preview length and verifies every character', () => {
+    const quote = 'Designed for 2–4 players. ' + 'Choose a trading stall before the next riverboat arrives. '.repeat(8) + 'Complete rules follow.';
+    const capture = parseWebsiteCapture({ ...captureInput, text: `${captureInput.text} ${quote.toUpperCase().replaceAll(' ', '  ')}` });
+    const parse = (minPlayers: unknown) => parseWebsiteExtraction(JSON.stringify({
+      ...modelExtraction, evidence: { ...modelExtraction.evidence, minPlayers }
+    }), capture);
+
+    expect(parse(quote).evidence.minPlayers).toBe(quote);
+    expect(() => parse(`${quote} This sentence was invented.`)).toThrow('Evidence does not match the capture');
+    expect(() => parse(null)).toThrow('Numeric facts need source evidence');
+    expect(() => parse(2)).toThrow(/minPlayers evidence/);
+    expect(() => parse(`${quote}\u0000`)).toThrow(/minPlayers evidence/);
+  });
+
   it('copies a ready capture’s full publisher description with its formatting', () => {
     const copy = '¡Bienvenidos a River Market!\n\n' + 'Intercambia mercancías y visita el río. '.repeat(18).trim();
     const capture = parseWebsiteCapture({ ...captureInput, sourceDescription: copy });
