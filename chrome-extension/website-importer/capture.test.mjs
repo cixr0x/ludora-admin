@@ -121,3 +121,67 @@ test('chooses the visible game root when a hidden quick-view article comes first
   assert.deepEqual(Array.from(capture.headings), ['River Market']);
   assert.deepEqual(Array.from(capture.images), ['https://publisher.example/box.jpg']);
 });
+
+test('captures the full rendered publisher description with its paragraph breaks', () => {
+  const introduction = '¡Bienvenidos a River Market!';
+  const details = 'Intercambia mercancías, visita el río y reúne a tus amigos. '.repeat(12).trim();
+  const { window } = new JSDOM(`
+    <head><script type="application/ld+json">{"@type":"Product","description":"Short catalog summary."}</script></head>
+    <body><main><h1>River Market</h1><div class="product__description">
+      <p>${introduction}</p><p>${details}</p>
+    </div></main></body>
+  `, { url: 'https://publisher.example/game' });
+  const description = window.document.querySelector('.product__description');
+  // jsdom does not implement layout-based innerText.
+  Object.defineProperty(description, 'innerText', { value: `${introduction}\n\n${details}` });
+
+  const capture = captureWebsite(window.document, window);
+  assert.equal(capture.sourceDescription, `${introduction}\n\n${details}`);
+});
+
+test('falls back to one full plain structured description when a rendered block is unsafe', () => {
+  const copy = 'This is the publisher’s complete description. '.repeat(16).trim();
+  const { window } = new JSDOM(`
+    <head><script type="application/ld+json">${JSON.stringify({ '@type': 'Product', description: copy })}</script></head>
+    <body><main><div class="product-description"><form>Private checkout field</form>Other copy.</div></main></body>
+  `, { url: 'https://publisher.example/game' });
+  const description = window.document.querySelector('.product-description');
+  Object.defineProperty(description, 'innerText', { value: 'Private checkout field\nOther copy.' });
+
+  const capture = captureWebsite(window.document, window);
+  assert.equal(capture.sourceDescription, copy);
+});
+
+test('skips conflicting rendered and structured descriptions and rejects structured markup', () => {
+  const options = { url: 'https://publisher.example/game' };
+  const { window } = new JSDOM(`
+    <head><script type="application/ld+json">{"@type":"Product","description":"A structured summary."}</script></head>
+    <body><main><p itemprop="description">First game.</p><p itemprop="description">Second game.</p></main></body>
+  `, options);
+  for (const description of window.document.querySelectorAll('[itemprop="description"]')) {
+    Object.defineProperty(description, 'innerText', { value: description.textContent });
+  }
+  assert.equal(captureWebsite(window.document, window).sourceDescription, undefined);
+
+  for (const structured of [
+    [{ '@type': 'Product', description: 'First game.' }, { '@type': 'Game', description: 'Second game.' }],
+    [{ '@type': 'Product', description: 'x'.repeat(6_001) }, { '@type': 'Game', description: 'Other game.' }],
+    { '@type': 'BoardGame', description: '<p>Publisher <em>description</em></p>' },
+    { '@type': 'Product', description: 'x'.repeat(6_001) }
+  ]) {
+    const { window: structuredWindow } = new JSDOM(`
+      <head><script type="application/ld+json">${JSON.stringify(structured)}</script></head><body><main></main></body>
+    `, options);
+    assert.equal(captureWebsite(structuredWindow.document, structuredWindow).sourceDescription, undefined);
+  }
+});
+
+test('an oversized rendered description does not make another marked block look unique', () => {
+  const { window } = new JSDOM(`
+    <body><main><p class="product-description">${'x'.repeat(6_001)}</p><p class="product-description">Other game.</p></main></body>
+  `, { url: 'https://publisher.example/game' });
+  for (const description of window.document.querySelectorAll('.product-description')) {
+    Object.defineProperty(description, 'innerText', { value: description.textContent });
+  }
+  assert.equal(captureWebsite(window.document, window).sourceDescription, undefined);
+});

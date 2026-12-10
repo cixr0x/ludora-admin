@@ -18,16 +18,18 @@ const captureInput = {
   metadata: [{ key: 'schema.name', value: 'River Market' }],
   images: ['https://publisher.example/box.jpg']
 };
-const extraction = {
-  status: 'ready', title: 'River Market', description: null, language: 'en', itemType: 'base_game',
+const extractionFacts = {
+  status: 'ready', title: 'River Market', language: 'en', itemType: 'base_game',
   year: null, minPlayers: 2, maxPlayers: 4, minMinutes: 30, maxMinutes: 30, minAge: 8,
   publishers: [], designers: [], artists: [], categoryNames: [], mechanicNames: [], coverIndex: 0,
   evidence: {
-    title: 'River Market', description: null, itemType: null, year: null, minPlayers: '2–4 players',
+    title: 'River Market', itemType: null, year: null, minPlayers: '2–4 players',
     maxPlayers: '2–4 players', minMinutes: '30 minutes', maxMinutes: '30 minutes', minAge: 'age 8 and up',
     publishers: null, designers: null, artists: null, categoryNames: null, mechanicNames: null
   }
 } as const;
+const modelExtraction = { ...extractionFacts, descriptionQuote: null };
+const extraction = { ...extractionFacts, description: null, evidence: { ...extractionFacts.evidence, description: null } };
 const auth: AdminAuthOptions = {
   cookieName: 'admin', cookieSameSite: 'lax', cookieSecure: false, password: 'unused',
   sessionSecret: 'test secret', sessionTtlHours: 1, username: 'editor'
@@ -70,13 +72,43 @@ describe('website game capture and extraction', () => {
 
   it('rejects invented cover indices, string numbers, contradictory ranges, and unknown fields', () => {
     const capture = parseWebsiteCapture(captureInput);
-    expect(parseWebsiteExtraction(JSON.stringify(extraction), capture)).toEqual(extraction);
+    expect(parseWebsiteExtraction(JSON.stringify(modelExtraction), capture)).toEqual(extraction);
     for (const invalid of [
       { coverIndex: 2 }, { minPlayers: '2' }, { minPlayers: 5 }, { rating: 9 },
-      { evidence: { ...extraction.evidence, minAge: 'age 100 and up' } }
+      { evidence: { ...modelExtraction.evidence, minAge: 'age 100 and up' } }
     ]) {
-      expect(() => parseWebsiteExtraction(JSON.stringify({ ...extraction, ...invalid }), capture)).toThrow();
+      expect(() => parseWebsiteExtraction(JSON.stringify({ ...modelExtraction, ...invalid }), capture)).toThrow();
     }
+  });
+
+  it('copies a ready capture’s full publisher description with its formatting', () => {
+    const copy = '¡Bienvenidos a River Market!\n\n' + 'Intercambia mercancías y visita el río. '.repeat(18).trim();
+    const capture = parseWebsiteCapture({ ...captureInput, sourceDescription: copy });
+    expect(capture.sourceDescription).toBe(copy);
+    expect(parseWebsiteExtraction(JSON.stringify(modelExtraction), capture)).toEqual({ ...extraction, description: copy });
+    expect(parseWebsiteCapture({ ...captureInput, sourceDescription: 'x'.repeat(6_001) }).sourceDescription).toBeUndefined();
+  });
+
+  it('accepts an exact quote from an older capture and omits a paraphrase without discarding facts', () => {
+    const copy = 'Trade at River Market!\n\nPlan carefully and watch the river.';
+    const capture = parseWebsiteCapture({ ...captureInput, text: `${captureInput.text} ${copy}` });
+    expect(parseWebsiteExtraction(JSON.stringify({ ...modelExtraction, descriptionQuote: copy }), capture))
+      .toEqual({ ...extraction, description: copy });
+    for (const descriptionQuote of ['A strategic trading game.', copy.toLowerCase(), 'x'.repeat(6_001), 42, undefined]) {
+      expect(parseWebsiteExtraction(JSON.stringify({ ...modelExtraction, descriptionQuote }), capture)).toEqual(extraction);
+    }
+  });
+
+  it('honors a deliberate selection and leaves an ambiguous game’s description blank', () => {
+    const selection = 'Trade wisely at River Market!';
+    const sourceDescription = 'An unselected publisher description.';
+    const capture = parseWebsiteCapture({ ...captureInput, text: `${captureInput.text} ${sourceDescription}`, selection, sourceDescription });
+    expect(parseWebsiteExtraction(JSON.stringify({ ...modelExtraction, descriptionQuote: selection }), capture))
+      .toEqual({ ...extraction, description: selection });
+    expect(parseWebsiteExtraction(JSON.stringify({ ...modelExtraction, descriptionQuote: sourceDescription }), capture))
+      .toEqual(extraction);
+    expect(parseWebsiteExtraction(JSON.stringify({ ...modelExtraction, status: 'ambiguous' }), { ...capture, selection: '' }))
+      .toEqual({ ...extraction, status: 'ambiguous' });
   });
 
   it('authenticates cover previews and exposes only validated captured candidates', async () => {

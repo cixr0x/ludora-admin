@@ -2,15 +2,30 @@
 function captureWebsite(page = document, view = window) {
   const textLimit = 12_000;
   const selectionLimit = 4_000;
+  const sourceDescriptionLimit = 6_000;
   const headingLimit = 12;
   const headingTextLimit = 200;
   const nodeLimit = 9_000;
   const metadata = [];
   const images = [];
   const headingTexts = new Map();
+  const renderedDescriptions = new Set();
+  const structuredDescriptions = new Set();
   const clean = (value, limit) => value.slice(0, limit * 2).replace(/\s+/gu, ' ').trim().slice(0, limit);
   const ignored = 'script,style,template,noscript,iframe,form,input,textarea,select,button,[contenteditable]:not([contenteditable="false"]),nav,footer,aside,[role="navigation"]';
   const hiddenAttributes = '[aria-hidden="true"],[hidden]';
+  const descriptionSelector = '[itemprop~="description"],.product__description,.product-description';
+
+  function addDescription(candidates, value, structured = false) {
+    if (typeof value !== 'string') return;
+    if (value.length > sourceDescriptionLimit || value.includes('\u0000') || (structured && /<\/?[a-z!][^>]*>/i.test(value))) {
+      // An unusable description still competes with other descriptions from the same source.
+      candidates.add(null);
+      return;
+    }
+    const description = value.trim();
+    if (description) candidates.add(description);
+  }
 
   function addMetadata(key, value) {
     if (typeof value !== 'string' || metadata.length >= 16) return;
@@ -64,6 +79,7 @@ function captureWebsite(page = document, view = window) {
       if (entry.mainEntity) queue.push(entry.mainEntity);
       const type = Array.isArray(entry['@type']) ? entry['@type'] : [entry['@type']];
       if (!type.some((value) => typeof value === 'string' && /(?:^|\/)(?:Product|IndividualProduct|Game|BoardGame)$/i.test(value))) continue;
+      if (structuredDescriptions.size < 2) addDescription(structuredDescriptions, entry.description, true);
       for (const field of ['name', 'description', 'inLanguage', 'datePublished', 'numberOfPlayers', 'gamePlayMode', 'playTime', 'typicalAgeRange', 'publisher', 'brand', 'designer', 'creator', 'author', 'illustrator', 'genre']) {
         const values = Array.isArray(entry[field]) ? entry[field].slice(0, 6) : [entry[field]];
         for (const value of values) {
@@ -151,7 +167,12 @@ function captureWebsite(page = document, view = window) {
   // Start at body so a deliberate selection can narrow content outside the main element.
   for (const node of walkContent([page.body], ignoreVisibleElement)) {
     if (node.nodeType === 1) {
-      if (root?.contains(node) && node.tagName === 'IMG') addImage(node.currentSrc || node.getAttribute('src'));
+      if (root?.contains(node)) {
+        if (node.tagName === 'IMG') addImage(node.currentSrc || node.getAttribute('src'));
+        if (renderedDescriptions.size < 2 && node.matches(descriptionSelector) && !node.querySelector(ignored)) {
+          addDescription(renderedDescriptions, node.innerText);
+        }
+      }
       continue;
     }
     if (root?.contains(node)) collectText(node);
@@ -170,5 +191,8 @@ function captureWebsite(page = document, view = window) {
     }
   }
   const headings = Array.from(headingTexts.values());
-  return { sourceUrl: view.location.href, title: clean(page.title, 250), text, selection, headings, metadata, images };
+  const descriptions = renderedDescriptions.size ? renderedDescriptions : structuredDescriptions;
+  const sourceDescription = descriptions.size === 1 ? descriptions.values().next().value : undefined;
+  return { sourceUrl: view.location.href, title: clean(page.title, 250), text, selection, headings, metadata, images,
+    ...(sourceDescription ? { sourceDescription } : {}) };
 }

@@ -6,6 +6,7 @@ export type WebsiteCapture = {
   title: string;
   text: string;
   selection: string;
+  sourceDescription?: string;
   headings: string[];
   metadata: { key: string; value: string }[];
   images: string[];
@@ -32,6 +33,11 @@ export function boundedList<T>(value: unknown, max: number, field: string, parse
   return value.map(parse);
 }
 
+export function readSourceDescription(value: unknown): string | undefined {
+  if (typeof value !== 'string' || value.length > 6_000 || value.includes('\u0000')) return undefined;
+  return value.trim() || undefined;
+}
+
 export function parseWebsiteCapture(input: unknown): WebsiteCapture {
   const body = objectValue(input, 'Capture');
   const url = webUrl(body.sourceUrl, 'sourceUrl');
@@ -56,11 +62,13 @@ export function parseWebsiteCapture(input: unknown): WebsiteCapture {
     }
     return { key, value: boundedText(entry.value, 500, 'Metadata value') };
   });
+  const sourceDescription = readSourceDescription(body.sourceDescription);
   return {
     sourceUrl,
     title: boundedText(body.title, 250, 'title'),
     text: boundedText(body.text, 12_000, 'text'),
     selection: boundedText(body.selection, 4_000, 'selection'),
+    ...(sourceDescription ? { sourceDescription } : {}),
     headings: boundedList(body.headings, 12, 'headings', (value) => boundedText(value, 200, 'Heading')),
     metadata,
     images: [...new Set(images)]
