@@ -11,10 +11,16 @@ function captureWebsite(page = document, view = window) {
   const headingTexts = new Map();
   const renderedDescriptions = new Set();
   const structuredDescriptions = new Set();
+  let descriptionRejected = false;
   const clean = (value, limit) => value.slice(0, limit * 2).replace(/\s+/gu, ' ').trim().slice(0, limit);
   const ignored = 'script,style,template,noscript,iframe,form,input,textarea,select,button,[contenteditable]:not([contenteditable="false"]),nav,footer,aside,[role="navigation"]';
   const hiddenAttributes = '[aria-hidden="true"],[hidden]';
   const descriptionSelector = '[itemprop~="description"],.product__description,.product-description';
+  const root = Array.from(page.querySelectorAll('main,[role="main"],article')).find(isVisibleContentRoot) || page.body;
+  const mainHeading = Array.from(root?.querySelectorAll('h1') ?? []).find((heading) =>
+    !nestedItemScope(heading) && isVisibleContentRoot(heading));
+  const headingName = normalizeName(mainHeading?.textContent);
+  const pageName = normalizeName(page.querySelector('head meta[property="og:title"]')?.content || page.title);
 
   function addDescription(candidates, value, structured = false) {
     if (typeof value !== 'string') return;
@@ -79,7 +85,11 @@ function captureWebsite(page = document, view = window) {
       if (entry.mainEntity) queue.push(entry.mainEntity);
       const type = Array.isArray(entry['@type']) ? entry['@type'] : [entry['@type']];
       if (!type.some((value) => typeof value === 'string' && /(?:^|\/)(?:Product|IndividualProduct|Game|BoardGame)$/i.test(value))) continue;
-      if (structuredDescriptions.size < 2) addDescription(structuredDescriptions, entry.description, true);
+      if (structuredDescriptions.size < 2 && typeof entry.description === 'string' && entry.description.trim()) {
+        const name = normalizeName(entry.name);
+        if (name && (headingName || pageName) && !isMainGameName(name)) descriptionRejected = true;
+        else addDescription(structuredDescriptions, entry.description, true);
+      }
       for (const field of ['name', 'description', 'inLanguage', 'datePublished', 'numberOfPlayers', 'gamePlayMode', 'playTime', 'typicalAgeRange', 'publisher', 'brand', 'designer', 'creator', 'author', 'illustrator', 'genre']) {
         const values = Array.isArray(entry[field]) ? entry[field].slice(0, 6) : [entry[field]];
         for (const value of values) {
@@ -100,7 +110,6 @@ function captureWebsite(page = document, view = window) {
     }
   }
 
-  const root = Array.from(page.querySelectorAll('main,[role="main"],article')).find(isVisibleContentRoot) || page.body;
   const selected = view.getSelection();
   const range = selected?.rangeCount && !selected.isCollapsed ? selected.getRangeAt(0) : null;
   let text = '';
@@ -118,6 +127,34 @@ function captureWebsite(page = document, view = window) {
       if (current === page.body) return true;
     }
     return false;
+  }
+
+  function normalizeName(value) {
+    return typeof value === 'string' ? clean(value, 250).normalize('NFC').toLowerCase() : '';
+  }
+
+  function isMainGameName(name) {
+    if (!name) return false;
+    if (headingName) return name === headingName;
+    return name === pageName || pageName.startsWith(name + ' | ');
+  }
+
+  function nestedItemScope(element) {
+    const scope = element.closest('[itemscope]');
+    return scope && scope !== root && root?.contains(scope) ? scope : null;
+  }
+
+  function isEligibleDescription(element) {
+    if (!element.matches(descriptionSelector)) return false;
+    const scope = nestedItemScope(element);
+    const nameProperty = scope && Array.from(scope.querySelectorAll('[itemprop~="name"]')).find((property) =>
+      property.closest('[itemscope]') === scope);
+    const name = normalizeName(nameProperty?.getAttribute('content') ?? nameProperty?.textContent);
+    if ((scope && !isMainGameName(name)) || element.querySelector(ignored)) {
+      descriptionRejected = true;
+      return false;
+    }
+    return true;
   }
 
   function collectText(node) {
@@ -138,7 +175,7 @@ function captureWebsite(page = document, view = window) {
     return (existing ? existing + ' ' + value : value).slice(0, limit);
   }
 
-  function* walkContent(roots, ignoreElement) {
+  function* walkContent(roots, ignoreElement, includeRoots = false) {
     const filter = view.NodeFilter;
     let visited = 0;
     for (const start of roots) {
@@ -149,11 +186,35 @@ function captureWebsite(page = document, view = window) {
           return filter.FILTER_ACCEPT;
         }
       });
-      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      for (let node = includeRoots ? start : walker.nextNode(); node; node = walker.nextNode()) {
         yield node;
         if (++visited >= nodeLimit) return;
       }
     }
+  }
+
+  function hiddenDescriptionText(element) {
+    const blockSelector = 'address,blockquote,div,dd,dt,h1,h2,h3,h4,h5,h6,li,p,pre,section';
+    let previousBlock = null;
+    let copy = '';
+    let visited = 0;
+    for (const node of walkContent([element], (child) => child.matches(ignored))) {
+      if (++visited >= nodeLimit) return null;
+      if (node.nodeType === 1) {
+        if (node.tagName === 'BR') copy += '\n';
+        continue;
+      }
+      if (node.data.length > sourceDescriptionLimit * 2) return null;
+      const value = node.data.replace(/[ \t\n\r\f]+/gu, ' ');
+      if (value.trim()) {
+        const block = node.parentElement?.closest(blockSelector) || element;
+        if (previousBlock && previousBlock !== block) copy = copy.trimEnd() + '\n\n';
+        previousBlock = block;
+      }
+      copy += value;
+      if (copy.length > sourceDescriptionLimit) return null;
+    }
+    return copy.replace(/ +/gu, ' ').replace(/ *\n */gu, '\n').trim();
   }
 
   const hiddenSections = [];
@@ -169,7 +230,7 @@ function captureWebsite(page = document, view = window) {
     if (node.nodeType === 1) {
       if (root?.contains(node)) {
         if (node.tagName === 'IMG') addImage(node.currentSrc || node.getAttribute('src'));
-        if (renderedDescriptions.size < 2 && node.matches(descriptionSelector) && !node.querySelector(ignored)) {
+        if (renderedDescriptions.size < 2 && isEligibleDescription(node)) {
           addDescription(renderedDescriptions, node.innerText);
         }
       }
@@ -185,14 +246,28 @@ function captureWebsite(page = document, view = window) {
   }
 
   // Use the remaining capacity for hidden sections pruned from the visible walk.
-  if (text.length < textLimit || headingTexts.size < headingLimit) {
-    for (const node of walkContent(hiddenSections, (element) => element.matches(ignored))) {
-      if (node.nodeType === 3) collectText(node);
+  const hiddenDescriptionElements = [];
+  for (const node of walkContent(hiddenSections, (element) => element.matches(ignored), true)) {
+    if (node.nodeType === 3) collectText(node);
+    else if (!renderedDescriptions.size && hiddenDescriptionElements.length < 2 && isEligibleDescription(node)) {
+      hiddenDescriptionElements.push(node);
     }
   }
+  let descriptions = renderedDescriptions.size ? renderedDescriptions : structuredDescriptions;
+  if (hiddenDescriptionElements.length > 1) descriptions = new Set([null]);
+  else if (hiddenDescriptionElements.length === 1) {
+    const copy = hiddenDescriptionText(hiddenDescriptionElements[0]);
+    const hiddenDescriptions = new Set();
+    if (copy === null) hiddenDescriptions.add(null);
+    else addDescription(hiddenDescriptions, copy);
+    if (hiddenDescriptions.size) descriptions = hiddenDescriptions;
+  }
   const headings = Array.from(headingTexts.values());
-  const descriptions = renderedDescriptions.size ? renderedDescriptions : structuredDescriptions;
-  const sourceDescription = descriptions.size === 1 ? descriptions.values().next().value : undefined;
-  return { sourceUrl: view.location.href, title: clean(page.title, 250), text, selection, headings, metadata, images,
-    ...(sourceDescription ? { sourceDescription } : {}) };
+  let sourceDescription;
+  if (descriptions.size === 1) sourceDescription = descriptions.values().next().value;
+  else if (descriptions.size || descriptionRejected) sourceDescription = null;
+  return {
+    sourceUrl: view.location.href, title: clean(page.title, 250), text, selection, headings, metadata, images,
+    ...(sourceDescription !== undefined ? { sourceDescription } : {})
+  };
 }

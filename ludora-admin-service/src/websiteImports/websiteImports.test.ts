@@ -86,7 +86,7 @@ describe('website game capture and extraction', () => {
     const capture = parseWebsiteCapture({ ...captureInput, sourceDescription: copy });
     expect(capture.sourceDescription).toBe(copy);
     expect(parseWebsiteExtraction(JSON.stringify(modelExtraction), capture)).toEqual({ ...extraction, description: copy });
-    expect(parseWebsiteCapture({ ...captureInput, sourceDescription: 'x'.repeat(6_001) }).sourceDescription).toBeUndefined();
+    expect(parseWebsiteCapture({ ...captureInput, sourceDescription: 'x'.repeat(6_001) }).sourceDescription).toBeNull();
   });
 
   it('accepts an exact quote from an older capture and omits a paraphrase without discarding facts', () => {
@@ -109,6 +109,22 @@ describe('website game capture and extraction', () => {
       .toEqual(extraction);
     expect(parseWebsiteExtraction(JSON.stringify({ ...modelExtraction, status: 'ambiguous' }), { ...capture, selection: '' }))
       .toEqual({ ...extraction, status: 'ambiguous' });
+  });
+
+  it('blocks page-text fallback when the extension rejected a source description', () => {
+    const copy = 'Trade at River Market and watch the river!';
+    const capture = parseWebsiteCapture({ ...captureInput, text: `${captureInput.text} ${copy}`, sourceDescription: null });
+    const output = JSON.stringify({ ...modelExtraction, descriptionQuote: copy });
+    expect(capture.sourceDescription).toBeNull();
+    expect(parseWebsiteExtraction(output, capture)).toEqual(extraction);
+    expect(parseWebsiteExtraction(output, { ...capture, selection: copy })).toEqual({ ...extraction, description: copy });
+  });
+
+  it('preserves paragraph breaks when the selection covers the complete source description', () => {
+    const copy = 'Trade at River Market!\n\nWatch the river.';
+    const selection = 'Trade at River Market! Watch the river.';
+    const capture = parseWebsiteCapture({ ...captureInput, selection, sourceDescription: copy });
+    expect(parseWebsiteExtraction(JSON.stringify(modelExtraction), capture)).toEqual({ ...extraction, description: copy });
   });
 
   it('authenticates cover previews and exposes only validated captured candidates', async () => {

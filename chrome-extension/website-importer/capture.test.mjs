@@ -161,7 +161,7 @@ test('skips conflicting rendered and structured descriptions and rejects structu
   for (const description of window.document.querySelectorAll('[itemprop="description"]')) {
     Object.defineProperty(description, 'innerText', { value: description.textContent });
   }
-  assert.equal(captureWebsite(window.document, window).sourceDescription, undefined);
+  assert.equal(captureWebsite(window.document, window).sourceDescription, null);
 
   for (const structured of [
     [{ '@type': 'Product', description: 'First game.' }, { '@type': 'Game', description: 'Second game.' }],
@@ -172,7 +172,7 @@ test('skips conflicting rendered and structured descriptions and rejects structu
     const { window: structuredWindow } = new JSDOM(`
       <head><script type="application/ld+json">${JSON.stringify(structured)}</script></head><body><main></main></body>
     `, options);
-    assert.equal(captureWebsite(structuredWindow.document, structuredWindow).sourceDescription, undefined);
+    assert.equal(captureWebsite(structuredWindow.document, structuredWindow).sourceDescription, null);
   }
 });
 
@@ -183,5 +183,37 @@ test('an oversized rendered description does not make another marked block look 
   for (const description of window.document.querySelectorAll('.product-description')) {
     Object.defineProperty(description, 'innerText', { value: description.textContent });
   }
-  assert.equal(captureWebsite(window.document, window).sourceDescription, undefined);
+  assert.equal(captureWebsite(window.document, window).sourceDescription, null);
+});
+
+test('a related product description cannot replace the main game’s publisher copy', () => {
+  const mainProduct = { '@type': 'Product', name: 'River Market', description: 'Trade at River Market.\n\nWatch the river!' };
+  const relatedProduct = { '@type': 'Product', name: 'Desert Camp', description: 'Pitch a tent at Desert Camp.' };
+  const { window } = new JSDOM(`
+    <head><title>River Market | Publisher</title><script type="application/ld+json">${JSON.stringify([relatedProduct, mainProduct])}</script></head>
+    <body><main><h1>River Market</h1>
+      <section itemscope itemtype="https://schema.org/Product">
+        <h2 itemprop="name">Desert Camp</h2><p itemprop="description">${relatedProduct.description}</p>
+      </section>
+    </main></body>
+  `, { url: 'https://publisher.example/game' });
+  const description = window.document.querySelector('[itemprop="description"]');
+  Object.defineProperty(description, 'innerText', { value: relatedProduct.description });
+
+  assert.equal(captureWebsite(window.document, window).sourceDescription, mainProduct.description);
+  window.document.querySelector('script').textContent = JSON.stringify(relatedProduct);
+  assert.equal(captureWebsite(window.document, window).sourceDescription, null);
+});
+
+test('captures paragraph and line breaks from a collapsed publisher description', () => {
+  const { window } = new JSDOM(`
+    <body><main><h1>River Market</h1>
+      <section hidden class="product-description">
+        <p>Welcome to <strong>River Market!</strong></p>
+        <p>Trade wisely.<br>Watch the river.</p>
+      </section>
+    </main></body>
+  `, { url: 'https://publisher.example/game' });
+
+  assert.equal(captureWebsite(window.document, window).sourceDescription, 'Welcome to River Market!\n\nTrade wisely.\nWatch the river.');
 });
