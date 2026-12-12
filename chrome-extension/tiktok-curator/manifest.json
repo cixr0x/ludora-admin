@@ -1,10 +1,11 @@
 {
   "manifest_version": 3,
   "name": "Ludora TikTok Curator",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Speeds up Ludora TikTok tutorial curation from TikTok search and video pages.",
   "permissions": ["storage"],
   "host_permissions": [
+    "https://admin.ludora.bobbycrimson.com/*",
     "http://127.0.0.1:4001/*",
     "http://localhost:4001/*",
     "https://www.tiktok.com/*"

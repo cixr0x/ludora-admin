@@ -1,6 +1,6 @@
 (function () {
   const ROOT_ID = 'ludora-tiktok-curator-root';
-  let currentItem = null;
+  let state = { currentItem: null };
 
   if (document.getElementById(ROOT_ID)) {
     return;
@@ -23,7 +23,7 @@
         <button type="button" data-action="load-next">Load next</button>
         <button type="button" data-action="skip-item" disabled>Skip item</button>
         <button type="button" data-action="open-search" disabled>Search</button>
-        <button class="ludora-tiktok-curator__primary" type="button" data-action="save-video" disabled>Save current video</button>
+        <button class="ludora-tiktok-curator__primary" type="button" data-action="save-video" disabled>Save and publish</button>
       </div>
       <div class="ludora-tiktok-curator__status" data-role="status"></div>
     </div>
@@ -48,8 +48,7 @@
 
   async function restoreState() {
     try {
-      const state = await sendMessage({ type: 'getState' });
-      currentItem = state.currentItem || null;
+      state = await sendMessage({ type: 'getState' });
       render();
     } catch (error) {
       setStatus(error.message, 'error');
@@ -60,10 +59,9 @@
     setStatus('Loading next item...');
     setBusy(true);
     try {
-      const state = await sendMessage({ type: 'loadNextItem' });
-      currentItem = state.currentItem || null;
-      if (!currentItem) {
-        setStatus('No remaining items without TikTok candidates.', 'success');
+      state = await sendMessage({ type: 'loadNextItem' });
+      if (!state.currentItem) {
+        setStatus('No remaining items without a TikTok tutorial.', 'success');
       } else {
         setStatus('Item loaded.', 'success');
       }
@@ -76,6 +74,7 @@
   }
 
   async function skipCurrentItem() {
+    const { adminUrl, currentItem } = state;
     if (!currentItem) {
       setStatus('Load an item before skipping.', 'error');
       return;
@@ -84,13 +83,13 @@
     setStatus('Skipping item...');
     setBusy(true);
     try {
-      const state = await sendMessage({
+      state = await sendMessage({
         type: 'skipCurrentItem',
-        itemId: currentItem.id
+        itemId: currentItem.id,
+        adminUrl
       });
-      currentItem = state.currentItem || null;
-      if (!currentItem) {
-        setStatus('Skipped. No remaining items without TikTok candidates.', 'success');
+      if (!state.currentItem) {
+        setStatus('Skipped. No remaining items without a TikTok tutorial.', 'success');
       } else {
         setStatus('Skipped. Next item loaded.', 'success');
       }
@@ -103,6 +102,7 @@
   }
 
   function openTikTokSearch() {
+    const { currentItem } = state;
     if (!currentItem) {
       setStatus('Load an item first.', 'error');
       return;
@@ -112,6 +112,7 @@
   }
 
   async function saveCurrentVideo() {
+    const { adminUrl, currentItem } = state;
     if (!currentItem) {
       setStatus('Load an item before saving a video.', 'error');
       return;
@@ -129,10 +130,11 @@
       const saved = await sendMessage({
         type: 'saveTutorialLink',
         itemId: currentItem.id,
+        adminUrl,
         ...video
       });
-      setStatus(`Saved candidate #${saved.id}.`, 'success');
-      currentItem = null;
+      setStatus(`Published tutorial link #${saved.id}.`, 'success');
+      state = { currentItem: null };
       render();
     } catch (error) {
       setStatus(error.message, 'error');
@@ -146,6 +148,7 @@
       return;
     }
 
+    const { currentItem } = state;
     if (!currentItem) {
       itemNode.classList.add('ludora-tiktok-curator__item--empty');
       itemNode.innerHTML = `
@@ -189,7 +192,7 @@
   function setBusy(isBusy) {
     [loadNextButton, skipItemButton, openSearchButton, saveVideoButton].forEach((button) => {
       if (button) {
-        button.disabled = isBusy || (button !== loadNextButton && !currentItem);
+        button.disabled = isBusy || (button !== loadNextButton && !state.currentItem);
       }
     });
   }

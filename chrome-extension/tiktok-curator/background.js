@@ -1,4 +1,5 @@
-const DEFAULT_ADMIN_URL = 'http://127.0.0.1:4001';
+const DEFAULT_ADMIN_URL = 'https://admin.ludora.bobbycrimson.com/api';
+const LOCAL_ADMIN_URLS = new Set(['http://127.0.0.1:4001', 'http://localhost:4001']);
 const CURRENT_ITEM_KEY = 'currentItem';
 const SKIPPED_ITEM_IDS_KEY = 'skippedItemIds';
 
@@ -14,75 +15,89 @@ async function handleMessage(message) {
     throw new Error('Invalid extension message');
   }
 
+  const adminUrl = await readAdminUrl();
+
   if (message.type === 'loadNextItem') {
-    return loadNextItem();
+    return loadNextItem(adminUrl);
   }
 
   if (message.type === 'getState') {
-    const state = await readState();
-    return {
-      currentItem: state.currentItem,
-      skippedItemIds: state.skippedItemIds
-    };
+    return readState(adminUrl);
   }
 
-  if (message.type === 'skipCurrentItem') {
-    const itemId = positiveInteger(message.itemId);
-    if (!itemId) {
-      throw new Error('Load an item before skipping');
+  if (message.type === 'skipCurrentItem' || message.type === 'saveTutorialLink') {
+    if (message.adminUrl !== adminUrl) {
+      throw new Error('The Admin connection changed. Load the next item and try again.');
     }
-    const state = await readState();
-    const skippedItemIds = [...new Set([...state.skippedItemIds, itemId])];
-    await chrome.storage.local.set({
-      [CURRENT_ITEM_KEY]: null,
-      [SKIPPED_ITEM_IDS_KEY]: skippedItemIds
-    });
-    return loadNextItem();
-  }
-
-  if (message.type === 'saveTutorialLink') {
-    const itemId = String(message.itemId || '').trim();
-    if (!itemId) {
-      throw new Error('Load an item before saving a video');
-    }
-
-    const saved = await adminFetch(`/admin/tutorial-curation/items/${encodeURIComponent(itemId)}/tutorial-links`, {
-      method: 'POST',
-      body: JSON.stringify({
-        caption: message.caption || '',
-        title: message.title || '',
-        url: message.url || ''
-      })
-    });
-    await chrome.storage.local.set({ [CURRENT_ITEM_KEY]: null });
-    return saved;
+    return message.type === 'skipCurrentItem'
+      ? skipCurrentItem(adminUrl, message.itemId)
+      : saveTutorialLink(adminUrl, message);
   }
 
   throw new Error(`Unsupported extension message: ${message.type}`);
 }
 
-async function loadNextItem() {
-  const state = await readState();
+async function skipCurrentItem(adminUrl, value) {
+  const itemId = positiveInteger(value);
+  if (!itemId) {
+    throw new Error('Load an item before skipping');
+  }
+  const state = await readState(adminUrl);
+  const skippedItemIds = [...new Set([...state.skippedItemIds, itemId])];
+  await chrome.storage.local.set({
+    [queueKey(CURRENT_ITEM_KEY, adminUrl)]: null,
+    [queueKey(SKIPPED_ITEM_IDS_KEY, adminUrl)]: skippedItemIds
+  });
+  return loadNextItem(adminUrl);
+}
+
+async function saveTutorialLink(adminUrl, message) {
+  const itemId = String(message.itemId || '').trim();
+  if (!itemId) {
+    throw new Error('Load an item before saving a video');
+  }
+  const saved = await adminFetch(adminUrl, `/admin/tutorial-curation/items/${encodeURIComponent(itemId)}/tutorial-links`, {
+    method: 'POST',
+    body: JSON.stringify({
+      caption: message.caption || '',
+      title: message.title || '',
+      url: message.url || ''
+    })
+  });
+  await chrome.storage.local.set({ [queueKey(CURRENT_ITEM_KEY, adminUrl)]: null });
+  return saved;
+}
+
+async function loadNextItem(adminUrl) {
+  const state = await readState(adminUrl);
   const query = state.skippedItemIds.length > 0 ? `?exclude_item_ids=${state.skippedItemIds.join(',')}` : '';
-  const item = await adminFetch(`/admin/tutorial-curation/next${query}`);
-  await chrome.storage.local.set({ [CURRENT_ITEM_KEY]: item || null });
+  const item = await adminFetch(adminUrl, `/admin/tutorial-curation/next${query}`);
+  await chrome.storage.local.set({ [queueKey(CURRENT_ITEM_KEY, adminUrl)]: item || null });
   return {
-    currentItem: item || null,
-    skippedItemIds: state.skippedItemIds
+    ...state,
+    currentItem: item || null
   };
 }
 
-async function readState() {
+async function readState(adminUrl) {
+  const currentItemKey = queueKey(CURRENT_ITEM_KEY, adminUrl);
+  const skippedItemIdsKey = queueKey(SKIPPED_ITEM_IDS_KEY, adminUrl);
   const stored = await chrome.storage.local.get({
-    [CURRENT_ITEM_KEY]: null,
-    [SKIPPED_ITEM_IDS_KEY]: []
+    [currentItemKey]: null,
+    [skippedItemIdsKey]: []
   });
   return {
-    currentItem: stored[CURRENT_ITEM_KEY] || null,
-    skippedItemIds: Array.isArray(stored[SKIPPED_ITEM_IDS_KEY])
-      ? stored[SKIPPED_ITEM_IDS_KEY].map(positiveInteger).filter(Boolean)
+    adminUrl,
+    currentItem: stored[currentItemKey] || null,
+    skippedItemIds: Array.isArray(stored[skippedItemIdsKey])
+      ? stored[skippedItemIdsKey].map(positiveInteger).filter(Boolean)
       : []
   };
+}
+
+function queueKey(name, adminUrl) {
+  // Older versions used these unscoped keys for the loopback queue.
+  return LOCAL_ADMIN_URLS.has(adminUrl) ? name : `${name}:${adminUrl}`;
 }
 
 function positiveInteger(value) {
@@ -90,11 +105,11 @@ function positiveInteger(value) {
   return Number.isInteger(parsed) && parsed > 0 ? parsed : null;
 }
 
-async function adminFetch(path, options = {}) {
-  const adminUrl = await readAdminUrl();
-  const response = await fetch(`${adminUrl.replace(/\/+$/, '')}/${path.replace(/^\/+/, '')}`, {
+async function adminFetch(adminUrl, path, options = {}) {
+  const response = await fetch(`${adminUrl}${path}`, {
     ...options,
     credentials: 'include',
+    redirect: 'error',
     headers: {
       Accept: 'application/json',
       'Content-Type': 'application/json',
@@ -114,23 +129,25 @@ async function adminFetch(path, options = {}) {
 }
 
 async function readAdminUrl() {
-  const stored = await chrome.storage.local.get({ adminUrl: DEFAULT_ADMIN_URL });
-  return String(stored.adminUrl || DEFAULT_ADMIN_URL).trim() || DEFAULT_ADMIN_URL;
+  const stored = await chrome.storage.local.get({ adminUrl: '' });
+  const override = String(stored.adminUrl ?? '').trim();
+  if (!override) {
+    return DEFAULT_ADMIN_URL;
+  }
+
+  const adminUrl = override.replace(/\/+$/, '');
+  if (adminUrl !== DEFAULT_ADMIN_URL && !LOCAL_ADMIN_URLS.has(adminUrl)) {
+    throw new Error('Unsupported Admin API URL. Check the adminUrl setting for Ludora TikTok Curator.');
+  }
+  return adminUrl;
 }
 
 function adminLoginUrl(adminUrl) {
-  try {
-    const parsed = new URL(adminUrl);
-    if ((parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost') && parsed.port === '4001') {
-      parsed.port = '5173';
-    }
-    parsed.pathname = '/';
-    parsed.search = '';
-    parsed.hash = '';
-    return parsed.toString().replace(/\/$/, '');
-  } catch {
-    return adminUrl;
+  const loginUrl = new URL(adminUrl);
+  if (LOCAL_ADMIN_URLS.has(adminUrl)) {
+    loginUrl.port = '5173';
   }
+  return loginUrl.origin;
 }
 
 async function readJson(response) {
