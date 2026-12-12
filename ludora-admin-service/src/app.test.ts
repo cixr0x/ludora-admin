@@ -1,6 +1,6 @@
 import { once } from 'node:events';
 import fs from 'node:fs';
-import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { createServer, request as httpRequest, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -3751,6 +3751,188 @@ describe('ludora admin service', () => {
 
     expect(response.status).toBe(200);
     expect(calls).toEqual([{ id: 42, options: { confirmationSource: 'automated' } }]);
+  });
+
+  it('retrieves the final candidate again after a 503 without repeating a successful automated match', async () => {
+    const row = { id: 42, is_boardgame: false, is_boardgame_confirmed: true };
+    let candidateReads = 0;
+    const database: Database = {
+      query: async () => {
+        if (++candidateReads === 1) {
+          throw Object.assign(new Error('database pool is busy'), { code: 'LUDORA_DB_BUSY' });
+        }
+        return { rows: [row] };
+      }
+    };
+    const confirmBoardgameAndMatch = vi.fn(async () => {});
+    const api = request(createApp({
+      database,
+      itemMatchingService: {
+        confirmBoardgameAndMatch,
+        generateMatchCandidates: async () => [],
+        listMatchCandidates: async () => []
+      }
+    }));
+    const confirm = () => api.post('/discovery/listings/42/confirm-boardgame')
+      .set('X-Ludora-Match-Request-Id', '8fc4f7d5-159c-4009-9170-02f47fdf6b39')
+      .send({ confirmation_source: 'automated' });
+
+    const unavailable = await confirm();
+    expect(unavailable.status).toBe(503);
+    expect(unavailable.body).toEqual({ error: { message: 'Database temporarily unavailable' } });
+
+    const retry = await confirm();
+    const afterSuccess = await confirm();
+    expect(retry.status).toBe(200);
+    expect(retry.body).toEqual({ data: row });
+    expect(afterSuccess.body).toEqual({ data: row });
+    expect(candidateReads).toBe(3);
+    expect(confirmBoardgameAndMatch).toHaveBeenCalledTimes(1);
+  });
+
+  it('shares an in-flight automated match after the original client disconnects', async () => {
+    const matchStarted = Promise.withResolvers<void>();
+    const finishMatch = Promise.withResolvers<void>();
+    const originalResponseClosed = Promise.withResolvers<void>();
+    const secondRequestReceived = Promise.withResolvers<void>();
+    const row = { id: 42, is_boardgame: true, is_boardgame_confirmed: true };
+    const candidateRead = vi.fn(async () => ({ rows: [row] }));
+    const database: Database = { query: candidateRead };
+    const confirmBoardgameAndMatch = vi.fn(async () => {
+      matchStarted.resolve();
+      await finishMatch.promise;
+    });
+    const app = createApp({
+      database,
+      itemMatchingService: {
+        confirmBoardgameAndMatch,
+        generateMatchCandidates: async () => [],
+        listMatchCandidates: async () => []
+      }
+    });
+    let requests = 0;
+    const server = createServer((incoming, response) => {
+      app(incoming, response);
+      if (++requests === 1) {
+        response.once('close', originalResponseClosed.resolve);
+      } else {
+        incoming.once('end', secondRequestReceived.resolve);
+      }
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const path = '/discovery/listings/42/confirm-boardgame';
+    const requestId = '8fc4f7d5-159c-4009-9170-02f47fdf6b39';
+    const payload = { confirmation_source: 'automated' };
+
+    try {
+      const first = httpRequest({
+        method: 'POST',
+        hostname: '127.0.0.1',
+        port: (server.address() as AddressInfo).port,
+        path,
+        headers: { 'Content-Type': 'application/json', 'X-Ludora-Match-Request-Id': requestId }
+      });
+      first.on('error', () => undefined);
+      first.end(JSON.stringify(payload));
+      await matchStarted.promise;
+      first.destroy();
+      await originalResponseClosed.promise;
+
+      const duplicate = request(server).post(path)
+        .set('X-Ludora-Match-Request-Id', requestId)
+        .send(payload).then((response) => response);
+      await secondRequestReceived.promise;
+      // Let JSON parsing dispatch the retry while the first match is pending.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      finishMatch.resolve();
+
+      const response = await duplicate;
+      expect(response.status).toBe(200);
+      expect(response.body).toEqual({ data: row });
+      expect(candidateRead).toHaveBeenCalledTimes(1);
+      expect(confirmBoardgameAndMatch).toHaveBeenCalledTimes(1);
+    } finally {
+      finishMatch.resolve();
+      server.close();
+    }
+  });
+
+  it('starts a fresh automated match after the previous match rejected', async () => {
+    const row = { id: 42, is_boardgame: true, is_boardgame_confirmed: true };
+    const database: Database = { query: async () => ({ rows: [row] }) };
+    const confirmBoardgameAndMatch = vi.fn(async () => {})
+      .mockRejectedValueOnce(Object.assign(new Error('database pool is busy'), { code: 'LUDORA_DB_BUSY' }));
+    const api = request(createApp({
+      database,
+      itemMatchingService: {
+        confirmBoardgameAndMatch,
+        generateMatchCandidates: async () => [],
+        listMatchCandidates: async () => []
+      }
+    }));
+    const confirm = () => api.post('/discovery/listings/42/confirm-boardgame')
+      .set('X-Ludora-Match-Request-Id', '8fc4f7d5-159c-4009-9170-02f47fdf6b39')
+      .send({ confirmation_source: 'automated' });
+
+    expect((await confirm()).status).toBe(503);
+    const retry = await confirm();
+    expect(retry.status).toBe(200);
+    expect(retry.body).toEqual({ data: row });
+    expect(confirmBoardgameAndMatch).toHaveBeenCalledTimes(2);
+  });
+
+  it('does independent matching for different candidates and different automated request IDs', async () => {
+    const database: Database = { query: async (_sql, params) => ({ rows: [{ id: params?.[0] }] }) };
+    const confirmBoardgameAndMatch = vi.fn(async () => {});
+    const api = request(createApp({
+      database,
+      itemMatchingService: {
+        confirmBoardgameAndMatch,
+        generateMatchCandidates: async () => [],
+        listMatchCandidates: async () => []
+      }
+    }));
+    const confirm = (candidateId: number, requestId: string) => api.post(`/discovery/listings/${candidateId}/confirm-boardgame`)
+      .set('X-Ludora-Match-Request-Id', requestId)
+      .send({ confirmation_source: 'automated' });
+    const requestId = '8fc4f7d5-159c-4009-9170-02f47fdf6b39';
+
+    expect((await confirm(42, requestId)).status).toBe(200);
+    expect((await confirm(43, requestId)).body).toEqual({ data: { id: 43 } });
+    expect((await confirm(42, 'be0d2411-d38c-4766-a93b-ce0b18043ead')).status).toBe(200);
+    expect(confirmBoardgameAndMatch.mock.calls).toEqual([
+      [42, { confirmationSource: 'automated' }],
+      [43, { confirmationSource: 'automated' }],
+      [42, { confirmationSource: 'automated' }]
+    ]);
+  });
+
+  it.each([
+    ['admin', '8fc4f7d5-159c-4009-9170-02f47fdf6b39'],
+    ['automated', undefined]
+  ])('keeps %s confirmation independent without an applicable automated request ID', async (source, requestId) => {
+    const database: Database = { query: async () => ({ rows: [{ id: 42 }] }) };
+    const confirmBoardgameAndMatch = vi.fn(async () => {});
+    const api = request(createApp({
+      database,
+      itemMatchingService: {
+        confirmBoardgameAndMatch,
+        generateMatchCandidates: async () => [],
+        listMatchCandidates: async () => []
+      }
+    }));
+    const confirm = () => {
+      const call = api.post('/discovery/listings/42/confirm-boardgame').send({ confirmation_source: source });
+      return requestId ? call.set('X-Ludora-Match-Request-Id', requestId) : call;
+    };
+
+    expect((await confirm()).status).toBe(200);
+    expect((await confirm()).status).toBe(200);
+    expect(confirmBoardgameAndMatch.mock.calls).toEqual([
+      [42, { confirmationSource: source }],
+      [42, { confirmationSource: source }]
+    ]);
   });
 
   it('passes trace logger context from internal matcher headers to boardgame matching', async () => {

@@ -23,6 +23,11 @@ import { parsePagination } from './pagination.js';
 import { storeSelect } from './stores.js';
 
 const bggCacheRequestTypesSql = `array[${BGG_CACHE_REQUEST_TYPES.map((type) => `'${type}'`).join(', ')}]`;
+const automatedMatchRequestIdPattern = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
+const MAX_PENDING_AUTOMATED_MATCHES = 1024;
+const MAX_COMPLETED_AUTOMATED_MATCHES = 4096;
+// Cover Discovery's four 180-second socket timeouts and retry delays.
+const COMPLETED_AUTOMATED_MATCH_TTL_MS = 15 * 60_000;
 
 function bggThingMetadataJoin(itemAlias: 'item_record' | 'updated_item'): string {
   return `
@@ -941,6 +946,7 @@ export function createDiscoveryRouter(
   catalogImageHasher?: CatalogImageHasher
 ): Router {
   const router = Router();
+  const runAutomatedMatch = createAutomatedMatchRunner();
 
   router.get('/stores', async (request, response, next) => {
     try {
@@ -2327,20 +2333,33 @@ export function createDiscoveryRouter(
 
   router.post('/discovery/listings/:id/confirm-boardgame', async (request, response, next) => {
     try {
-      if (!itemMatchingService?.confirmBoardgameAndMatch) {
+      const confirmBoardgameAndMatch = itemMatchingService?.confirmBoardgameAndMatch;
+      if (!confirmBoardgameAndMatch) {
         throw httpError(503, 'Item matching service is not configured');
       }
 
       const candidateId = integerPathParam(request.params.id);
+      const confirmationSource = parseConfirmationSource(request.body);
+      const requestId = confirmationSource === 'automated' ? request.get('X-Ludora-Match-Request-Id') : undefined;
+      if (requestId !== undefined && !automatedMatchRequestIdPattern.test(requestId)) {
+        throw httpError(400, 'X-Ludora-Match-Request-Id must be a UUID');
+      }
       const traceLogger = createTraceLoggerFromHeaders(request.headers, database);
+      const match = () => confirmBoardgameAndMatch.call(itemMatchingService, candidateId, {
+        confirmationSource,
+        ...(traceLogger ? { traceLogger } : {})
+      });
       try {
-        await itemMatchingService.confirmBoardgameAndMatch(candidateId, {
-          confirmationSource: parseConfirmationSource(request.body),
-          ...(traceLogger ? { traceLogger } : {})
-        });
+        if (requestId) {
+          await runAutomatedMatch(`${candidateId}:${requestId.toLowerCase()}`, match);
+        } else {
+          await match();
+        }
       } finally {
         await traceLogger?.flush?.();
       }
+
+      if (requestId && response.destroyed) return;
 
       const result = await database.query(
         `select ${itemCandidateSelect}
@@ -3381,6 +3400,36 @@ function parseConfirmationSource(body: unknown): 'admin' | 'automated' {
     return 'automated';
   }
   throw httpError(400, 'confirmation_source must be admin or automated');
+}
+
+function createAutomatedMatchRunner() {
+  const pending = new Map<string, Promise<void>>();
+  const completed = new Map<string, number>();
+
+  return async (key: string, match: () => Promise<void>): Promise<void> => {
+    const existing = pending.get(key);
+    if (existing) return existing;
+
+    const expiresAt = completed.get(key);
+    if (expiresAt !== undefined) {
+      if (expiresAt > Date.now()) return;
+      completed.delete(key);
+    }
+    if (pending.size >= MAX_PENDING_AUTOMATED_MATCHES) {
+      throw httpError(429, 'Too many automated item matches in progress');
+    }
+
+    // The match can succeed even when the following row read or response fails.
+    const operation = Promise.resolve().then(match).then(() => {
+      completed.set(key, Date.now() + COMPLETED_AUTOMATED_MATCH_TTL_MS);
+      if (completed.size > MAX_COMPLETED_AUTOMATED_MATCHES) {
+        const oldest = completed.keys().next();
+        if (!oldest.done) completed.delete(oldest.value);
+      }
+    }).finally(() => pending.delete(key));
+    pending.set(key, operation);
+    return operation;
+  };
 }
 
 function rowString(value: Record<string, unknown>, key: string): string {

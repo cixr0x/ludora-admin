@@ -1,3 +1,4 @@
+import io
 import json
 import os
 import sys
@@ -6,10 +7,12 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import Mock, patch
+from urllib.error import HTTPError
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from ludora.admin_matching import AdminItemMatcher
 from ludora.database import (
     ClaimedStoreItemUpdate,
     DiscoveryRepository,
@@ -19,6 +22,7 @@ from ludora.database import (
     connect_database,
 )
 from ludora.models import DiscoveryItemCandidateRecord, StoreRecord
+from ludora.product_crawler import prepare_discovery_candidate
 from batch_target_query_fixture import BatchTargetSelectConnection, batch_target_row
 from discovery_url_query_fixture import DiscoveryUrlSelectConnection
 
@@ -1772,6 +1776,81 @@ class DatabaseRepositoryTests(unittest.TestCase):
         self.assertIn("processing_error = %s", error_sql.casefold())
         self.assertEqual(error_params, ("BGG client is not configured", 58))
         self.assertEqual(connection.commits, 3)
+
+    def test_exhausted_match_only_writes_an_error_when_processing_has_not_advanced(self):
+        previous = datetime(2026, 12, 9, 12, 0, 0, 123456, tzinfo=timezone.utc)
+        linked = datetime(2026, 12, 9, 12, 0, 1, 654321, tzinfo=timezone.utc)
+        terminal_error = "Admin item matcher failed with 503: Database temporarily unavailable"
+        for scenario, prior_timestamp, current_timestamp in [
+            ("new row unchanged", None, None),
+            ("new row linked", None, linked),
+            ("prior failure unchanged", previous, previous),
+            ("prior failure superseded by a link", previous, linked),
+        ]:
+            with self.subTest(scenario=scenario):
+                prior_error = "Previous match failed" if prior_timestamp else ""
+                rows = [None, (42, "PENDING", None)] if prior_timestamp is None else [
+                    (42, "PENDING", None, "NONE", prior_timestamp, prior_error)
+                ]
+                if current_timestamp != prior_timestamp:
+                    # A read of the linked row can see classification before the full Admin match finishes.
+                    rows.append((True, True))
+                connection = FakeConnection(fetchone_rows=rows)
+                repository = DiscoveryRepository(connection)
+                record = replace(
+                    confirmed_store_item_record(), processed_at="2020-01-01T00:00:00Z",
+                    is_boardgame_confirmed=False,
+                )
+                trace_logger = Mock()
+                matcher = AdminItemMatcher(
+                    "http://admin.test", repository, retry_transient_failures=True, trace_logger=trace_logger
+                )
+                cursor_execute = connection.cursor_instance.execute
+                current_error = prior_error
+                stored_timestamp = prior_timestamp
+
+                def execute(sql, params):
+                    nonlocal current_error
+                    cursor_execute(sql, params)
+                    if "set processing_error = %s" in sql:
+                        stored_value = str(stored_timestamp) if stored_timestamp is not None else None
+                        applied = "processed_at is not distinct from" not in sql or params[2] == stored_value
+                        connection.cursor_instance.rowcount = int(applied)
+                        if applied:
+                            current_error = params[0]
+
+                def fail_final_read(*_args, **_kwargs):
+                    nonlocal stored_timestamp, current_error
+                    if current_timestamp != prior_timestamp:
+                        stored_timestamp = current_timestamp
+                        current_error = ""
+                    raise HTTPError(
+                        "http://admin.test/discovery/listings/42/confirm-boardgame", 503, "Service Unavailable", {},
+                        io.BytesIO(b'{"error":{"message":"Database temporarily unavailable"}}'),
+                    )
+
+                with patch.object(connection.cursor_instance, "execute", side_effect=execute), patch(
+                    "ludora.admin_matching.urlopen", side_effect=fail_final_read
+                ) as urlopen, patch("ludora.admin_matching.wait_for_discovery_delay"):
+                    with self.assertRaisesRegex(RuntimeError, f"^{terminal_error}$"):
+                        prepare_discovery_candidate(
+                            record, repository, item_classifier=lambda _: None, item_processor=matcher
+                        )
+
+                self.assertEqual(urlopen.call_count, 4)
+                self.assertEqual(current_error, terminal_error if current_timestamp == prior_timestamp else "")
+                self.assertEqual(len(connection.cursor_instance.executions), 4)
+                self.assertEqual(connection.commits, 2)
+                expected_timestamp = str(prior_timestamp) if prior_timestamp is not None else None
+                self.assertEqual(record.processed_at, expected_timestamp)
+                self.assertFalse(record.is_boardgame_confirmed)
+                sql, params = connection.cursor_instance.executions[-1]
+                self.assertIn("where id = %s and processed_at is not distinct from %s::timestamptz", " ".join(sql.split()))
+                self.assertEqual(params, (terminal_error, 42, expected_timestamp))
+                trace_logger.log.assert_called_with(
+                    "admin_matcher.request.failed", candidate_id=42, error=terminal_error,
+                    source_url=record.source_url, status_code=503,
+                )
 
     def test_lists_item_search_embedding_sources_with_taxonomy(self):
         connection = FakeConnection(
