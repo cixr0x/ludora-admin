@@ -6,7 +6,7 @@ This unpacked Chrome extension adds a small Ludora curation panel on TikTok page
 
 1. Sign in to [Ludora Admin](https://admin.ludora.bobbycrimson.com/) in Chrome. The extension reuses that Admin session.
 2. Open `chrome://extensions` and enable **Developer mode**.
-3. Click **Load unpacked** and select `chrome-extension/tiktok-curator` in the updated Ludora Admin checkout. If Chrome already points to that directory, click **Reload** on the **Ludora TikTok Curator** card. Allow access to `admin.ludora.bobbycrimson.com` if Chrome asks.
+3. Click **Load unpacked** and select `chrome-extension/tiktok-curator` in the updated Ludora Admin checkout. If Chrome already points to that directory, click **Reload** on the **Ludora TikTok Curator** card. Disable any older copy before loading the extension from a different checkout, since Chrome can otherwise show the older panel. Allow access to `admin.ludora.bobbycrimson.com` if Chrome asks.
 4. Open [TikTok](https://www.tiktok.com/) or reload any open TikTok tabs to load the updated panel.
 
 ## Curate tutorials

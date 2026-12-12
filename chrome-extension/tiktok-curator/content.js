@@ -38,13 +38,21 @@
   const saveVideoButton = root.querySelector('[data-action="save-video"]');
 
   root.querySelector('.ludora-tiktok-curator__close')?.addEventListener('click', () => root.remove());
-  loadNextButton?.addEventListener('click', () => loadNextItem());
-  skipItemButton?.addEventListener('click', () => skipCurrentItem());
-  openSearchButton?.addEventListener('click', () => openTikTokSearch());
-  saveVideoButton?.addEventListener('click', () => saveCurrentVideo());
+  onUserClick(loadNextButton, loadNextItem);
+  onUserClick(skipItemButton, skipCurrentItem);
+  onUserClick(openSearchButton, openTikTokSearch);
+  onUserClick(saveVideoButton, saveCurrentVideo);
 
   restoreState();
   render();
+
+  function onUserClick(button, action) {
+    button?.addEventListener('click', (event) => {
+      if (event.isTrusted) {
+        return action();
+      }
+    });
+  }
 
   async function restoreState() {
     try {
