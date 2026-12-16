@@ -64,19 +64,17 @@ OPENAI_EMBEDDING_MODEL=text-embedding-3-small
 
 New AI requests should be implemented in admin-service with this same flow. Discovery package code should call admin-service endpoints for new AI tasks instead of adding separate API-key handling. The AI BGG matcher first checks the local and BGG caches, then validates an AI-found BGG ID and caches the verified association before normal BGG import. More detail is in `docs/ai-api-flow.md`.
 
-### Local Cover Workflow
+### Cover images
 
-The item details page can start a local cover workflow from the item image itself or from a linked store item row, and the store item details page can start the same flow directly. The admin service downloads the selected source image, opens it in GIMP, and waits for either `<normalized-name>.en.webp` or `<normalized-name>.es.webp` in the work directory. The `.en.webp` file updates `items.image_url`; the `.es.webp` file updates `items.image_url_es`.
+Use [Flatten cover](docs/cover-flattening-workflow.md) from item details, store item details, or Store Item Review. AI detects the front cover corners. You can also select the four corners manually. Compare the result with the original, then save it as the default or Spanish image.
 
-Defaults:
+Flattening and external cover optimization share these storage defaults.
 
 ```text
-LUDORA_COVER_WORK_DIR=C:\Users\mcp13\OneDrive\Documentos\boardgame
 LUDORA_COVER_S3_BUCKET=ludora
 LUDORA_COVER_S3_PREFIX=boardgame
 LUDORA_COVER_S3_REGION=us-east-2
 LUDORA_COVER_PUBLIC_BASE_URL=https://ludora.s3.us-east-2.amazonaws.com
-LUDORA_COVER_GIMP_PATH=gimp-3.exe
 ```
 
 AWS credentials are read through the AWS SDK standard environment/profile chain.

@@ -5,7 +5,6 @@ import CancelIcon from '@mui/icons-material/Cancel';
 import CheckCircleIcon from '@mui/icons-material/CheckCircle';
 import ContentCopyIcon from '@mui/icons-material/ContentCopy';
 import DeleteIcon from '@mui/icons-material/Delete';
-import ImageSearchIcon from '@mui/icons-material/ImageSearch';
 import SaveIcon from '@mui/icons-material/Save';
 import {
   Alert,
@@ -38,7 +37,6 @@ import {
   adminApi,
   type AdminRecord,
   type CreateItemFromCandidateInput,
-  type LocalCoverWorkflow,
   type ManualAiBggMatchResult,
   type StoreItemListingStatus
 } from '../api/client';
@@ -806,8 +804,6 @@ export function ListingCandidatesPage({
   const [isDeleting, setIsDeleting] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [linkedItemRefreshToken, setLinkedItemRefreshToken] = useState(0);
-  const [localCoverWorkflow, setLocalCoverWorkflow] = useState<LocalCoverWorkflow | null>(null);
-  const [localCoverWorkflowError, setLocalCoverWorkflowError] = useState('');
   const [updatingBoardgameCandidateId, setUpdatingBoardgameCandidateId] = useState('');
   const [saveError, setSaveError] = useState('');
   const [saveMessage, setSaveMessage] = useState('');
@@ -821,7 +817,6 @@ export function ListingCandidatesPage({
   const [selectedCandidate, setSelectedCandidate] = useState<AdminRecord | null>(null);
   const [preparingCoverFlatteningCandidateId, setPreparingCoverFlatteningCandidateId] = useState('');
   const [sleepingReviewCandidateId, setSleepingReviewCandidateId] = useState('');
-  const [startingCoverWorkflowId, setStartingCoverWorkflowId] = useState('');
   const [startingTranslateAndApproveCandidateId, setStartingTranslateAndApproveCandidateId] = useState('');
   const [updatingListingStatusCandidateId, setUpdatingListingStatusCandidateId] = useState('');
   const [coverFlatteningRequest, setCoverFlatteningRequest] = useState<CoverFlatteningRequest | null>(null);
@@ -1010,8 +1005,6 @@ export function ListingCandidatesPage({
     }
     if (!selectedCandidateId) {
       setDetailState('ready');
-      setLocalCoverWorkflow(null);
-      setLocalCoverWorkflowError('');
       setSaveError('');
       setSaveMessage('');
       setSelectedCandidate(null);
@@ -1025,8 +1018,6 @@ export function ListingCandidatesPage({
     const review = { id: selectedCandidateId };
     activeReview.current = review;
     setDetailState('loading');
-    setLocalCoverWorkflow(null);
-    setLocalCoverWorkflowError('');
     setSaveError('');
     setSaveMessage('');
     setLinkedItemRefreshToken(0);
@@ -1350,8 +1341,6 @@ export function ListingCandidatesPage({
       setRows((currentRows) => currentRows.filter((row) => field(row, ['id'], '') !== candidateId));
       setSelectedCandidate(null);
       setDetailState('ready');
-      setLocalCoverWorkflow(null);
-      setLocalCoverWorkflowError('');
       setViewMode('table');
       setSaveMessage('Store item deleted.');
       onClearSelectedCandidateId?.();
@@ -1363,29 +1352,6 @@ export function ListingCandidatesPage({
     } finally {
       storeItemActionsInFlight.current -= 1;
       setIsDeleting(false);
-    }
-  }
-
-  async function handleStartLocalCoverWorkflow(candidate: AdminRecord) {
-    const candidateId = field(candidate, ['id'], '');
-    if (!candidateId || !startStoreItemAction()) {
-      return;
-    }
-
-    setStartingCoverWorkflowId(candidateId);
-    setLocalCoverWorkflow(null);
-    setLocalCoverWorkflowError('');
-    setSaveError('');
-    setSaveMessage('');
-
-    try {
-      const workflow = await adminApi.startLocalCoverWorkflow(candidateId);
-      setLocalCoverWorkflow(workflow);
-    } catch {
-      setLocalCoverWorkflowError('Cover workflow could not be started.');
-    } finally {
-      storeItemActionsInFlight.current -= 1;
-      setStartingCoverWorkflowId('');
     }
   }
 
@@ -1584,14 +1550,10 @@ export function ListingCandidatesPage({
           isDeleting={isDeleting}
           isSaving={isSaving}
           linkedItemRefreshToken={linkedItemRefreshToken}
-          localCoverWorkflow={localCoverWorkflow}
-          localCoverWorkflowError={localCoverWorkflowError}
           onBack={() => {
             activeReview.current = null;
             setSelectedCandidate(null);
             setDetailState('ready');
-            setLocalCoverWorkflow(null);
-            setLocalCoverWorkflowError('');
             setSaveError('');
             setSaveMessage('');
             setViewMode('table');
@@ -1609,11 +1571,9 @@ export function ListingCandidatesPage({
           onTranslateAndApprove={handleTranslateAndApprove}
           onCreateItem={handleCreateItemFromCandidate}
           onStartCoverFlattening={handleStartCoverFlattening}
-          onStartLocalCoverWorkflow={handleStartLocalCoverWorkflow}
           saveError={saveError}
           preparingCoverFlatteningCandidateId={preparingCoverFlatteningCandidateId}
           sleepingReviewCandidateId={sleepingReviewCandidateId}
-          startingCoverWorkflowId={startingCoverWorkflowId}
           startingTranslateAndApproveCandidateId={startingTranslateAndApproveCandidateId}
           updatingListingStatusCandidateId={updatingListingStatusCandidateId}
         />
@@ -1628,8 +1588,6 @@ export function ListingCandidatesPage({
           minWidth={isBatchModeEnabled ? 3466 : 3394}
           onRowDoubleClick={(row) => {
             setDetailState('ready');
-            setLocalCoverWorkflow(null);
-            setLocalCoverWorkflowError('');
             setSaveError('');
             setSaveMessage('');
             setSelectedCandidate(row);
@@ -1660,8 +1618,6 @@ function ItemCandidateForm({
   isDeleting,
   isSaving,
   linkedItemRefreshToken,
-  localCoverWorkflow,
-  localCoverWorkflowError,
   onBack,
   onCreateItemFromBggId,
   onCreateItem,
@@ -1675,11 +1631,9 @@ function ItemCandidateForm({
   onSleep,
   onTranslateAndApprove,
   onStartCoverFlattening,
-  onStartLocalCoverWorkflow,
   preparingCoverFlatteningCandidateId,
   saveError,
   sleepingReviewCandidateId,
-  startingCoverWorkflowId,
   startingTranslateAndApproveCandidateId,
   updatingListingStatusCandidateId
 }: {
@@ -1690,8 +1644,6 @@ function ItemCandidateForm({
   isDeleting: boolean;
   isSaving: boolean;
   linkedItemRefreshToken: number;
-  localCoverWorkflow: LocalCoverWorkflow | null;
-  localCoverWorkflowError: string;
   onBack: () => void;
   onCreateItemFromBggId: (bggId: string) => void;
   onCreateItem: (input?: CreateItemFromCandidateInput) => Promise<void>;
@@ -1705,11 +1657,9 @@ function ItemCandidateForm({
   onSleep?: (candidate: AdminRecord) => void;
   onTranslateAndApprove: (candidate: AdminRecord) => void;
   onStartCoverFlattening: (candidate: AdminRecord) => void | Promise<void>;
-  onStartLocalCoverWorkflow: (candidate: AdminRecord) => void;
   preparingCoverFlatteningCandidateId: string;
   saveError: string;
   sleepingReviewCandidateId: string;
-  startingCoverWorkflowId: string;
   startingTranslateAndApproveCandidateId: string;
   updatingListingStatusCandidateId: string;
 }) {
@@ -1771,10 +1721,6 @@ function ItemCandidateForm({
     !isSleepingReview &&
     (!candidateImplements || Boolean(candidateDialogBggId.trim())) &&
     (!candidateExtends || Boolean(candidateExtendsItemId.trim()));
-  const isStartingCoverWorkflow = Boolean(candidateIdValue && candidateIdValue === startingCoverWorkflowId);
-  const canStartCoverWorkflow = Boolean(
-    candidateIdValue && imageUrl && itemId && !isStartingCoverWorkflow && !isDeleting && !isSleepingReview
-  );
   const isPreparingCoverFlattening =
     Boolean(candidateIdValue) && candidateIdValue === preparingCoverFlatteningCandidateId;
   const canStartCoverFlattening = Boolean(
@@ -1872,21 +1818,6 @@ function ItemCandidateForm({
             />
           </Box>
           <Stack direction={{ sm: 'row', xs: 'column' }} spacing={1} sx={{ width: { sm: 'auto', xs: '100%' } }}>
-            <Tooltip title={canStartCoverWorkflow ? 'Start cover workflow' : 'Requires a linked item and image'}>
-              <span>
-                <Button
-                  aria-label={`Start cover workflow for ${title}`}
-                  disabled={!canStartCoverWorkflow}
-                  startIcon={isStartingCoverWorkflow ? <CircularProgress size={18} /> : <ImageSearchIcon />}
-                  sx={{ width: { sm: 'auto', xs: '100%' } }}
-                  type="button"
-                  variant="outlined"
-                  onClick={() => onStartLocalCoverWorkflow(candidate)}
-                >
-                  {isStartingCoverWorkflow ? 'Starting...' : 'Start cover workflow'}
-                </Button>
-              </span>
-            </Tooltip>
             <Tooltip title={canStartCoverFlattening ? 'Flatten cover' : 'Requires a linked item and available cover image'}>
               <span>
                 <Button
@@ -1994,7 +1925,7 @@ function ItemCandidateForm({
                         !candidateIdValue ||
                         isReviewActionInFlight ||
                         isWritingStoreItem ||
-                        Boolean(preparingCoverFlatteningCandidateId || startingCoverWorkflowId)
+                        Boolean(preparingCoverFlatteningCandidateId)
                       }
                       loading={Boolean(candidateIdValue) && candidateIdValue === sleepingReviewCandidateId}
                       sx={{ width: { md: 'auto', xs: '100%' } }}
@@ -2044,24 +1975,6 @@ function ItemCandidateForm({
         </Stack>
 
         {saveError ? <Alert severity="error">{saveError}</Alert> : null}
-        {localCoverWorkflowError ? <Alert severity="error">{localCoverWorkflowError}</Alert> : null}
-        {localCoverWorkflow ? (
-          <Alert severity="success">
-            <Stack spacing={0.5}>
-              <Typography variant="body2">Cover workflow started for {localCoverWorkflow.filename}.</Typography>
-              <Typography color="text.secondary" variant="caption">
-                Save the edited cover to one of:
-              </Typography>
-              {(localCoverWorkflow.expected_paths?.length ? localCoverWorkflow.expected_paths : [localCoverWorkflow.expected_path]).map(
-                (expectedPath) => (
-                  <Typography component="code" key={expectedPath} sx={{ fontFamily: 'monospace', overflowWrap: 'anywhere' }} variant="body2">
-                    {expectedPath}
-                  </Typography>
-                )
-              )}
-            </Stack>
-          </Alert>
-        ) : null}
 
         {detailMode === 'review' ? <AutoListEvaluationPanel candidate={candidate} item={linkedItemPreview} /> : null}
 

@@ -2,7 +2,6 @@ import ArrowBackIcon from '@mui/icons-material/ArrowBack';
 import AddIcon from '@mui/icons-material/Add';
 import AutoFixHighIcon from '@mui/icons-material/AutoFixHigh';
 import DeleteIcon from '@mui/icons-material/Delete';
-import ImageSearchIcon from '@mui/icons-material/ImageSearch';
 import SaveIcon from '@mui/icons-material/Save';
 import {
   Alert,
@@ -30,7 +29,6 @@ import {
   type AdminRecord,
   type ItemRelationshipInput,
   type ItemTaxonomy,
-  type LocalCoverWorkflow,
   type PagedRows,
   type TableQuery,
   type UnlinkItemStoreItemsResult
@@ -668,14 +666,11 @@ export function ItemsPage({
   const [isImportingBggItem, setIsImportingBggItem] = useState(false);
   const [bggImportId, setBggImportId] = useState('');
   const [bggImportError, setBggImportError] = useState('');
-  const [localCoverWorkflow, setLocalCoverWorkflow] = useState<LocalCoverWorkflow | null>(null);
-  const [localCoverWorkflowError, setLocalCoverWorkflowError] = useState('');
   const [relationshipError, setRelationshipError] = useState('');
   const [isDeleting, setIsDeleting] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [saveError, setSaveError] = useState('');
   const [saveMessage, setSaveMessage] = useState('');
-  const [startingItemCoverWorkflowId, setStartingItemCoverWorkflowId] = useState('');
   const [coverFlatteningRequest, setCoverFlatteningRequest] = useState<CoverFlatteningRequest | null>(null);
   const table = useServerTableState('canonical_name');
   const { hasMore, isLoadingMore, loadMore, rows, setRows, state, totalRows } = useInfiniteServerRows(
@@ -693,12 +688,9 @@ export function ItemsPage({
     setRelatedState(activeItemId ? 'loading' : 'ready');
     setRelationshipError('');
     setDeletingRelationshipId('');
-    setLocalCoverWorkflow(null);
-    setLocalCoverWorkflowError('');
     setIsDeleting(false);
     setSaveError('');
     setSaveMessage('');
-    setStartingItemCoverWorkflowId('');
     setViewMode(activeItemId ? 'form' : 'table');
     if (!activeItemId) {
       return;
@@ -758,11 +750,8 @@ export function ItemsPage({
     setRelatedState('ready');
     setRelationshipError('');
     setDeletingRelationshipId('');
-    setLocalCoverWorkflow(null);
-    setLocalCoverWorkflowError('');
     setSaveError('');
     setSaveMessage('');
-    setStartingItemCoverWorkflowId('');
     setViewMode('table');
     onClearSelectedItemId?.();
   }
@@ -836,7 +825,6 @@ export function ItemsPage({
     setLinkedStoreItems([]);
     setRelationshipError('');
     setDeletingRelationshipId('');
-    setStartingItemCoverWorkflowId('');
     setRelatedState('loading');
 
     try {
@@ -910,27 +898,6 @@ export function ItemsPage({
       setRelationshipError('Relationship could not be deleted.');
     } finally {
       setDeletingRelationshipId('');
-    }
-  }
-
-  async function handleStartItemLocalCoverWorkflow(item: AdminRecord) {
-    const itemId = field(item, ['id'], '');
-    if (!itemId) {
-      return;
-    }
-
-    setStartingItemCoverWorkflowId(itemId);
-    setLocalCoverWorkflow(null);
-    setLocalCoverWorkflowError('');
-    setSaveMessage('');
-
-    try {
-      const workflow = await adminApi.startItemLocalCoverWorkflow(itemId);
-      setLocalCoverWorkflow(workflow);
-    } catch {
-      setLocalCoverWorkflowError('Cover workflow could not be started.');
-    } finally {
-      setStartingItemCoverWorkflowId('');
     }
   }
 
@@ -1167,8 +1134,6 @@ export function ItemsPage({
           itemRelationships={itemRelationships}
           itemTaxonomy={itemTaxonomy}
           linkedStoreItems={linkedStoreItems}
-          localCoverWorkflow={localCoverWorkflow}
-          localCoverWorkflowError={localCoverWorkflowError}
           onBack={handleBackToItems}
           onCreateRelationship={handleCreateRelationship}
           onDelete={handleDeleteItem}
@@ -1176,13 +1141,11 @@ export function ItemsPage({
           onGenerateSpanishDescription={handleGenerateSpanishDescription}
           onSave={handleSaveItem}
           onStartItemCoverFlattening={handleStartItemCoverFlattening}
-          onStartItemLocalCoverWorkflow={handleStartItemLocalCoverWorkflow}
           onUnlinkStoreItem={handleUnlinkStoreItem}
           onUnlinkStoreItems={handleUnlinkStoreItems}
           relatedState={relatedState}
           relationshipError={relationshipError}
           saveError={saveError}
-          startingItemCoverWorkflowId={startingItemCoverWorkflowId}
         />
       ) : null}
 
@@ -1222,8 +1185,6 @@ function ItemForm({
   itemRelationships,
   itemTaxonomy,
   linkedStoreItems,
-  localCoverWorkflow,
-  localCoverWorkflowError,
   onBack,
   onCreateRelationship,
   onDelete,
@@ -1231,13 +1192,11 @@ function ItemForm({
   onGenerateSpanishDescription,
   onSave,
   onStartItemCoverFlattening,
-  onStartItemLocalCoverWorkflow,
   onUnlinkStoreItem,
   onUnlinkStoreItems,
   relatedState,
   relationshipError,
-  saveError,
-  startingItemCoverWorkflowId
+  saveError
 }: {
   detailVariant: ItemDetailVariant;
   deletingRelationshipId: string;
@@ -1249,8 +1208,6 @@ function ItemForm({
   itemRelationships: AdminRecord[];
   itemTaxonomy: ItemTaxonomy;
   linkedStoreItems: AdminRecord[];
-  localCoverWorkflow: LocalCoverWorkflow | null;
-  localCoverWorkflowError: string;
   onBack: () => void;
   onCreateRelationship: (input: ItemRelationshipInput) => Promise<boolean>;
   onDelete: () => Promise<boolean>;
@@ -1258,13 +1215,11 @@ function ItemForm({
   onGenerateSpanishDescription: (input: AdminRecord) => void;
   onSave: (input: AdminRecord) => void;
   onStartItemCoverFlattening: (item: AdminRecord) => void;
-  onStartItemLocalCoverWorkflow: (item: AdminRecord) => void;
   onUnlinkStoreItem: (itemId: string, storeItemId: string) => Promise<void>;
   onUnlinkStoreItems: (itemId: string) => Promise<UnlinkItemStoreItemsResult>;
   relatedState: LoadState;
   relationshipError: string;
   saveError: string;
-  startingItemCoverWorkflowId: string;
 }) {
   const title = field(item, ['canonical_name'], 'Item');
   const itemId = field(item, ['id'], '');
@@ -1284,8 +1239,6 @@ function ItemForm({
   const [isDeleteDialogOpen, setIsDeleteDialogOpen] = useState(false);
   const hasSourceDescriptions = Boolean(textValue(item, 'description') || firstLinkedStoreDescription(linkedStoreItems));
   const canGenerateDescription = hasSourceDescriptions && !isDeleting && !isGeneratingDescription && !isSaving;
-  const isStartingItemCoverWorkflow = Boolean(itemId && itemId === startingItemCoverWorkflowId);
-  const canStartItemCoverWorkflow = Boolean(itemId && imageUrl && !isDeleting && !isStartingItemCoverWorkflow);
   const canFlattenItemCover = Boolean(itemId && !isDeleting && (imageUrl || imageUrlEs));
 
   function handleSubmit(event: FormEvent<HTMLFormElement>) {
@@ -1347,38 +1300,21 @@ function ItemForm({
             </Box>
             <Stack direction={{ sm: 'row', xs: 'column' }} spacing={1} sx={{ width: { sm: 'auto', xs: '100%' } }}>
               {detailVariant === 'standard' ? (
-                <>
-                  <Tooltip title={canStartItemCoverWorkflow ? 'Start cover workflow from item image' : 'Requires an item image'}>
-                    <Box component="span" sx={{ display: 'block', width: { sm: 'auto', xs: '100%' } }}>
-                      <Button
-                        aria-label={`Start cover workflow from item image for ${title}`}
-                        disabled={!canStartItemCoverWorkflow}
-                        startIcon={isStartingItemCoverWorkflow ? <CircularProgress size={18} /> : <ImageSearchIcon />}
-                        sx={{ width: { sm: 'auto', xs: '100%' } }}
-                        type="button"
-                        variant="outlined"
-                        onClick={() => onStartItemLocalCoverWorkflow(item)}
-                      >
-                        {isStartingItemCoverWorkflow ? 'Starting...' : 'Start cover workflow'}
-                      </Button>
-                    </Box>
-                  </Tooltip>
-                  <Tooltip title={canFlattenItemCover ? 'Flatten an item cover image' : 'Requires an item image'}>
-                    <Box component="span" sx={{ display: 'block', width: { sm: 'auto', xs: '100%' } }}>
-                      <Button
-                        aria-label={`Flatten cover for ${title}`}
-                        disabled={!canFlattenItemCover}
-                        startIcon={<AutoFixHighIcon />}
-                        sx={{ width: { sm: 'auto', xs: '100%' } }}
-                        type="button"
-                        variant="outlined"
-                        onClick={() => onStartItemCoverFlattening(item)}
-                      >
-                        Flatten cover
-                      </Button>
-                    </Box>
-                  </Tooltip>
-                </>
+                <Tooltip title={canFlattenItemCover ? 'Flatten an item cover image' : 'Requires an item image'}>
+                  <Box component="span" sx={{ display: 'block', width: { sm: 'auto', xs: '100%' } }}>
+                    <Button
+                      aria-label={`Flatten cover for ${title}`}
+                      disabled={!canFlattenItemCover}
+                      startIcon={<AutoFixHighIcon />}
+                      sx={{ width: { sm: 'auto', xs: '100%' } }}
+                      type="button"
+                      variant="outlined"
+                      onClick={() => onStartItemCoverFlattening(item)}
+                    >
+                      Flatten cover
+                    </Button>
+                  </Box>
+                </Tooltip>
               ) : null}
               <Button disabled={isDeleting || isSaving} startIcon={<SaveIcon />} type="submit" variant="contained">
                 {isSaving ? 'Saving...' : 'Save Item'}
@@ -1404,22 +1340,6 @@ function ItemForm({
           </Stack>
 
           {saveError ? <Alert severity="error">{saveError}</Alert> : null}
-          {localCoverWorkflowError ? <Alert severity="error">{localCoverWorkflowError}</Alert> : null}
-          {localCoverWorkflow ? (
-            <Alert severity="success">
-              <Stack spacing={0.5}>
-                <Typography variant="body2">Cover workflow started for {localCoverWorkflow.filename}.</Typography>
-                <Typography variant="body2">Save the edited cover to one of:</Typography>
-                {(localCoverWorkflow.expected_paths?.length ? localCoverWorkflow.expected_paths : [localCoverWorkflow.expected_path]).map(
-                  (expectedPath) => (
-                    <Typography component="code" key={expectedPath} sx={{ fontFamily: 'monospace', overflowWrap: 'anywhere' }} variant="body2">
-                      {expectedPath}
-                    </Typography>
-                  )
-                )}
-              </Stack>
-            </Alert>
-          ) : null}
 
           <Stack alignItems={{ md: 'flex-start', xs: 'stretch' }} direction={{ md: 'row', xs: 'column' }} spacing={2}>
             {imageUrl || imageUrlEs ? (

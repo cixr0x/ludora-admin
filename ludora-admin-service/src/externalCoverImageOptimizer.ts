@@ -4,7 +4,7 @@ import sharp from 'sharp';
 
 import type { Database } from './db.js';
 import { prepareCatalogImageHash, type CatalogImageHasher } from './catalogImageHash.js';
-import { normalizeCoverFilename, type LocalCoverWorkflowConfig } from './localCoverWorkflow.js';
+import { keyFor, normalizeCoverFilename, publicUrlFor, type CoverItemNames, type CoverStorageConfig } from './coverStorage.js';
 
 export type CoverImageField = 'image_url' | 'image_url_es';
 
@@ -27,7 +27,7 @@ export type CoverImageOptimizeOptions = {
 
 export type ExternalCoverImageOptimizerDependencies = {
   catalogImageHasher?: CatalogImageHasher;
-  config: LocalCoverWorkflowConfig;
+  config: CoverStorageConfig;
   downloadImage(url: string): Promise<Buffer>;
   inspectImage(url: string): Promise<RemoteImageInspection>;
   optimizeImage(image: Buffer, options: CoverImageOptimizeOptions): Promise<Buffer>;
@@ -88,14 +88,10 @@ export type ExternalCoverImageOptimizerResult = {
   };
 };
 
-type ItemCoverImageRow = {
-  canonical_name?: string | null;
-  canonical_name_es?: string | null;
+type ItemCoverImageRow = CoverItemNames & {
   id: number | string;
   image_url?: string | null;
   image_url_es?: string | null;
-  normalized_name?: string | null;
-  normalized_name_es?: string | null;
 };
 
 type CoverImageCandidate = {
@@ -271,7 +267,7 @@ export async function optimizeExternalCoverImages(
 }
 
 export function createNodeExternalCoverImageOptimizerDependencies(
-  config: LocalCoverWorkflowConfig
+  config: CoverStorageConfig
 ): ExternalCoverImageOptimizerDependencies {
   const s3Client = new S3Client({ region: config.s3Region });
   return {
@@ -426,10 +422,6 @@ async function optimizeImageToWebp(image: Buffer, options: CoverImageOptimizeOpt
   throw new Error(`Image could not be reduced below ${options.maxBytes} bytes`);
 }
 
-function publicUrlFor(baseUrl: string, key: string): string {
-  return `${baseUrl.replace(/\/+$/, '')}/${key.split('/').map(encodeURIComponent).join('/')}`;
-}
-
 function filenameFromPath(path: string): string {
   return path.split('/').filter(Boolean).pop() ?? path;
 }
@@ -442,11 +434,6 @@ function filenameFromUrl(url: string): string {
   } catch {
     return 'external-image';
   }
-}
-
-function keyFor(prefix: string, filename: string): string {
-  const cleanPrefix = prefix.trim().replace(/^\/+|\/+$/g, '');
-  return cleanPrefix ? `${cleanPrefix}/${filename}` : filename;
 }
 
 function userAgentHeaders(): Record<string, string> {

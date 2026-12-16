@@ -952,7 +952,7 @@ describe('ListingCandidatesPage', () => {
     );
   });
 
-  it('starts a local cover workflow from the store item form', async () => {
+  it('offers Flatten cover as the store item cover action', async () => {
     const user = userEvent.setup();
     const originalCandidate = {
       availability: 'available',
@@ -966,26 +966,10 @@ describe('ListingCandidatesPage', () => {
       store_id: 42,
       title: 'Kitchen Rush'
     };
-    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = String(input);
       if (pathOf(url) === '/discovery/listings' && !init?.method) {
         return jsonResponse([originalCandidate], 200, { page: 0, page_size: 100, total: 1 });
-      }
-      if (pathOf(url) === '/admin/local-cover-workflows' && init?.method === 'POST') {
-        return jsonResponse({
-          expected_path: 'C:\\Users\\mcp13\\OneDrive\\Documentos\\boardgame\\kitchenrush.es.webp',
-          expected_paths: [
-            'C:\\Users\\mcp13\\OneDrive\\Documentos\\boardgame\\kitchenrush.en.webp',
-            'C:\\Users\\mcp13\\OneDrive\\Documentos\\boardgame\\kitchenrush.es.webp'
-          ],
-          filename: 'kitchenrush.es.webp',
-          item_id: 77,
-          public_url: 'https://ludora.s3.us-east-2.amazonaws.com/boardgame/kitchenrush.es.webp',
-          source_path: 'C:\\Users\\mcp13\\OneDrive\\Documentos\\boardgame\\kitchenrush.source.jpg',
-          status: 'waiting_for_edit',
-          target_field: null,
-          store_item_id: 3365
-        });
       }
       throw new Error(`Unexpected request: ${url}`);
     });
@@ -995,22 +979,7 @@ describe('ListingCandidatesPage', () => {
     const titleCells = await screen.findAllByText('Kitchen Rush');
     await user.dblClick(titleCells[0]);
     expect(screen.getByRole('button', { name: 'Flatten cover for Kitchen Rush' })).toBeEnabled();
-    await user.click(screen.getByRole('button', { name: 'Start cover workflow for Kitchen Rush' }));
-
-    await waitFor(() =>
-      expect(
-        fetchMock.mock.calls.some(
-          ([url, init]) => pathOf(String(url)) === '/admin/local-cover-workflows' && init?.method === 'POST'
-        )
-      ).toBe(true)
-    );
-    const workflowCall = fetchMock.mock.calls.find(
-      ([url, init]) => pathOf(String(url)) === '/admin/local-cover-workflows' && init?.method === 'POST'
-    );
-    expect(JSON.parse(String(workflowCall?.[1]?.body))).toEqual({ store_item_id: '3365' });
-    expect(await screen.findByText('Cover workflow started for kitchenrush.es.webp.')).toBeInTheDocument();
-    expect(screen.getByText('C:\\Users\\mcp13\\OneDrive\\Documentos\\boardgame\\kitchenrush.en.webp')).toBeInTheDocument();
-    expect(screen.getByText('C:\\Users\\mcp13\\OneDrive\\Documentos\\boardgame\\kitchenrush.es.webp')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Start cover workflow/ })).not.toBeInTheDocument();
   });
 
   it('edits and saves store items from the form view', async () => {
