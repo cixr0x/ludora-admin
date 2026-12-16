@@ -1,6 +1,6 @@
 # Automatic Cover Flattening Workflow
 
-The admin application's **Flatten cover** dialog starts AI corner detection as soon as a source is chosen. With one source, clicking **Flatten cover** starts detection immediately. Manual corner selection and the separate manual/GIMP cover workflow remain available.
+The admin application's **Flatten cover** dialog starts AI corner detection as soon as a source is chosen. With one source, clicking **Flatten cover** starts detection immediately. You can also select the four corners manually in the dialog.
 
 ## Entry points
 

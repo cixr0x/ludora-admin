@@ -248,8 +248,7 @@ function fakeDependencies(
       publicBaseUrl: 'https://ludora.s3.us-east-2.amazonaws.com',
       s3Bucket: 'ludora',
       s3Prefix: 'boardgame',
-      s3Region: 'us-east-2',
-      workDir: 'C:\\Users\\mcp13\\OneDrive\\Documentos\\boardgame'
+      s3Region: 'us-east-2'
     },
     downloadImage: async (url) => {
       const inspection = inspectionByUrl(url);

@@ -167,7 +167,7 @@ it('produces a content-addressed managed WebP and rejects SVG or private image t
   const uploadImage = vi.fn();
   const optimizeImage = vi.fn((input: Buffer) => sharp(input).webp().toBuffer());
   const cover = createWebsiteCoverService({
-    config: { s3Prefix: 'covers/', publicBaseUrl: 'https://covers.example/', s3Bucket: 'test', s3Region: 'us-east-2', workDir: '' },
+    config: { s3Prefix: 'covers/', publicBaseUrl: 'https://covers.example/', s3Bucket: 'test', s3Region: 'us-east-2' },
     optimizeImage, uploadImage
   }, undefined, download);
   await expect(cover.preview('https://publisher.example/unsafe.svg')).rejects.toThrow('could not be verified');

@@ -33,7 +33,6 @@ import {
 } from './imageSimilarity/imageSimilarityService.js';
 import { createLocalDiscoveryOperationsClient } from './localDiscoveryOperationsClient.js';
 import { createDiscoveryBrowserFailureRecorder } from './discoveryBrowserFailure.js';
-import { createLocalCoverWorkflowManager, createNodeLocalCoverWorkflowDependencies } from './localCoverWorkflow.js';
 import { createOpenAiProductDetailsExtractionClient } from './productDetailsExtraction/openAiProductDetailsExtractionClient.js';
 import {
   createProductDetailsEnrichmentService,
@@ -92,7 +91,7 @@ const storeProfileDetectionService = createStoreProfileDetectionService({
   aiClient: storeProfileAiClient,
   model: config.codexAiModel
 });
-const externalCoverImageOptimizerDependencies = createNodeExternalCoverImageOptimizerDependencies(config.localCoverWorkflow);
+const externalCoverImageOptimizerDependencies = createNodeExternalCoverImageOptimizerDependencies(config.coverStorage);
 const catalogImageHasher = createNodeCatalogImageHasher({
   downloadImage: externalCoverImageOptimizerDependencies.downloadImage,
   packageDir: config.discoveryRunner.packageDir,
@@ -160,10 +159,6 @@ const runtimeManagerLifecycle = createRuntimeManagerLifecycle({
   operationsClient,
   storeItemUpdateScheduleManager
 });
-const localCoverWorkflowManager = createLocalCoverWorkflowManager(
-  database,
-  { ...createNodeLocalCoverWorkflowDependencies(config.localCoverWorkflow), catalogImageHasher }
-);
 const imageSimilarityService = createImageSimilarityService(
   { ...createNodeImageSimilarityDependencies({
     downloadImage: externalCoverImageOptimizerDependencies.downloadImage,
@@ -211,7 +206,7 @@ const itemMatchingService = createItemMatchingService(database, {
 const coverFlatteningWorkflowManager = createCoverFlatteningWorkflowManager(
   database,
   { ...createNodeCoverFlatteningWorkflowDependencies({
-    config: { ...config.localCoverWorkflow, workDir: config.coverFlatteningWorkDir },
+    config: { ...config.coverStorage, workDir: config.coverFlatteningWorkDir },
     detectAiCorners: createCodexCoverCornersClient(codexOptions),
     packageDir: config.discoveryRunner.packageDir,
     pythonExecutable: config.discoveryRunner.pythonExecutable
@@ -233,7 +228,6 @@ const app = createApp({
   },
   itemMatchingService,
   imageSimilarityService,
-  localCoverWorkflowManager,
   operationsClient,
   productDetailsEnrichmentService,
   storeProfileDetectionService,

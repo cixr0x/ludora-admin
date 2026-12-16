@@ -12,7 +12,7 @@ import {
   type CoverImageField,
   type CoverImageOptimizationUpload
 } from './externalCoverImageOptimizer.js';
-import { normalizeCoverFilename, type LocalCoverWorkflowConfig } from './localCoverWorkflow.js';
+import { keyFor, normalizeCoverFilename, publicUrlFor, type CoverItemNames, type CoverStorageConfig } from './coverStorage.js';
 
 const execFileAsync = promisify(execFile);
 const MAX_OUTPUT_BYTES = 100 * 1024;
@@ -78,12 +78,7 @@ type ManagedCoverFlatteningWorkflow = Omit<CoverFlatteningWorkflow, 'candidates'
 
 type StartCoverFlatteningOptions = { skipAutomatic?: boolean };
 
-type CoverItemNames = {
-  canonical_name?: string | null;
-  canonical_name_es?: string | null;
-  normalized_name?: string | null;
-  normalized_name_es?: string | null;
-};
+type CoverFlatteningConfig = CoverStorageConfig & { workDir: string };
 
 type StoreItemSourceRow = CoverItemNames & {
   item_id?: number | string | null;
@@ -121,7 +116,7 @@ type FlatteningMetadata = {
 
 export type CoverFlatteningWorkflowDependencies = {
   catalogImageHasher?: CatalogImageHasher;
-  config: LocalCoverWorkflowConfig;
+  config: CoverFlatteningConfig;
   cropImage(
     image: Buffer,
     dimensions: { height: number; left: number; top: number; width: number }
@@ -534,7 +529,7 @@ export function createNodeCoverFlatteningWorkflowDependencies({
   packageDir,
   pythonExecutable
 }: {
-  config: LocalCoverWorkflowConfig;
+  config: CoverFlatteningConfig;
   detectAiCorners: CoverFlatteningWorkflowDependencies['detectAiCorners'];
   packageDir: string;
   pythonExecutable: string;
@@ -801,15 +796,6 @@ function imageExtensionFromUrl(imageUrl: string): string {
   } catch {
     return '.jpg';
   }
-}
-
-function keyFor(prefix: string, filename: string): string {
-  const cleanPrefix = prefix.trim().replace(/^\/+|\/+$/g, '');
-  return cleanPrefix ? `${cleanPrefix}/${filename}` : filename;
-}
-
-function publicUrlFor(baseUrl: string, key: string): string {
-  return `${baseUrl.replace(/\/+$/, '')}/${key.split('/').map(encodeURIComponent).join('/')}`;
 }
 
 function text(value: unknown): string {

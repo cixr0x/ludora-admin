@@ -1,13 +1,9 @@
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import os from 'node:os';
-import path from 'node:path';
 import request from 'supertest';
 import { describe, expect, it, vi } from 'vitest';
 import { createApp } from './app.js';
 import { createBggItemImporter } from './bgg/bggItemImporter.js';
 import type { BggThingDetails } from './bgg/bggParser.js';
 import type { Database } from './db.js';
-import { createLocalCoverWorkflowManager } from './localCoverWorkflow.js';
 
 const HASH = 'abcd'.repeat(16);
 const hasher = { hashBytes: async () => HASH, hashUrl: async () => HASH };
@@ -77,34 +73,6 @@ describe('catalog image writers', () => {
     expect(sqlText(write.sql)).toContain(`${field === 'image_url' ? 'image_phash' : 'image_phash_es'} = $3`);
     expect(sqlText(write.sql)).toContain('source.image_url is not distinct from $2');
     expect(write.params).toEqual([42, 'https://store.test/cover', HASH, 77]);
-  });
-
-  it('binds edited local cover bytes to an immutable content key and the same hash', async () => {
-    const root = await mkdtemp(path.join(os.tmpdir(), 'ludora-hash-writer-'));
-    try {
-      const edited = path.join(root, 'game.es.webp');
-      await writeFile(edited, 'edited bytes');
-      const queries: Array<{ sql: string; params?: unknown[] }> = [];
-      let uploaded: Buffer | undefined;
-      const database: Database = { query: async (sql, params) => {
-        queries.push({ sql, params });
-        return { rows: sql.includes('update items') ? [{ id: 77 }] : [{ item_id: 77, normalized_name: 'game', source_image_url: 'https://store.test/cover' }] };
-      } };
-      const manager = createLocalCoverWorkflowManager(database, {
-        config: { workDir: root, s3Prefix: 'covers', publicBaseUrl: 'https://cdn.test' },
-        downloadFile: async () => {}, openEditor: async () => {}, waitForFile: async () => edited,
-        readImageFile: readFile,
-        catalogImageHasher: { ...hasher, hashBytes: async (image) => { expect(image.toString()).toBe('edited bytes'); return HASH; } },
-        uploadFile: async (_filename, _upload, image) => { uploaded = image; await writeFile(edited, 'later edit'); }
-      });
-      await manager.start(42); await manager.waitForIdle();
-      const write = queries.find((query) => query.sql.includes('update items'))!;
-      expect(write.params?.[0]).toMatch(/^https:\/\/cdn.test\/covers\/game\.es\.[a-f0-9]{12}\.webp$/);
-      expect(write.params).toEqual([manager.getCurrent()?.public_url, 77, HASH]);
-      expect(sqlText(write.sql)).toContain('image_phash_es = $3');
-      expect(uploaded?.toString()).toBe('edited bytes');
-      expect(manager.getCurrent()?.status).toBe('completed');
-    } finally { await rm(root, { recursive: true, force: true }); }
   });
 
   it.each([false, true])('synchronizes Node BGG image/hash on upsert (existing=%s)', async (existing) => {

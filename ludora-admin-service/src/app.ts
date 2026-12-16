@@ -23,7 +23,6 @@ import { createDiscoveryRouter } from './routes/discovery.js';
 import { createFeedbackRouter } from './routes/feedback.js';
 import { createHealthRouter } from './routes/health.js';
 import { createImageSimilarityRouter } from './routes/imageSimilarity.js';
-import { createLocalCoverWorkflowRouter } from './routes/localCoverWorkflow.js';
 import {
   createOperationsRouter,
   type ExternalCoverImageOptimizerRunner
@@ -35,7 +34,6 @@ import { createTranslationRouter } from './routes/translation.js';
 import { createPublicWebBotAuthRouter, createWebBotAuthSigningRouter } from './routes/webBotAuth.js';
 import { createStoreItemTranslateAndApproveWorkflow } from './storeItemReview/storeItemTranslateAndApproveWorkflow.js';
 import type { TranslationService } from './translation/translationService.js';
-import type { LocalCoverWorkflowManager } from './localCoverWorkflow.js';
 import type { ProductDetailsEnrichmentService } from './productDetailsExtraction/productDetailsExtractionService.js';
 import type { StoreProfileDetectionService } from './storeProfileDetection/storeProfileDetectionService.js';
 import type { StoreItemUpdateScheduleManager } from './storeItemUpdateScheduleManager.js';
@@ -63,7 +61,6 @@ type CreateAppOptions = {
   externalCoverImageOptimizer?: ExternalCoverImageOptimizerRunner;
   itemMatchingService?: ItemMatchingService;
   imageSimilarityService?: ImageSimilarityService;
-  localCoverWorkflowManager?: LocalCoverWorkflowManager;
   operationsClient?: DiscoveryOperationsClient;
   productDetailsEnrichmentService?: ProductDetailsEnrichmentService;
   storeProfileDetectionService?: StoreProfileDetectionService;
@@ -90,7 +87,6 @@ export function createApp({
   externalCoverImageOptimizer,
   itemMatchingService,
   imageSimilarityService,
-  localCoverWorkflowManager,
   operationsClient,
   productDetailsEnrichmentService,
   storeProfileDetectionService,
@@ -153,9 +149,6 @@ export function createApp({
   }
   if (coverFlatteningWorkflowManager) {
     app.use(createCoverFlatteningWorkflowRouter(coverFlatteningWorkflowManager));
-  }
-  if (localCoverWorkflowManager) {
-    app.use(createLocalCoverWorkflowRouter(localCoverWorkflowManager));
   }
   if (operationsClient) {
     app.use(

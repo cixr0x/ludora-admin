@@ -259,6 +259,7 @@ describe('ListingCandidatesPage review navigation', () => {
     render(<ListingCandidatesPage detailMode="review" selectedCandidateId="920" onOpenCandidate={onOpen} />);
     await screen.findByRole('link', { name: 'Coffee Rush' });
     waitForCover = true;
+    expect(screen.queryByText('Start cover workflow')).not.toBeInTheDocument();
     await clickEnabled('Flatten cover for Cafe Barista');
     expect(screen.getByRole('button', { name: 'Sleep' })).toBeDisabled();
     await act(async () => { cover.resolve(); });
@@ -267,7 +268,6 @@ describe('ListingCandidatesPage review navigation', () => {
 
     await clickEnabled('Sleep');
     expect(screen.getByRole('button', { name: 'Flatten cover for Cafe Barista' })).toBeDisabled();
-    expect(screen.getByRole('button', { name: 'Start cover workflow for Cafe Barista' })).toBeDisabled();
     await act(async () => { next.resolve('921'); });
     expect(onOpen).toHaveBeenCalledExactlyOnceWith('921');
   });

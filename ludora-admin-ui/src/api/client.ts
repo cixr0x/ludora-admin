@@ -205,20 +205,6 @@ export type ItemTaxonomy = {
   mechanics: AdminRecord[];
 };
 
-export type LocalCoverWorkflow = {
-  error: string | null;
-  expected_path: string;
-  expected_paths?: string[];
-  filename: string;
-  item_id: number;
-  public_url: string;
-  source_path: string;
-  status: 'completed' | 'failed' | 'uploading' | 'waiting_for_edit';
-  store_item_id: number | null;
-  target_field?: 'image_url' | 'image_url_es' | null;
-  workflow_id: string;
-};
-
 export type CoverImageField = 'image_url' | 'image_url_es';
 
 export type CoverPoint = {
@@ -884,15 +870,6 @@ export const adminApi = {
     return fetchRows<AdminRecord>(`/admin/operations/store-item-update-failures?${params.toString()}`);
   },
   getLatestStoreDiscoveryRun: () => fetchData<StoreDiscoveryRun | null>('/admin/operations/store-discovery-runs/latest'),
-  getCurrentLocalCoverWorkflow: () => fetchData<LocalCoverWorkflow | null>('/admin/local-cover-workflows/current'),
-  startLocalCoverWorkflow: (storeItemId: string) =>
-    sendJson<LocalCoverWorkflow>('/admin/local-cover-workflows', 'POST', {
-      store_item_id: storeItemId
-    }),
-  startItemLocalCoverWorkflow: (itemId: string) =>
-    sendJson<LocalCoverWorkflow>('/admin/local-cover-workflows/items', 'POST', {
-      item_id: itemId
-    }),
   startStoreItemCoverFlattening: (storeItemId: string, skipAutomatic = false) =>
     sendJson<CoverFlatteningWorkflow>('/admin/cover-flattening-workflows/store-items', 'POST', {
       store_item_id: storeItemId,

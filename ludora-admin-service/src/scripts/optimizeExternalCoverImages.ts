@@ -16,7 +16,7 @@ if (!config.databaseUrl) {
 const options = parseOptions(process.argv.slice(2));
 const sampleSize = options.sampleSize;
 const database = createDatabase(config.databaseUrl);
-const dependencies = createNodeExternalCoverImageOptimizerDependencies(config.localCoverWorkflow);
+const dependencies = createNodeExternalCoverImageOptimizerDependencies(config.coverStorage);
 dependencies.catalogImageHasher = createNodeCatalogImageHasher({
   downloadImage: dependencies.downloadImage,
   packageDir: config.discoveryRunner.packageDir,

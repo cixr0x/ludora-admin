@@ -729,7 +729,7 @@ describe('ItemsPage', () => {
     expect(screen.queryByText('Store item unlinked.')).not.toBeInTheDocument();
   });
 
-  it('starts a local cover workflow from the item image', async () => {
+  it('offers Flatten cover and its source picker as the item cover action', async () => {
     const user = userEvent.setup();
     const item = {
       bgg_id: 377061,
@@ -737,11 +737,12 @@ describe('ItemsPage', () => {
       canonical_name: 'Coffee Rush',
       id: '77',
       image_url: 'https://cf.geekdo-images.com/coffee.jpg',
+      image_url_es: 'https://cf.geekdo-images.com/coffee-es.jpg',
       item_type: 'base_game',
       normalized_name: 'coffee rush',
       status: 'active'
     };
-    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
       const url = String(input);
       if (pathOf(url) === '/items/77') {
         return jsonResponse(item);
@@ -759,45 +760,19 @@ describe('ItemsPage', () => {
           mechanics: []
         });
       }
-      if (pathOf(url) === '/admin/local-cover-workflows/items' && init?.method === 'POST') {
-        return jsonResponse(
-          {
-            error: null,
-            expected_path: 'C:\\Users\\mcp13\\OneDrive\\Documentos\\boardgame\\coffeerush.es.webp',
-            expected_paths: [
-              'C:\\Users\\mcp13\\OneDrive\\Documentos\\boardgame\\coffeerush.en.webp',
-              'C:\\Users\\mcp13\\OneDrive\\Documentos\\boardgame\\coffeerush.es.webp'
-            ],
-            filename: 'coffeerush.es.webp',
-            item_id: 77,
-            public_url: 'https://ludora.s3.us-east-2.amazonaws.com/boardgame/coffeerush.es.webp',
-            source_path: 'C:\\Users\\mcp13\\OneDrive\\Documentos\\boardgame\\coffeerush.source.jpg',
-            status: 'waiting_for_edit',
-            store_item_id: null,
-            target_field: null,
-            workflow_id: 'cover-item-77'
-          },
-          202
-        );
-      }
       throw new Error(`Unexpected request: ${url}`);
     });
 
     render(<ItemsPage selectedItemId="77" />);
 
     await screen.findByRole('heading', { name: 'Item Details' });
-    expect(screen.getByRole('button', { name: 'Flatten cover for Coffee Rush' })).toBeEnabled();
-    await user.click(screen.getByRole('button', { name: 'Start cover workflow from item image for Coffee Rush' }));
+    expect(screen.queryByRole('button', { name: /Start cover workflow/ })).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Flatten cover for Coffee Rush' }));
 
-    expect(fetchMock).toHaveBeenCalledWith('http://127.0.0.1:4001/admin/local-cover-workflows/items', {
-      body: JSON.stringify({ item_id: '77' }),
-      credentials: 'include',
-      headers: { 'Content-Type': 'application/json' },
-      method: 'POST'
-    });
-    expect(await screen.findByText('Cover workflow started for coffeerush.es.webp.')).toBeInTheDocument();
-    expect(screen.getByText('C:\\Users\\mcp13\\OneDrive\\Documentos\\boardgame\\coffeerush.en.webp')).toBeInTheDocument();
-    expect(screen.getByText('C:\\Users\\mcp13\\OneDrive\\Documentos\\boardgame\\coffeerush.es.webp')).toBeInTheDocument();
+    const dialog = await screen.findByRole('dialog', { name: 'Flatten cover: Coffee Rush' });
+    expect(within(dialog).getByRole('radio', { name: 'Image' })).toBeChecked();
+    expect(within(dialog).getByRole('radio', { name: 'Spanish image' })).toBeEnabled();
+    expect(within(dialog).getByRole('button', { name: 'Generate with AI' })).toBeEnabled();
   });
 
   it('renders categories mechanics and families linked to the selected item', async () => {

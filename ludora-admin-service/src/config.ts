@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
 
 import type { AdminAuthOptions, AdminSameSite } from './auth/adminAuth.js';
+import type { CoverStorageConfig } from './coverStorage.js';
 
 dotenv.config({ quiet: true });
 
@@ -21,14 +22,7 @@ export type Config = {
   coverFlatteningWorkDir: string;
   codexApiBaseUrl: string;
   codexAiModel: string;
-  localCoverWorkflow: {
-    gimpPath: string;
-    publicBaseUrl: string;
-    s3Bucket: string;
-    s3Prefix: string;
-    s3Region: string;
-    workDir: string;
-  };
+  coverStorage: CoverStorageConfig;
   internalApiToken?: string;
   port: number;
   databaseUrl?: string;
@@ -80,7 +74,7 @@ export function loadConfig(): Config {
     codexAiModel: readOptionalEnv('CODEX_AI_MODEL')
       ?? readOptionalEnv('OPENAI_TRANSLATION_MODEL')
       ?? 'gpt-6.1-terra',
-    localCoverWorkflow: readLocalCoverWorkflowConfig(),
+    coverStorage: readCoverStorageConfig(),
     internalApiToken: readOptionalEnv('LUDORA_INTERNAL_API_TOKEN'),
     port,
     databaseUrl: process.env.LUDORA_DATABASE_URL,
@@ -221,14 +215,12 @@ function readAdminCookieSameSite(): AdminSameSite {
   throw new Error('ADMIN_SESSION_COOKIE_SAMESITE must be lax, none, or strict');
 }
 
-function readLocalCoverWorkflowConfig(): Config['localCoverWorkflow'] {
+function readCoverStorageConfig(): CoverStorageConfig {
   return {
-    gimpPath: process.env.LUDORA_COVER_GIMP_PATH ?? 'gimp-3.exe',
     publicBaseUrl: process.env.LUDORA_COVER_PUBLIC_BASE_URL ?? 'https://ludora.s3.us-east-2.amazonaws.com',
     s3Bucket: process.env.LUDORA_COVER_S3_BUCKET ?? 'ludora',
     s3Prefix: process.env.LUDORA_COVER_S3_PREFIX ?? 'boardgame',
-    s3Region: process.env.LUDORA_COVER_S3_REGION ?? process.env.AWS_REGION ?? process.env.AWS_DEFAULT_REGION ?? 'us-east-2',
-    workDir: process.env.LUDORA_COVER_WORK_DIR ?? 'C:\\Users\\mcp13\\OneDrive\\Documentos\\boardgame'
+    s3Region: process.env.LUDORA_COVER_S3_REGION ?? process.env.AWS_REGION ?? process.env.AWS_DEFAULT_REGION ?? 'us-east-2'
   };
 }
 
