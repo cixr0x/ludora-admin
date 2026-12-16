@@ -57,6 +57,9 @@ export type CoverFlatteningRequest =
 
 type CoverFlatteningSourceField = CoverImageField | 'store_item_image';
 
+const ENABLE_HEURISTIC_CANDIDATES = false;
+const DESKTOP_PREVIEW_HEIGHT_VH = 58;
+
 export function CoverFlatteningDialog({
   onAccepted,
   onClose,
@@ -70,10 +73,8 @@ export function CoverFlatteningDialog({
   const isMobile = useMediaQuery(theme.breakpoints.down('md'));
   const [workflow, setWorkflow] = useState<CoverFlatteningWorkflow | null>(null);
   const [mode, setMode] = useState<CoverFlatteningMode>('candidates');
-  const [candidateUrls, setCandidateUrls] = useState<Record<number, string>>({});
   const [selectedCandidate, setSelectedCandidate] = useState<number | null>(null);
   const [manualPoints, setManualPoints] = useState<CoverPoint[]>([]);
-  const [manualSourceUrl, setManualSourceUrl] = useState('');
   const [aspectRatioChoice, setAspectRatioChoice] = useState<AspectRatioChoice>('auto');
   const [customAspectRatio, setCustomAspectRatio] = useState('1');
   const [aspectRatioOrientation, setAspectRatioOrientation] = useState<AspectRatioOrientation>('vertical');
@@ -84,7 +85,6 @@ export function CoverFlatteningDialog({
   const [isAccepting, setIsAccepting] = useState(false);
   const [isGeneratingAiCandidate, setIsGeneratingAiCandidate] = useState(false);
   const [isCreatingManualCandidate, setIsCreatingManualCandidate] = useState(false);
-  const [isLoadingManualSource, setIsLoadingManualSource] = useState(false);
   const [error, setError] = useState('');
   const requestKeyRef = useRef('');
   const requestVersionRef = useRef(0);
@@ -96,7 +96,16 @@ export function CoverFlatteningDialog({
   const selectableSources = request?.kind === 'item' || request?.kind === 'review' ? request.sources : [];
   const needsSourceChoice = selectableSources.length > 1 && !workflow;
   const isStarting = startingMode !== null;
-  const hasAiCandidate = workflow?.candidates.some(isAiCandidate);
+  const workflowId = workflow?.workflow_id;
+  const previewCandidate = workflow?.candidates.find((candidate) => candidate.index === selectedCandidate);
+  const source = useCoverImage(workflowId, 'source');
+  const preview = useCoverImage(workflowId, previewCandidate);
+  const outputRatio = previewCandidate && selectedAspectRatio(
+    aspectRatioChoice,
+    customAspectRatio,
+    aspectRatioOrientation,
+    previewCandidate.aspect_ratio
+  );
   const trimFraction = trimSteps / 1000;
 
   useEffect(() => {
@@ -112,10 +121,8 @@ export function CoverFlatteningDialog({
       return;
     }
     setMode('candidates');
-    setCandidateUrls({});
     setSelectedCandidate(null);
     setManualPoints([]);
-    setManualSourceUrl('');
     setAspectRatioChoice('auto');
     setCustomAspectRatio('1');
     setAspectRatioOrientation('vertical');
@@ -144,75 +151,10 @@ export function CoverFlatteningDialog({
     cancelActiveWorkflow();
   }, []);
 
-  useEffect(() => {
-    if (!workflow) {
-      return;
-    }
-    let active = true;
-    const createdUrls: string[] = [];
-    void Promise.all(
-      workflow.candidates.map(async (candidate) => {
-        const blob = await adminApi.getCoverFlatteningCandidate(workflow.workflow_id, candidate.index);
-        const url = URL.createObjectURL(blob);
-        createdUrls.push(url);
-        return [candidate.index, url] as const;
-      })
-    )
-      .then((entries) => {
-        if (active) {
-          setCandidateUrls(Object.fromEntries(entries));
-        }
-      })
-      .catch((candidateError) => {
-        if (active) {
-          setError(errorMessage(candidateError, 'Cover candidates could not be loaded.'));
-        }
-      });
-    return () => {
-      active = false;
-      for (const url of createdUrls) {
-        URL.revokeObjectURL(url);
-      }
-    };
-  }, [workflow]);
-
-  useEffect(() => {
-    if (!workflow || mode !== 'manual') {
-      return;
-    }
-    let active = true;
-    let createdUrl = '';
-    setManualSourceUrl('');
-    setIsLoadingManualSource(true);
-    void adminApi.getCoverFlatteningSource(workflow.workflow_id)
-      .then((blob) => {
-        createdUrl = URL.createObjectURL(blob);
-        if (active) {
-          setManualSourceUrl(createdUrl);
-        }
-      })
-      .catch((sourceError) => {
-        if (active) {
-          setError(errorMessage(sourceError, 'The source image could not be loaded.'));
-        }
-      })
-      .finally(() => {
-        if (active) {
-          setIsLoadingManualSource(false);
-        }
-      });
-    return () => {
-      active = false;
-      if (createdUrl) {
-        URL.revokeObjectURL(createdUrl);
-      }
-    };
-  }, [mode, workflow]);
-
   async function startWorkflow(
     activeRequest: CoverFlatteningRequest,
     selectedSource: CoverFlatteningSourceField,
-    initialGeneration: CoverGeneration = 'automatic'
+    initialGeneration: CoverGeneration = ENABLE_HEURISTIC_CANDIDATES ? 'automatic' : 'ai'
   ) {
     const version = requestVersionRef.current;
     const skipAutomatic = initialGeneration === 'ai';
@@ -282,7 +224,6 @@ export function CoverFlatteningDialog({
     if (!candidate) {
       throw new Error(`${label} cover candidate was not returned by the server.`);
     }
-    setCandidateUrls({});
     setWorkflow(updatedWorkflow);
     setSelectedCandidate(candidate.index);
     if (aspectRatioChoice === 'auto') {
@@ -291,31 +232,20 @@ export function CoverFlatteningDialog({
   }
 
   async function handleAccept() {
-    if (!workflow || selectedCandidate === null || !targetField) {
+    if (!workflow || !previewCandidate || !preview.url || !targetField) {
       return;
     }
     setIsAccepting(true);
     setError('');
     try {
-      const candidate = workflow.candidates.find((entry) => entry.index === selectedCandidate);
-      if (!candidate) {
-        setError('Selected cover candidate is no longer available.');
-        return;
-      }
-      const aspectRatio = selectedAspectRatio(
-        aspectRatioChoice,
-        customAspectRatio,
-        aspectRatioOrientation,
-        candidate.aspect_ratio
-      );
-      if (aspectRatio === undefined) {
+      if (outputRatio === undefined) {
         setError('Custom aspect ratio must be between 0.2 and 5.');
         return;
       }
-      const aspectRatioOverride = aspectRatioChoice === 'auto' ? null : aspectRatio;
+      const aspectRatioOverride = aspectRatioChoice === 'auto' ? null : outputRatio;
       const result = await adminApi.acceptCoverFlattening(
         workflow.workflow_id,
-        selectedCandidate,
+        previewCandidate.index,
         targetField,
         aspectRatioOverride,
         trimFraction
@@ -332,14 +262,12 @@ export function CoverFlatteningDialog({
 
   function handleStartManualSelection() {
     setManualPoints([]);
-    setManualSourceUrl('');
     setError('');
     setMode('manual');
   }
 
   function handleCancelManualSelection() {
     setManualPoints([]);
-    setManualSourceUrl('');
     setError('');
     setMode('candidates');
   }
@@ -387,6 +315,20 @@ export function CoverFlatteningDialog({
     onClose();
   }
 
+  const sourceStatus = source.error ? (
+    <Alert
+      severity="error"
+      action={<Button color="inherit" onClick={source.retry}>Retry</Button>}
+    >
+      {source.error}
+    </Alert>
+  ) : !source.url ? (
+    <Stack alignItems="center" direction="row" role="status" spacing={1.5}>
+      <CircularProgress size={20} />
+      <Typography>Loading the source image…</Typography>
+    </Stack>
+  ) : null;
+
   return (
     <Dialog
       fullScreen={isMobile}
@@ -415,18 +357,20 @@ export function CoverFlatteningDialog({
                 ))}
               </RadioGroup>
               <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1} sx={{ mt: 1 }}>
-                <Button
-                  disabled={isStarting}
-                  startIcon={<AutoFixHighIcon />}
-                  variant="contained"
-                  onClick={() => request && startWorkflow(request, sourceField)}
-                >
-                  Generate candidates
-                </Button>
+                {ENABLE_HEURISTIC_CANDIDATES ? (
+                  <Button
+                    disabled={isStarting}
+                    startIcon={<AutoFixHighIcon />}
+                    variant="outlined"
+                    onClick={() => request && startWorkflow(request, sourceField, 'automatic')}
+                  >
+                    Generate candidates
+                  </Button>
+                ) : null}
                 <Button
                   disabled={isStarting}
                   startIcon={<AutoAwesomeIcon />}
-                  variant="outlined"
+                  variant="contained"
                   onClick={() => request && startWorkflow(request, sourceField, 'ai')}
                 >
                   Generate with AI
@@ -467,115 +411,93 @@ export function CoverFlatteningDialog({
                     Detection detail: {workflow.automatic_error}
                   </Typography>
                 </Alert>
-              ) : workflow.candidates.length > 0 ? (
-                <Typography color="text.secondary" variant="body2">
-                  {hasAiCandidate
-                    ? 'AI cover candidate generated. Select the candidate to save.'
-                    : workflow.candidates.some((candidate) => candidate.index === 3)
-                    ? 'Manual cover candidate generated. Select the candidate to save.'
-                    : workflow.perspective === 'two_faces'
-                    ? 'Two-face perspective detected. One cover candidate was generated.'
-                    : 'Three-face perspective detected. Select the correct cover candidate.'}
-                </Typography>
               ) : null}
-              {workflow.candidates.length > 0 ? (
-                <>
               <Box
                 sx={{
                   display: 'grid',
                   gap: 2,
-                  gridTemplateColumns: { md: `repeat(${Math.min(3, workflow.candidates.length)}, minmax(0, 1fr))`, xs: '1fr' }
+                  gridTemplateColumns: { md: 'repeat(2, minmax(0, 1fr))', xs: 'minmax(0, 1fr)' }
                 }}
               >
-                {workflow.candidates.map((candidate) => {
-                  const selectedRatio = selectedAspectRatio(
-                    aspectRatioChoice,
-                    customAspectRatio,
-                    aspectRatioOrientation,
-                    candidate.aspect_ratio
-                  );
-                  const ratioOverride = aspectRatioChoice === 'auto' || selectedRatio === undefined
-                    ? null
-                    : selectedRatio;
-                  const trimmedWidth = trimmedDimension(candidate.width, trimFraction);
-                  const previewHeight = trimmedDimension(candidate.height, trimFraction);
-                  const previewRatio = ratioOverride ?? (trimmedWidth / previewHeight);
-                  const previewWidth = ratioOverride === null
-                    ? trimmedWidth
-                    : Math.max(2, Math.round(previewHeight * ratioOverride));
-                  const trimTransform = trimFraction === 0
-                    ? 'scale(1)'
-                    : `scale(${candidate.width / trimmedWidth}, ${candidate.height / previewHeight})`;
-                  return (
-                    <Paper
-                      key={candidate.index}
-                      sx={{
-                        border: 2,
-                        borderColor: selectedCandidate === candidate.index ? 'primary.main' : 'divider',
-                        cursor: 'pointer',
-                        overflow: 'hidden',
-                        p: 1.5
-                      }}
-                      variant="outlined"
-                      onClick={() => {
-                        setSelectedCandidate(candidate.index);
-                        if (aspectRatioChoice === 'auto') {
-                          setAspectRatioOrientation(orientationForRatio(candidate.aspect_ratio));
-                        }
-                      }}
-                    >
-                      <Stack spacing={1}>
-                        <FormControlLabel
-                          control={<Radio checked={selectedCandidate === candidate.index} />}
-                          label={isAiCandidate(candidate) ? 'AI candidate' : `Candidate ${candidate.index}`}
-                          value={candidate.index}
-                        />
-                        {candidateUrls[candidate.index] ? (
-                          <Box
-                            data-testid={`aspect-ratio-preview-${candidate.index}`}
-                            sx={{
-                              aspectRatio: previewRatio,
-                              bgcolor: 'grey.100',
-                              maxWidth: '100%',
-                              maxHeight: 560,
-                              mx: 'auto',
-                              overflow: 'hidden',
-                              width: `min(100%, ${560 * previewRatio}px)`
-                            }}
-                          >
-                            <Box
-                              alt={isAiCandidate(candidate)
-                                ? 'AI-flattened cover candidate'
-                                : `Flattened cover candidate ${candidate.index}`}
-                              component="img"
-                              data-testid={`trim-preview-image-${candidate.index}`}
-                              src={candidateUrls[candidate.index]}
-                              sx={{
-                                display: 'block',
-                                height: '100%',
-                                objectFit: 'fill',
-                                transform: trimTransform,
-                                transformOrigin: 'center center',
-                                transition: 'transform 120ms ease-out',
-                                width: '100%'
-                              }}
-                            />
-                          </Box>
-                        ) : (
-                          <Stack alignItems="center" justifyContent="center" sx={{ minHeight: 240 }}>
-                            <CircularProgress size={24} />
-                          </Stack>
-                        )}
-                        <Typography color="text.secondary" variant="caption">
-                          {previewWidth} × {previewHeight} · ratio {previewRatio.toFixed(3)} ·{' '}
-                          {aspectRatioChoice === 'auto' ? automaticSizingLabel(candidate) : 'reviewer override'}
-                        </Typography>
+                <Paper variant="outlined" sx={{ p: 1.5 }}>
+                  <Stack spacing={1}>
+                    <Typography variant="subtitle1" sx={{ lineHeight: '42px' }}>Original cover</Typography>
+                    {sourceStatus}
+                    {source.url ? (
+                      <Box
+                        alt="Original cover"
+                        component="img"
+                        src={source.url}
+                        sx={{
+                          display: 'block',
+                          maxHeight: { xs: 560, md: `min(560px, ${DESKTOP_PREVIEW_HEIGHT_VH}vh)` },
+                          objectFit: 'contain',
+                          width: '100%'
+                        }}
+                      />
+                    ) : null}
+                  </Stack>
+                </Paper>
+                <Paper variant="outlined" sx={{ p: 1.5 }}>
+                  <Stack spacing={1}>
+                    {workflow.candidates.length > 0 ? (
+                      <RadioGroup
+                        row
+                        aria-label="Generated cover"
+                        value={selectedCandidate ?? ''}
+                        onChange={(_, value) => {
+                          const candidate = workflow.candidates.find((entry) => entry.index === Number(value));
+                          if (candidate) {
+                            setSelectedCandidate(candidate.index);
+                            if (aspectRatioChoice === 'auto') {
+                              setAspectRatioOrientation(orientationForRatio(candidate.aspect_ratio));
+                            }
+                          }
+                        }}
+                      >
+                        {workflow.candidates.map((candidate) => (
+                          <FormControlLabel
+                            key={candidate.index}
+                            control={<Radio />}
+                            disabled={isAccepting || isGeneratingAiCandidate}
+                            label={isAiCandidate(candidate)
+                              ? 'AI candidate'
+                              : candidate.index === 3 ? 'Manual candidate' : `Candidate ${candidate.index}`}
+                            value={candidate.index}
+                          />
+                        ))}
+                      </RadioGroup>
+                    ) : (
+                      <Typography variant="subtitle1" sx={{ lineHeight: '42px' }}>Generated cover</Typography>
+                    )}
+                    {previewCandidate && preview.url ? (
+                      <CoverCandidatePreview
+                        candidate={previewCandidate}
+                        ratioOverride={aspectRatioChoice === 'auto' ? null : outputRatio ?? null}
+                        trimFraction={trimFraction}
+                        url={preview.url}
+                      />
+                    ) : preview.error ? (
+                      <Alert severity="error" action={<Button color="inherit" onClick={preview.retry}>Retry</Button>}>
+                        {preview.error}
+                      </Alert>
+                    ) : isGeneratingAiCandidate || previewCandidate ? (
+                      <Stack alignItems="center" justifyContent="center" sx={{ minHeight: 240 }}>
+                        <CircularProgress size={24} />
                       </Stack>
-                    </Paper>
-                  );
-                })}
+                    ) : (
+                      <Typography color="text.secondary" variant="body2">
+                        Generate with AI or select the four cover corners manually.
+                      </Typography>
+                    )}
+                  </Stack>
+                </Paper>
               </Box>
+            </>
+          ) : null}
 
+          {workflow && mode === 'candidates' && workflow.candidates.length > 0 ? (
+            <>
               <FormControl disabled={isGeneratingAiCandidate}>
                 <FormLabel>Output aspect ratio</FormLabel>
                 <RadioGroup
@@ -654,24 +576,17 @@ export function CoverFlatteningDialog({
                   <FormControlLabel control={<Radio />} label="Spanish image" value="image_url_es" />
                 </RadioGroup>
               </FormControl>
-                </>
-              ) : null}
             </>
           ) : null}
           {workflow && mode === 'manual' ? (
             <>
               <Typography variant="h6">Select cover corners manually</Typography>
-              {isLoadingManualSource ? (
-                <Stack alignItems="center" direction="row" spacing={1.5}>
-                  <CircularProgress size={20} />
-                  <Typography>Loading the source image…</Typography>
-                </Stack>
-              ) : null}
-              {manualSourceUrl ? (
+              {sourceStatus}
+              {source.url ? (
                 <ManualCoverPointSelector
                   disabled={isCreatingManualCandidate}
                   imageTitle={request?.title ?? 'board game'}
-                  imageUrl={manualSourceUrl}
+                  imageUrl={source.url}
                   points={manualPoints}
                   onChange={setManualPoints}
                 />
@@ -733,15 +648,9 @@ export function CoverFlatteningDialog({
             {workflow && workflow.candidates.length > 0 ? (
               <Button
                 disabled={
-                  selectedCandidate === null ||
-                  !candidateUrls[selectedCandidate] ||
+                  !preview.url ||
                   !targetField ||
-                  selectedAspectRatio(
-                    aspectRatioChoice,
-                    customAspectRatio,
-                    aspectRatioOrientation,
-                    workflow.candidates.find((candidate) => candidate.index === selectedCandidate)?.aspect_ratio ?? 1
-                  ) === undefined ||
+                  outputRatio === undefined ||
                   isAccepting ||
                   isGeneratingAiCandidate
                 }
@@ -756,6 +665,110 @@ export function CoverFlatteningDialog({
         )}
       </DialogActions>
     </Dialog>
+  );
+}
+
+function useCoverImage(workflowId: string | undefined, target: 'source' | CoverFlatteningCandidate | undefined) {
+  const [image, setImage] = useState<{
+    workflowId: string;
+    target: typeof target;
+    url?: string;
+    error?: string;
+  }>();
+  const [attempt, setAttempt] = useState(0);
+
+  useEffect(() => {
+    setImage(undefined);
+    if (!workflowId || !target) {
+      return;
+    }
+    let active = true;
+    let url = '';
+    const request = target === 'source'
+      ? adminApi.getCoverFlatteningSource(workflowId)
+      : adminApi.getCoverFlatteningCandidate(workflowId, target.index);
+    void request
+      .then((blob) => {
+        if (active) {
+          url = URL.createObjectURL(blob);
+          setImage({ workflowId, target, url });
+        }
+      })
+      .catch((error) => {
+        if (active) {
+          setImage({ workflowId, target, error: errorMessage(error, 'The cover image could not be loaded.') });
+        }
+      });
+    return () => {
+      active = false;
+      if (url) {
+        URL.revokeObjectURL(url);
+      }
+    };
+  }, [workflowId, target, attempt]);
+
+  // Manual regeneration replaces the candidate object but reuses index 3.
+  const current = image && image.workflowId === workflowId && image.target === target ? image : undefined;
+  return { url: current?.url, error: current?.error, retry: () => setAttempt((value) => value + 1) };
+}
+
+function CoverCandidatePreview({
+  candidate,
+  ratioOverride,
+  trimFraction,
+  url
+}: {
+  candidate: CoverFlatteningCandidate;
+  ratioOverride: number | null;
+  trimFraction: number;
+  url: string;
+}) {
+  const trimmedWidth = trimmedDimension(candidate.width, trimFraction);
+  const previewHeight = trimmedDimension(candidate.height, trimFraction);
+  const previewRatio = ratioOverride ?? (trimmedWidth / previewHeight);
+  const previewWidth = ratioOverride === null
+    ? trimmedWidth
+    : Math.max(2, Math.round(previewHeight * ratioOverride));
+  const trimTransform = trimFraction === 0
+    ? 'scale(1)'
+    : `scale(${candidate.width / trimmedWidth}, ${candidate.height / previewHeight})`;
+
+  return (
+    <>
+      <Box
+        data-testid={`aspect-ratio-preview-${candidate.index}`}
+        sx={{
+          aspectRatio: previewRatio,
+          alignSelf: 'center',
+          bgcolor: 'grey.100',
+          maxWidth: { md: `${DESKTOP_PREVIEW_HEIGHT_VH * previewRatio}vh` },
+          overflow: 'hidden',
+          width: `min(100%, ${560 * previewRatio}px)`
+        }}
+      >
+        <Box
+          alt={isAiCandidate(candidate)
+            ? 'AI-flattened cover candidate'
+            : `Flattened cover candidate ${candidate.index}`}
+          component="img"
+          data-testid={`trim-preview-image-${candidate.index}`}
+          src={url}
+          sx={{
+            display: 'block',
+            height: '100%',
+            objectFit: 'fill',
+            transform: trimTransform,
+            transformOrigin: 'center center',
+            transition: 'transform 120ms ease-out',
+            width: '100%'
+          }}
+        />
+      </Box>
+      <Typography color="text.secondary" variant="caption">
+        {previewWidth} × {previewHeight} · ratio {previewRatio.toFixed(3)} ·{' '}
+        {ratioOverride === null ? automaticSizingLabel(candidate) : 'reviewer override'}
+      </Typography>
+    </>
   );
 }
 
