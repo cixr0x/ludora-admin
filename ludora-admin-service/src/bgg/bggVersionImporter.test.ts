@@ -81,7 +81,11 @@ describe('BGG edition imports', () => {
     expect(params?.[4]).toBe('https://boardgamegeek.com/bgaccessoryversion/725124');
   });
 
-  it('uses the regular parent namespace, inherits both parent descriptions, and copies taxonomy', async () => {
+  it.each([
+    ['  Foil cards.  ', 'Foil cards.'],
+    [' \n\t ', ''],
+    [undefined, '']
+  ])('joins nonblank edition text %j before the parent description and copies taxonomy', async (description, expectedText) => {
     const database = { query: vi.fn(async (sql: string, _params?: unknown[]) => {
       if (sql.includes('insert into items')) return { rows: [{ id: 99 }] };
       if (/where bgg_id = \$1 and not is_version/.test(sql)) return { rows: [{ id: 42 }] };
@@ -93,12 +97,12 @@ describe('BGG edition imports', () => {
       search: vi.fn()
     });
 
-    expect(await importer.importBggVersion!(parentBggId, versionBggId)).toBe(99);
+    expect(await importer.importBggVersion!(parentBggId, versionBggId, description)).toBe(99);
     const insert = database.query.mock.calls.find(([sql]) => sql.includes('insert into items'));
-    expect(insert?.[0]).toContain("coalesce(nullif($7, ''), parent.description)");
-    expect(insert?.[0]).toContain('parent.description_es');
+    expect(insert?.[1]?.[6]).toBe(expectedText);
+    expect(insert?.[0]).toContain("concat_ws(E'\\n\\n', nullif($7, ''), nullif(btrim(parent.description, E' \\t\\n\\r'), ''))");
+    expect(insert?.[0]).toContain("case when $7 = '' then parent.description_es else '' end");
     expect(insert?.[0]).toMatch(/insert into item_categories[\s\S]*insert into item_mechanics[\s\S]*insert into item_families/);
-    expect(insert?.[1]).toContain('');
   });
 
   it.each([

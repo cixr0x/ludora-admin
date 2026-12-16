@@ -184,7 +184,7 @@ async function createVersion(
         $3, $4, parent.item_type, parent.is_accessory, parent.is_rpg, coalesce(parent.parent_item_id, $10),
         $2, $5, true, parent.bgg_id, now(),
         parent.year_published, parent.rating, parent.weight,
-        coalesce(nullif($7, ''), parent.description),
+        concat_ws(E'\\n\\n', nullif($7, ''), nullif(btrim(parent.description, E' \\t\\n\\r'), '')),
         case when $7 = '' then parent.description_es else '' end,
         parent.min_players, parent.max_players, parent.min_minutes, parent.max_minutes, parent.complexity, parent.min_age,
         $6, $8, 'active'
