@@ -3,7 +3,39 @@ import '@testing-library/jest-dom/vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import type { CoverFlatteningWorkflow } from '../api/client';
 import { CoverFlatteningDialog } from './CoverFlatteningDialog';
+
+const aiCandidate = {
+  aspect_ratio: 0.75,
+  aspect_ratio_method: 'edge_average',
+  construction: 'AI-selected corners',
+  height: 500,
+  index: 4,
+  square_snapped: false,
+  vanishing_confidence: 0,
+  width: 375
+};
+
+const manualCandidate = {
+  ...aiCandidate,
+  aspect_ratio: 0.8,
+  construction: 'manual corner selection',
+  index: 3,
+  width: 400
+};
+
+const itemWorkflow: CoverFlatteningWorkflow = {
+  automatic_error: null,
+  candidates: [],
+  created_at: '2026-07-11T12:00:00.000Z',
+  expires_at: '2026-07-11T12:30:00.000Z',
+  item_id: 77,
+  perspective: null,
+  source_field: 'image_url',
+  store_item_id: null,
+  workflow_id: 'flatten-77'
+};
 
 describe('CoverFlatteningDialog', () => {
   const fetchMock = vi.fn();
@@ -12,7 +44,7 @@ describe('CoverFlatteningDialog', () => {
     vi.stubGlobal('fetch', fetchMock);
     vi.stubGlobal('URL', {
       ...URL,
-      createObjectURL: vi.fn(() => 'blob:cover-candidate'),
+      createObjectURL: vi.fn((blob: Blob) => blob.type === 'image/jpeg' ? 'blob:source' : 'blob:cover-candidate'),
       revokeObjectURL: vi.fn()
     });
   });
@@ -24,35 +56,18 @@ describe('CoverFlatteningDialog', () => {
   });
 
   it('generates from a selected review source and uses the existing preview and save controls', async () => {
-    const workflow = {
-      automatic_error: null,
-      candidates: [],
-      created_at: '2026-07-29T12:00:00.000Z',
-      expires_at: '2026-07-29T12:30:00.000Z',
-      item_id: 77,
-      perspective: null,
-      source_field: 'image_url_es',
-      store_item_id: null,
-      workflow_id: 'flatten-ai'
-    };
-    const candidate = {
-      aspect_ratio: 0.8,
-      aspect_ratio_method: 'edge_average',
-      construction: 'AI-selected corners',
-      height: 500,
-      index: 4,
-      square_snapped: false,
-      vanishing_confidence: 0,
-      width: 400
-    };
+    const workflow = { ...itemWorkflow, source_field: 'image_url_es', workflow_id: 'flatten-ai' };
     let generation = 0;
     fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
       const url = String(input);
       if (url.endsWith('/cover-flattening-workflows/items')) {
         return jsonResponse({ data: workflow }, 201);
       }
+      if (url.endsWith('/flatten-ai/source')) {
+        return imageResponse('source');
+      }
       if (url.endsWith('/flatten-ai/ai-candidate')) {
-        return jsonResponse({ data: { ...workflow, candidates: [{ ...candidate, index: 4 + generation++ }] } }, 201);
+        return jsonResponse({ data: { ...workflow, candidates: [{ ...aiCandidate, index: 4 + generation++ }] } }, 201);
       }
       if (/\/flatten-ai\/candidates\/[45]$/.test(url)) {
         return imageResponse('candidate');
@@ -81,7 +96,8 @@ describe('CoverFlatteningDialog', () => {
       />
     );
 
-    expect(screen.getByRole('button', { name: 'Generate candidates' })).toBeEnabled();
+    expect(screen.queryByRole('button', { name: 'Generate candidates' })).not.toBeInTheDocument();
+    expect(fetchMock).not.toHaveBeenCalled();
     fireEvent.click(screen.getByLabelText('Item Spanish image'));
     fireEvent.click(screen.getByRole('button', { name: 'Generate with AI' }));
 
@@ -97,31 +113,20 @@ describe('CoverFlatteningDialog', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Generate with AI' }));
     expect(await screen.findByTestId('trim-preview-image-5')).toBeInTheDocument();
+    expect(fetchMock.mock.calls.filter(([url]) => String(url).endsWith('/source'))).toHaveLength(1);
+    expect(URL.revokeObjectURL).not.toHaveBeenCalledWith('blob:source');
     expect(screen.getByRole('radio', { name: 'AI candidate' })).toBeChecked();
     fireEvent.click(screen.getByLabelText('Spanish image', { selector: 'input' }));
     fireEvent.click(screen.getByRole('button', { name: 'Accept candidate' }));
     await waitFor(() => expect(onAccepted).toHaveBeenCalledWith({ item_id: 77, target_field: 'image_url_es' }));
     const acceptRequest = fetchMock.mock.calls.find(([url]) => String(url).endsWith('/flatten-ai/accept'));
     expect(JSON.parse(String(acceptRequest?.[1]?.body))).toMatchObject({ candidate_index: 5 });
+    expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:source');
   });
 
   it.each(['Cancel', 'unmount'] as const)('%s ends pending AI generation before reopening the same store item', async (close) => {
     const workflow = {
-      automatic_error: null,
-      candidates: [{
-        aspect_ratio: 1,
-        aspect_ratio_method: 'edge_average',
-        construction: 'two-face cover',
-        height: 500,
-        index: 1,
-        square_snapped: true,
-        vanishing_confidence: 0,
-        width: 500
-      }],
-      created_at: '2026-07-29T12:00:00.000Z',
-      expires_at: '2026-07-29T12:30:00.000Z',
-      item_id: 77,
-      perspective: 'two_faces',
+      ...itemWorkflow,
       source_field: 'store_item_image',
       store_item_id: 920,
       workflow_id: 'flatten-1'
@@ -137,10 +142,16 @@ describe('CoverFlatteningDialog', () => {
       if (url.endsWith('/flatten-1/ai-candidate')) {
         return pendingAi;
       }
+      if (url.endsWith('/flatten-2/ai-candidate')) {
+        return jsonResponse({ data: { ...workflow, workflow_id: 'flatten-2', candidates: [aiCandidate] } }, 201);
+      }
       if (url.endsWith('/flatten-1') && init?.method === 'DELETE') {
         return jsonResponse({ data: { cancelled: true } });
       }
-      if (url.endsWith('/candidates/1')) {
+      if (url.endsWith('/source')) {
+        return imageResponse('source');
+      }
+      if (url.endsWith('/flatten-2/candidates/4')) {
         return imageResponse('candidate');
       }
       throw new Error(`Unexpected request: ${url}`);
@@ -153,13 +164,13 @@ describe('CoverFlatteningDialog', () => {
     );
     const { rerender, unmount } = render(renderDialog(request));
 
-    expect(await screen.findByAltText('Flattened cover candidate 1')).toBeInTheDocument();
+    expect(await screen.findByText('Detecting the front cover corners with AI…')).toBeInTheDocument();
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1].body))).toEqual({ store_item_id: '920', skip_automatic: true });
     const generateButton = screen.getByRole('button', { name: 'Generate with AI' });
-    fireEvent.click(generateButton);
     expect(generateButton).toBeDisabled();
     fireEvent.click(generateButton);
     expect(fetchMock.mock.calls.filter(([url]) => String(url).endsWith('/ai-candidate'))).toHaveLength(1);
-    expect(screen.getByRole('radio', { name: 'Horizontal' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Select points manually' })).toBeDisabled();
     if (close === 'Cancel') {
       fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
       expect(onClose).toHaveBeenCalledOnce();
@@ -174,54 +185,56 @@ describe('CoverFlatteningDialog', () => {
       expect.objectContaining({ method: 'DELETE' })
     );
 
-    expect(await screen.findByAltText('Flattened cover candidate 1')).toBeInTheDocument();
+    expect(await screen.findByAltText('AI-flattened cover candidate')).toBeInTheDocument();
     await act(async () => {
       completeAi(jsonResponse({
-        data: { ...workflow, candidates: [...workflow.candidates, { ...workflow.candidates[0], index: 4 }] }
+        data: { ...workflow, candidates: [aiCandidate] }
       }, 201));
       await pendingAi;
     });
 
-    expect(screen.queryByRole('radio', { name: 'AI candidate' })).not.toBeInTheDocument();
+    expect(screen.getByRole('radio', { name: 'AI candidate' })).toBeChecked();
     expect(screen.getByRole('button', { name: 'Generate with AI' })).toBeEnabled();
     expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith('/flatten-1/candidates/4'))).toBe(false);
   });
 
-  it('uses a fullscreen, stacked workflow layout below the md breakpoint', async () => {
-    useMobileViewport();
+  it('retries a failed original preview without losing the candidate or repeating the AI request', async () => {
+    let sourceAttempts = 0;
     fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
       const url = String(input);
-      if (url.endsWith('/admin/cover-flattening-workflows/items')) {
-        return jsonResponse({
-          data: {
-            automatic_error: null,
-            candidates: [
-              {
-                aspect_ratio: 0.75,
-                aspect_ratio_method: 'edge_average',
-                construction: 'two-face cover',
-                height: 500,
-                index: 1,
-                square_snapped: false,
-                vanishing_confidence: 0,
-                width: 375
-              }
-            ],
-            created_at: '2026-07-11T12:00:00.000Z',
-            expires_at: '2026-07-11T12:30:00.000Z',
-            item_id: 77,
-            perspective: 'two_faces',
-            source_field: 'image_url',
-            store_item_id: null,
-            workflow_id: 'flatten-mobile-77'
-          }
-        }, 201);
+      if (url.endsWith('/source') && ++sourceAttempts === 1) {
+        return jsonResponse({ error: { message: 'Original temporarily unavailable.' } }, 503);
       }
-      if (url.endsWith('/admin/cover-flattening-workflows/flatten-mobile-77/candidates/1')) {
-        return imageResponse('candidate');
-      }
-      throw new Error(`Unexpected request: ${url}`);
+      return itemWorkflowResponse(url);
     });
+    render(
+      <CoverFlatteningDialog
+        request={{
+          id: '77',
+          kind: 'item',
+          sources: [{ field: 'image_url', url: 'https://example.com/box.jpg' }],
+          title: 'Coffee Rush'
+        }}
+        onAccepted={() => undefined}
+        onClose={() => undefined}
+      />
+    );
+
+    const generated = await screen.findByAltText('AI-flattened cover candidate');
+    expect(await screen.findByText('Original temporarily unavailable.')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+
+    expect(await screen.findByAltText('Original cover')).toHaveAttribute('src', 'blob:source');
+    expect(screen.queryByText('Original temporarily unavailable.')).not.toBeInTheDocument();
+    expect(screen.getByAltText('AI-flattened cover candidate')).toBe(generated);
+    expect(screen.getByRole('radio', { name: 'AI candidate' })).toBeChecked();
+    expect(sourceAttempts).toBe(2);
+    expect(fetchMock.mock.calls.filter(([url]) => String(url).endsWith('/ai-candidate'))).toHaveLength(1);
+  });
+
+  it('uses a fullscreen, stacked workflow layout below the md breakpoint', async () => {
+    useMobileViewport();
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => itemWorkflowResponse(String(input)));
 
     render(
       <CoverFlatteningDialog
@@ -237,8 +250,12 @@ describe('CoverFlatteningDialog', () => {
     );
 
     expect(
-      await screen.findByAltText('Flattened cover candidate 1', {}, { timeout: 10_000 })
+      await screen.findByAltText('AI-flattened cover candidate', {}, { timeout: 10_000 })
     ).toBeInTheDocument();
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1].body))).toEqual({
+      item_id: '77', source_field: 'image_url', skip_automatic: true
+    });
+    expect(fetchMock.mock.calls.filter(([url]) => String(url).endsWith('/ai-candidate'))).toHaveLength(1);
     const dialog = screen.getByRole('dialog');
     expect(dialog).toHaveClass('MuiDialog-paperFullScreen');
 
@@ -260,35 +277,8 @@ describe('CoverFlatteningDialog', () => {
       const url = String(input);
       if (url.endsWith('/admin/cover-flattening-workflows/items')) {
         workflowNumber += 1;
-        return jsonResponse({
-          data: {
-            automatic_error: null,
-            candidates: [
-              {
-                aspect_ratio: 1,
-                aspect_ratio_method: 'edge_average',
-                construction: 'two-face cover',
-                height: 500,
-                index: 1,
-                square_snapped: true,
-                vanishing_confidence: 0,
-                width: 500
-              }
-            ],
-            created_at: '2026-07-11T12:00:00.000Z',
-            expires_at: '2026-07-11T12:30:00.000Z',
-            item_id: 77,
-            perspective: 'two_faces',
-            source_field: 'image_url',
-            store_item_id: null,
-            workflow_id: `flatten-reset-${workflowNumber}`
-          }
-        }, 201);
       }
-      if (url.includes('/admin/cover-flattening-workflows/flatten-reset-') && url.endsWith('/candidates/1')) {
-        return imageResponse('candidate');
-      }
-      throw new Error(`Unexpected request: ${url}`);
+      return itemWorkflowResponse(url, { ...itemWorkflow, workflow_id: `flatten-reset-${workflowNumber}` });
     });
     const request = {
       id: '77',
@@ -315,38 +305,9 @@ describe('CoverFlatteningDialog', () => {
     expect(await screen.findByText('0.0%')).toBeInTheDocument();
   });
 
-  it('chooses an item source, displays candidates, and accepts one for image_url_es', async () => {
-    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+  it('compares the original with the AI result and applies edits only to the saved candidate', async () => {
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
       const url = String(input);
-      if (url.endsWith('/admin/cover-flattening-workflows/items')) {
-        return jsonResponse({
-          data: {
-            automatic_error: null,
-            candidates: [
-              {
-                aspect_ratio: 0.75,
-                aspect_ratio_method: 'edge_average',
-                construction: 'two-face cover',
-                height: 500,
-                index: 1,
-                square_snapped: false,
-                vanishing_confidence: 0,
-                width: 375
-              }
-            ],
-            created_at: '2026-07-11T12:00:00.000Z',
-            expires_at: '2026-07-11T12:30:00.000Z',
-            item_id: 77,
-            perspective: 'two_faces',
-            source_field: 'image_url_es',
-            store_item_id: null,
-            workflow_id: 'flatten-77'
-          }
-        }, 201);
-      }
-      if (url.endsWith('/admin/cover-flattening-workflows/flatten-77/candidates/1')) {
-        return imageResponse('candidate');
-      }
       if (url.endsWith('/admin/cover-flattening-workflows/flatten-77/accept')) {
         return jsonResponse({
           data: {
@@ -358,7 +319,7 @@ describe('CoverFlatteningDialog', () => {
           }
         });
       }
-      throw new Error(`Unexpected request: ${url} ${init?.method ?? 'GET'}`);
+      return itemWorkflowResponse(url, { ...itemWorkflow, source_field: 'image_url_es' });
     });
     const onAccepted = vi.fn();
 
@@ -379,25 +340,30 @@ describe('CoverFlatteningDialog', () => {
     );
 
     fireEvent.click(screen.getByLabelText('Spanish image', { selector: 'input' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Generate candidates' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Generate with AI' }));
 
-    expect(await screen.findByText('Two-face perspective detected. One cover candidate was generated.')).toBeInTheDocument();
-    expect(await screen.findByAltText('Flattened cover candidate 1')).toHaveAttribute('src', 'blob:cover-candidate');
+    const original = await screen.findByAltText('Original cover');
+    const generated = await screen.findByAltText('AI-flattened cover candidate');
+    expect(screen.getAllByRole('img')).toEqual([original, generated]);
+    expect(original).toHaveAttribute('src', 'blob:source');
+    expect(generated).toHaveAttribute('src', 'blob:cover-candidate');
     expect(screen.getByText(/375 × 500 · ratio 0.750 · edge estimate/)).toBeInTheDocument();
-    expect(screen.getByTestId('aspect-ratio-preview-1')).toHaveStyle({ aspectRatio: '0.75' });
+    expect(screen.getByTestId('aspect-ratio-preview-4')).toHaveStyle({ aspectRatio: '0.75' });
     expect(screen.getByText('0.0%')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Decrease trim by 0.1%' })).toBeDisabled();
-    expect(screen.getByTestId('trim-preview-image-1')).toHaveStyle({ transform: 'scale(1)' });
+    expect(generated).toHaveStyle({ transform: 'scale(1)' });
     fireEvent.click(screen.getByRole('button', { name: 'Increase trim by 0.1%' }));
     expect(screen.getByText('0.1%')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Decrease trim by 0.1%' })).toBeEnabled();
-    expect(screen.getByTestId('trim-preview-image-1')).toHaveStyle({
+    expect(generated).toHaveStyle({
       transform: `scale(${375 / 373}, ${500 / 498})`
     });
     fireEvent.click(screen.getByLabelText('4:5', { selector: 'input' }));
     fireEvent.click(screen.getByLabelText('Horizontal', { selector: 'input' }));
     expect(screen.getByText(/623 × 498 · ratio 1.250 · reviewer override/)).toBeInTheDocument();
-    expect(screen.getByTestId('aspect-ratio-preview-1')).toHaveStyle({
+    expect(original).toHaveStyle({ objectFit: 'contain' });
+    expect(getComputedStyle(original).transform).not.toEqual(getComputedStyle(generated).transform);
+    expect(screen.getByTestId('aspect-ratio-preview-4')).toHaveStyle({
       aspectRatio: '1.25',
       width: 'min(100%, 700px)'
     });
@@ -419,10 +385,13 @@ describe('CoverFlatteningDialog', () => {
       target_field: 'image_url_es'
     });
     const startRequest = fetchMock.mock.calls.find(([url]) => String(url).endsWith('/admin/cover-flattening-workflows/items'));
-    expect(JSON.parse(String(startRequest?.[1]?.body))).toEqual({ item_id: '77', source_field: 'image_url_es' });
+    expect(JSON.parse(String(startRequest?.[1]?.body))).toEqual({
+      item_id: '77', source_field: 'image_url_es', skip_automatic: true
+    });
     const acceptRequest = fetchMock.mock.calls.find(([url]) => String(url).endsWith('/flatten-77/accept'));
     expect(JSON.parse(String(acceptRequest?.[1]?.body))).toMatchObject({
       aspect_ratio: 1 / 3,
+      candidate_index: 4,
       trim_fraction: 0.001
     });
   });
@@ -446,26 +415,12 @@ describe('CoverFlatteningDialog', () => {
       { item_id: '77', source_field: 'image_url_es' },
       'image_url_es'
     ]
-  ])('starts the selected review source: %s', async (sourceLabel, endpoint, expectedBody, sourceField) => {
-    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
-      const url = String(input);
-      if (url.endsWith(endpoint)) {
-        return jsonResponse({
-          data: {
-            automatic_error: 'No automatic candidate',
-            candidates: [],
-            created_at: '2026-07-29T12:00:00.000Z',
-            expires_at: '2026-07-29T12:30:00.000Z',
-            item_id: 77,
-            perspective: null,
-            source_field: sourceField,
-            store_item_id: sourceField === 'store_item_image' ? 920 : null,
-            workflow_id: `flatten-review-${sourceField}`
-          }
-        }, 201);
-      }
-      throw new Error(`Unexpected request: ${url}`);
-    });
+  ] as const)('starts the selected review source: %s', async (sourceLabel, endpoint, expectedBody, sourceField) => {
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => itemWorkflowResponse(String(input), {
+      ...itemWorkflow,
+      source_field: sourceField,
+      store_item_id: sourceField === 'store_item_image' ? 920 : null
+    }));
 
     render(
       <CoverFlatteningDialog
@@ -489,62 +444,23 @@ describe('CoverFlatteningDialog', () => {
     expect(screen.getByLabelText('Item image', { selector: 'input' })).toBeInTheDocument();
     expect(screen.getByLabelText('Item Spanish image', { selector: 'input' })).toBeInTheDocument();
     fireEvent.click(screen.getByLabelText(sourceLabel, { selector: 'input' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Generate candidates' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Generate with AI' }));
 
-    await waitFor(() => {
-      const startRequest = fetchMock.mock.calls.find(([url]) => String(url).endsWith(endpoint));
-      expect(startRequest).toBeDefined();
-      expect(JSON.parse(String(startRequest?.[1]?.body))).toEqual(expectedBody);
-    });
+    expect(await screen.findByAltText('AI-flattened cover candidate')).toBeInTheDocument();
+    const startRequest = fetchMock.mock.calls.find(([url]) => String(url).endsWith(endpoint));
+    expect(JSON.parse(String(startRequest?.[1]?.body))).toEqual({ ...expectedBody, skip_automatic: true });
   });
 
   it('selects four source points, cancels back without deleting, and generates manual candidate 3', async () => {
-    const automaticCandidate = {
-      aspect_ratio: 0.75,
-      aspect_ratio_method: 'edge_average',
-      construction: 'two-face cover',
-      height: 500,
-      index: 1,
-      square_snapped: false,
-      vanishing_confidence: 0,
-      width: 375
-    };
-    const manualCandidate = {
-      aspect_ratio: 0.8,
-      aspect_ratio_method: 'edge_average',
-      construction: 'manual corner selection',
-      height: 500,
-      index: 3,
-      square_snapped: false,
-      vanishing_confidence: 0,
-      width: 400
-    };
-    const workflow = {
-      automatic_error: null,
-      candidates: [automaticCandidate],
-      created_at: '2026-07-11T12:00:00.000Z',
-      expires_at: '2026-07-11T12:30:00.000Z',
-      item_id: 77,
-      perspective: 'two_faces',
-      source_field: 'image_url',
-      store_item_id: null,
-      workflow_id: 'flatten-manual-77'
-    };
-    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
       const url = String(input);
-      if (url.endsWith('/admin/cover-flattening-workflows/items')) {
-        return jsonResponse({ data: workflow }, 201);
+      if (url.endsWith('/admin/cover-flattening-workflows/flatten-77/manual-candidate')) {
+        return jsonResponse({ data: { ...itemWorkflow, candidates: [manualCandidate, aiCandidate] } });
       }
-      if (url.endsWith('/admin/cover-flattening-workflows/flatten-manual-77/source')) {
-        return imageResponse('source');
-      }
-      if (url.endsWith('/admin/cover-flattening-workflows/flatten-manual-77/manual-candidate')) {
-        return jsonResponse({ data: { ...workflow, candidates: [automaticCandidate, manualCandidate] } });
-      }
-      if (url.includes('/admin/cover-flattening-workflows/flatten-manual-77/candidates/')) {
+      if (url.endsWith('/admin/cover-flattening-workflows/flatten-77/candidates/3')) {
         return imageResponse('candidate');
       }
-      throw new Error(`Unexpected request: ${url} ${init?.method ?? 'GET'}`);
+      return itemWorkflowResponse(url);
     });
 
     render(
@@ -560,21 +476,22 @@ describe('CoverFlatteningDialog', () => {
       />
     );
 
-    expect(await screen.findByText('Two-face perspective detected. One cover candidate was generated.')).toBeInTheDocument();
+    expect(await screen.findByAltText('AI-flattened cover candidate')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Select points manually' }));
+    expect(screen.getByAltText('Source box image for Coffee Rush')).toHaveAttribute('src', 'blob:source');
     await selectManualCorner(30, 40);
     const escapedZoom = await beginManualZoom(190, 40);
     fireEvent.keyDown(escapedZoom, { key: 'Escape' });
     expect(screen.getByTestId('manual-cover-point-surface')).toBeInTheDocument();
     expect(fetchMock.mock.calls.some(([url, init]) =>
-      String(url).endsWith('/flatten-manual-77') && init?.method === 'DELETE'
+      String(url).endsWith('/flatten-77') && init?.method === 'DELETE'
     )).toBe(false);
     await beginManualZoom(190, 40);
     fireEvent.click(screen.getByRole('button', { name: 'Cancel manual selection' }));
 
-    expect(screen.getByText('Two-face perspective detected. One cover candidate was generated.')).toBeInTheDocument();
+    expect(screen.getByAltText('AI-flattened cover candidate')).toBeInTheDocument();
     expect(fetchMock.mock.calls.some(([url, init]) =>
-      String(url).endsWith('/flatten-manual-77') && init?.method === 'DELETE'
+      String(url).endsWith('/flatten-77') && init?.method === 'DELETE'
     )).toBe(false);
 
     fireEvent.click(screen.getByRole('button', { name: 'Select points manually' }));
@@ -587,9 +504,14 @@ describe('CoverFlatteningDialog', () => {
     expect(generateButton).toBeEnabled();
     fireEvent.click(generateButton);
 
-    expect(await screen.findByText('Manual cover candidate generated. Select the candidate to save.')).toBeInTheDocument();
     expect(await screen.findByAltText('Flattened cover candidate 3')).toBeInTheDocument();
-    expect(screen.getByLabelText('Candidate 3', { selector: 'input' })).toBeChecked();
+    expect(screen.getByRole('radio', { name: 'Manual candidate' })).toBeChecked();
+    expect(screen.getByAltText('Original cover')).toHaveAttribute('src', 'blob:source');
+    expect(screen.queryByAltText('AI-flattened cover candidate')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('radio', { name: 'AI candidate' }));
+    expect(await screen.findByAltText('AI-flattened cover candidate')).toBeInTheDocument();
+    expect(screen.queryByAltText('Flattened cover candidate 3')).not.toBeInTheDocument();
+    expect(fetchMock.mock.calls.filter(([url]) => String(url).endsWith('/source'))).toHaveLength(1);
     const manualRequest = fetchMock.mock.calls.find(([url]) => String(url).endsWith('/manual-candidate'));
     expect(manualRequest?.[1]?.method).toBe('POST');
     expect(JSON.parse(String(manualRequest?.[1]?.body))).toEqual({
@@ -602,43 +524,28 @@ describe('CoverFlatteningDialog', () => {
     });
   });
 
-  it('offers manual point selection when automatic detection returns no candidates', async () => {
-    const manualCandidate = {
-      aspect_ratio: 0.8,
-      aspect_ratio_method: 'edge_average',
-      construction: 'manual corner selection',
-      height: 500,
-      index: 3,
-      square_snapped: false,
-      vanishing_confidence: 0,
-      width: 400
-    };
-    const failedWorkflow = {
-      automatic_error: 'Flattening must return one or two cover candidates.',
-      candidates: [],
-      created_at: '2026-07-11T12:00:00.000Z',
-      expires_at: '2026-07-11T12:30:00.000Z',
-      item_id: 77,
-      perspective: null,
-      source_field: 'image_url',
-      store_item_id: null,
-      workflow_id: 'flatten-fallback-77'
-    };
+  it.each([
+    ['/ai-candidate', 'AI could not identify all four front cover corners.'],
+    ['/candidates/4', 'AI preview unavailable.']
+  ])('can save a manually selected cover when %s fails', async (failedEndpoint, error) => {
+    const onAccepted = vi.fn();
+    const aiFailed = failedEndpoint === '/ai-candidate';
     fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
       const url = String(input);
-      if (url.endsWith('/admin/cover-flattening-workflows/items')) {
-        return jsonResponse({ data: failedWorkflow }, 201);
+      if (url.endsWith(failedEndpoint)) {
+        return jsonResponse({ error: { message: error } }, 422);
       }
-      if (url.endsWith('/admin/cover-flattening-workflows/flatten-fallback-77/source')) {
-        return imageResponse('source');
+      if (url.endsWith('/flatten-77/manual-candidate')) {
+        const candidates = aiFailed ? [manualCandidate] : [manualCandidate, aiCandidate];
+        return jsonResponse({ data: { ...itemWorkflow, candidates } });
       }
-      if (url.endsWith('/admin/cover-flattening-workflows/flatten-fallback-77/manual-candidate')) {
-        return jsonResponse({ data: { ...failedWorkflow, candidates: [manualCandidate] } });
-      }
-      if (url.endsWith('/admin/cover-flattening-workflows/flatten-fallback-77/candidates/3')) {
+      if (url.endsWith('/flatten-77/candidates/3')) {
         return imageResponse('candidate');
       }
-      throw new Error(`Unexpected request: ${url}`);
+      if (url.endsWith('/flatten-77/accept')) {
+        return jsonResponse({ data: { item_id: 77, target_field: 'image_url' } });
+      }
+      return itemWorkflowResponse(url);
     });
 
     render(
@@ -649,16 +556,18 @@ describe('CoverFlatteningDialog', () => {
           sources: [{ field: 'image_url', url: 'https://example.com/box.jpg' }],
           title: 'Fallback Box'
         }}
-        onAccepted={() => undefined}
+        onAccepted={onAccepted}
         onClose={() => undefined}
       />
     );
 
-    expect(await screen.findByText(/Automatic point selection could not find a usable cover/)).toBeInTheDocument();
-    expect(screen.getByText(/Flattening must return one or two cover candidates/)).toBeInTheDocument();
-    expect(screen.queryByText('Output aspect ratio')).not.toBeInTheDocument();
-    expect(screen.queryByText('Save selected candidate as')).not.toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Accept candidate' })).not.toBeInTheDocument();
+    expect(await screen.findByText(error)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Generate with AI' })).toBeEnabled();
+    if (aiFailed) {
+      expect(screen.queryByText('Output aspect ratio')).not.toBeInTheDocument();
+      expect(screen.queryByText('Save selected candidate as')).not.toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: 'Accept candidate' })).not.toBeInTheDocument();
+    }
 
     const selectManuallyButton = screen.getByRole('button', { name: 'Select points manually' });
     expect(selectManuallyButton).toBeEnabled();
@@ -669,13 +578,33 @@ describe('CoverFlatteningDialog', () => {
     await selectManualCorner(30, 100, 'Fallback Box');
     fireEvent.click(screen.getByRole('button', { name: 'Generate manual candidate' }));
 
-    expect(await screen.findByText('Manual cover candidate generated. Select the candidate to save.')).toBeInTheDocument();
     expect(await screen.findByAltText('Flattened cover candidate 3')).toBeInTheDocument();
+    expect(screen.queryByText(error)).not.toBeInTheDocument();
     expect(screen.getByText('Output aspect ratio')).toBeInTheDocument();
     expect(screen.getByText('Save selected candidate as')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Accept candidate' })).toBeInTheDocument();
+    fireEvent.click(screen.getByLabelText('Image', { selector: 'input' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Accept candidate' }));
+    await waitFor(() => expect(onAccepted).toHaveBeenCalledWith({ item_id: 77, target_field: 'image_url' }));
+    const acceptRequest = fetchMock.mock.calls.find(([url]) => String(url).endsWith('/flatten-77/accept'));
+    expect(JSON.parse(String(acceptRequest?.[1]?.body))).toMatchObject({ candidate_index: 3 });
   });
 });
+
+function itemWorkflowResponse(url: string, workflow = itemWorkflow) {
+  if (url.endsWith('/cover-flattening-workflows/items') || url.endsWith('/cover-flattening-workflows/store-items')) {
+    return jsonResponse({ data: workflow }, 201);
+  }
+  if (url.endsWith(`/${workflow.workflow_id}/source`)) {
+    return imageResponse('source');
+  }
+  if (url.endsWith(`/${workflow.workflow_id}/ai-candidate`)) {
+    return jsonResponse({ data: { ...workflow, candidates: [aiCandidate] } }, 201);
+  }
+  if (url.endsWith(`/${workflow.workflow_id}/candidates/4`)) {
+    return imageResponse('candidate');
+  }
+  throw new Error(`Unexpected request: ${url}`);
+}
 
 async function manualPointSurface(imageTitle = 'Coffee Rush'): Promise<HTMLElement> {
   await screen.findByAltText(`Source box image for ${imageTitle}`);
@@ -720,7 +649,7 @@ function jsonResponse(payload: unknown, status = 200): Response {
 
 function imageResponse(body: string): Response {
   return new Response(body, {
-    headers: { 'Content-Type': 'image/png' },
+    headers: { 'Content-Type': body === 'source' ? 'image/jpeg' : 'image/png' },
     status: 200
   });
 }

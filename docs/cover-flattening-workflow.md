@@ -1,6 +1,6 @@
 # Automatic Cover Flattening Workflow
 
-The admin application's **Flatten cover** dialog offers heuristic detection, AI corner detection, and manual corner selection. The separate manual/GIMP cover workflow is also available.
+The admin application's **Flatten cover** dialog starts AI corner detection as soon as a source is chosen. With one source, clicking **Flatten cover** starts detection immediately. Manual corner selection and the separate manual/GIMP cover workflow remain available.
 
 ## Entry points
 
@@ -10,9 +10,9 @@ The admin application's **Flatten cover** dialog offers heuristic detection, AI 
 
 ## Workflow
 
-1. The admin service downloads the source image into an ephemeral workflow directory.
-2. Heuristic detection runs `python -m ludora.box_silhouette` using the configured discovery Python and package directory. It produces one candidate for a two-face perspective or two for a three-face perspective.
-3. **Generate with AI** sends the selected original public image URL to the private CodexAPI and asks for the four visible front cover corners. The service validates the response and uses the same Python warp as manual corner selection. The AI candidate appears alongside any existing candidates. The source chooser can start with AI directly, and the downloaded source stays available for manual selection if detection fails.
+1. When several sources are available, select one and click **Generate with AI**. The dialog starts the workflow with `skip_automatic: true` and the admin service downloads the source image into an ephemeral workflow directory.
+2. The service sends the selected original public image URL to the private CodexAPI and asks for the four visible front cover corners. It validates the response and uses the same Python warp as manual corner selection.
+3. Compare the original on the left with the selected candidate on the right. On small screens the original appears above the candidate. **Generate with AI** retries detection and **Select points manually** opens the four-corner selector, even if AI detection failed. When both results exist, use the radio buttons to change the preview and choose which one to save.
 4. Candidate generation preserves the complete warped cover with no automatic border trim. The administrator can trim all four borders symmetrically in 0.1% steps, starting at 0%, and chooses `image_url` or `image_url_es` as the destination.
 5. The service applies the selected trim and aspect ratio, then converts the candidate to WebP and progressively reduces quality and dimensions until it is strictly smaller than 100 KB.
 6. It uploads the file with an immutable, content-hashed S3 key, updates the selected item image field, and removes the temporary workflow directory.
@@ -46,4 +46,4 @@ It also uses:
 - `POST /admin/cover-flattening-workflows/:workflowId/accept`
 - `DELETE /admin/cover-flattening-workflows/:workflowId`
 
-The two workflow start endpoints accept the optional boolean `skip_automatic` for starting with the source download alone.
+The two workflow start endpoints accept the optional boolean `skip_automatic` for starting with the source download alone. Heuristic detection through `python -m ludora.box_silhouette` remains implemented. The dialog disables it with `ENABLE_HEURISTIC_CANDIDATES` in `CoverFlatteningDialog.tsx`.
