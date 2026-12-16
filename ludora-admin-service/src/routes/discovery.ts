@@ -18,7 +18,6 @@ import {
   type ProductDetailsExtractionResult
 } from '../productDetailsExtraction/productDetailsExtractionService.js';
 import { createTraceLoggerFromHeaders } from '../trace.js';
-import { storeItemStatisticsAggregateSql, storeItemStatisticsFields } from '../storeItemStatistics.js';
 import { parsePagination } from './pagination.js';
 import { storeSelect } from './stores.js';
 
@@ -660,24 +659,14 @@ const cleanStoresTableConfig: TableQueryConfig = {
     platform: columnSql('platform'),
     state: columnSql('state'),
     status: columnSql('status'),
-    ...Object.fromEntries(storeItemStatisticsFields.map((field) => [field, {
-      ...columnSql(`store_item_statistics.${field}`),
-      // Store IDs make OFFSET pages deterministic when item counts are tied.
-      sortSql: `(store_item_statistics.${field}, stores.id)`
-    }])),
     updated_at: columnSql('updated_at'),
     update_active: columnSql('update_active'),
     website_url: columnSql('website_url')
   },
   defaultSortColumnId: 'canonical_domain',
   defaultSortDirection: 'asc',
-  fromSql: `from stores
-    left join lateral (
-      select ${storeItemStatisticsAggregateSql}
-      from store_items si
-      where si.store_id = stores.id
-    ) store_item_statistics on true`,
-  selectSql: `${storeSelect}, ${storeItemStatisticsFields.map((field) => `store_item_statistics.${field}`).join(', ')}`
+  fromSql: 'from stores',
+  selectSql: storeSelect
 };
 
 const frontPageCategoriesTableConfig: TableQueryConfig = {

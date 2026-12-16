@@ -5,20 +5,9 @@ import { createApp } from '../app.js';
 import type { Database } from '../db.js';
 import type { StoreProfileDetectionService } from '../storeProfileDetection/storeProfileDetectionService.js';
 
-const statisticsFields = [
-  'total_items',
-  'boardgame_true_confirmed_true',
-  'boardgame_true_confirmed_false',
-  'boardgame_false_confirmed_true',
-  'boardgame_false_confirmed_false',
-  'confirmed_boardgame_listed',
-  'confirmed_boardgame_pending',
-  'confirmed_boardgame_rejected'
-];
-
 describe('stores routes', () => {
-  it('includes all item statistics in paginated stores without per-store queries', async () => {
-    const rows = [{ id: 42, name: 'Example', total_items: 31 }, { id: 43, name: 'Empty', total_items: 0 }];
+  it('paginates and counts stores without querying store items', async () => {
+    const rows = [{ id: 42, name: 'Example' }, { id: 43, name: 'Empty' }];
     const queries: Array<{ params?: unknown[]; sql: string }> = [];
     const database: Database = {
       query: async (sql, params) => {
@@ -34,25 +23,9 @@ describe('stores routes', () => {
     expect(queries).toHaveLength(2);
     const sql = normalizeSql(queries[0]?.sql ?? '');
     expect(sql).toContain('active, discovery_active, update_active');
-    expect(sql).toContain('left join lateral (select count(si.id)::integer as total_items');
-    expect(sql).toContain('from store_items si where si.store_id = stores.id) store_item_statistics on true');
-    for (const field of statisticsFields) {
-      expect(sql).toContain(`store_item_statistics.${field}`);
-    }
-    for (const [boardgame, confirmed, field] of [
-      ['true', 'true', 'boardgame_true_confirmed_true'],
-      ['true', 'false', 'boardgame_true_confirmed_false'],
-      ['false', 'true', 'boardgame_false_confirmed_true'],
-      ['false', 'false', 'boardgame_false_confirmed_false']
-    ]) {
-      expect(sql).toContain(
-        `count(si.id) filter (where si.is_boardgame = ${boardgame} and si.is_boardgame_confirmed = ${confirmed})::integer as ${field}`
-      );
-    }
-    for (const status of ['listed', 'pending', 'rejected']) {
-      expect(sql).toContain(
-        `count(si.id) filter (where si.is_boardgame = true and si.is_boardgame_confirmed = true and si.listing_status = '${status}')::integer as confirmed_boardgame_${status}`
-      );
+    expect(sql).toContain('from stores order by canonical_domain asc');
+    for (const query of queries) {
+      expect(normalizeSql(query.sql)).not.toMatch(/store_items|store_item_statistics|total_items|boardgame/);
     }
     expect(sql).not.toContain('store_active');
     expect(sql).not.toContain('unlisted');
@@ -74,54 +47,20 @@ describe('stores routes', () => {
     expect(params?.[0]).toBe('%false%');
   });
 
-  it.each(statisticsFields)('sorts %s numerically and retains text-filter semantics', async (field) => {
-    const queries: Array<{ params?: unknown[]; sql: string }> = [];
-    const database: Database = {
-      query: async (sql, params) => {
-        queries.push({ params, sql });
-        return { rows: normalizeSql(sql).startsWith('select count(*)') ? [{ total: 0 }] : [] };
-      }
-    };
-
-    const response = await request(createApp({ database })).get('/stores').query({
+  it('ignores obsolete item count sorting and filtering on the stores list', async () => {
+    const query = vi.fn<Database['query']>(async () => ({ rows: [] }));
+    const response = await request(createApp({ database: { query } })).get('/stores').query({
       page: 0,
       page_size: 25,
-      sort: field,
+      sort: 'total_items',
       sort_direction: 'desc',
-      [`filter_${field}`]: '1%_'
+      filter_confirmed_boardgame_listed: '11'
     });
 
     expect(response.status).toBe(200);
-    expect(normalizeSql(queries[0]?.sql ?? '')).toContain(`order by (store_item_statistics.${field}, stores.id) desc`);
-    for (const query of queries) {
-      expect(normalizeSql(query.sql)).toContain(`where coalesce((store_item_statistics.${field})::text, '') ilike $1 escape '\\'`);
-    }
-    expect(queries[0]?.params).toEqual(['%1\\%\\_%', 25, 0]);
-    expect(queries[1]?.params).toEqual(['%1\\%\\_%']);
-  });
-
-  it('orders ascending metric pages by the unique store ID when counts are tied', async () => {
-    const queries: Array<{ params?: unknown[]; sql: string }> = [];
-    const database: Database = {
-      query: async (sql, params) => {
-        queries.push({ params, sql });
-        return { rows: normalizeSql(sql).startsWith('select count(*)') ? [{ total: 20 }] : [] };
-      }
-    };
-
-    for (const page of [0, 1]) {
-      const response = await request(createApp({ database })).get('/stores').query({
-        page, page_size: 3, sort: 'total_items', sort_direction: 'asc'
-      });
-      expect(response.status).toBe(200);
-    }
-
-    const rowQueries = queries.filter(({ sql }) => !normalizeSql(sql).startsWith('select count(*)'));
-    expect(rowQueries).toHaveLength(2);
-    for (const query of rowQueries) {
-      expect(normalizeSql(query.sql)).toContain('order by (store_item_statistics.total_items, stores.id) asc');
-    }
-    expect(rowQueries.map(({ params }) => params)).toEqual([[3, 0], [3, 3]]);
+    expect(normalizeSql(query.mock.calls[0][0])).toContain('from stores order by canonical_domain asc');
+    expect(query.mock.calls[0][1]).toEqual([25, 0]);
+    expect(query.mock.calls[1][1]).toEqual([]);
   });
 
   it('keeps the unpaginated store-options response free of item aggregation', async () => {

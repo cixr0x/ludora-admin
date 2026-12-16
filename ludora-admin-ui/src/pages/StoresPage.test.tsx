@@ -8,40 +8,39 @@ describe('StoresPage', () => {
     vi.restoreAllMocks();
   });
 
-  it('shows all eight numeric columns after Domain using only the paginated list request', async () => {
+  it('lists stores without item statistics or additional requests', async () => {
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
-      if (pathOf(String(input)) === '/stores') return jsonResponse([{ ...exampleStore, ...exampleStatistics }]);
+      if (pathOf(String(input)) === '/stores') return jsonResponse([exampleStore]);
       throw new Error(`Unexpected request: ${input}`);
     });
     render(<StoresPage />);
 
     const table = await screen.findByRole('table', { name: 'Stores' });
     const headers = within(table).getAllByRole('columnheader').map((cell) => cell.textContent);
-    expect(headers.slice(0, 14)).toEqual(['Public visibility', 'Automatic discovery', 'Item updates', 'Name', 'Domain', ...statisticsLabels, 'Website']);
+    expect(headers.slice(0, 6)).toEqual(['Public visibility', 'Automatic discovery', 'Item updates', 'Name', 'Domain', 'Website']);
+    for (const label of statisticsLabels) expect(headers).not.toContain(label);
     const row = screen.getByText('Example Juegos').closest('tr')!;
     const cells = within(row).getAllByRole('cell');
     expect(cells.slice(0, 3).map((cell) => cell.textContent)).toEqual(['Visible', 'Disabled', 'Enabled']);
-    expect(cells.slice(5, 13).map((cell) => cell.textContent)).toEqual(['31', '17', '7', '2', '5', '11', '3', '2']);
-    for (const cell of cells.slice(5, 13)) expect(cell).toHaveStyle({ textAlign: 'right' });
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(new URL(String(fetchMock.mock.calls[0][0])).searchParams.get('page')).toBe('0');
   });
 
-  it('requests server-side statistics sorting and text filtering from the Stores table', async () => {
+  it('requests server-side sorting and text filtering for the remaining store columns', async () => {
     const user = userEvent.setup();
-    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => jsonResponse([{ ...exampleStore, ...exampleStatistics }]));
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => jsonResponse([exampleStore]));
     render(<StoresPage />);
     await screen.findByText('Example Juegos');
 
-    await user.click(screen.getByRole('button', { name: 'Total items' }));
-    await waitFor(() => expect(new URL(String(fetchMock.mock.lastCall?.[0])).searchParams.get('sort')).toBe('total_items'));
-    await user.type(screen.getByLabelText('Filter Confirmed boardgames: Listed'), '11');
+    await user.click(screen.getByRole('button', { name: 'Name' }));
+    await waitFor(() => expect(new URL(String(fetchMock.mock.lastCall?.[0])).searchParams.get('sort')).toBe('name'));
+    await user.type(screen.getByLabelText('Filter Country'), 'Me');
 
-    await waitFor(() => expect(new URL(String(fetchMock.mock.lastCall?.[0])).searchParams.get('filter_confirmed_boardgame_listed')).toBe('11'));
+    await waitFor(() => expect(new URL(String(fetchMock.mock.lastCall?.[0])).searchParams.get('filter_country')).toBe('Me'));
     expect(new URL(String(fetchMock.mock.lastCall?.[0])).searchParams.get('sort_direction')).toBe('asc');
   });
 
-  it('keeps the original mobile preview and reveals all statistics when expanded', async () => {
+  it('loads item statistics on mobile only after opening store details', async () => {
     const user = userEvent.setup();
     const originalMatchMedia = window.matchMedia;
     Object.defineProperty(window, 'matchMedia', {
@@ -52,8 +51,8 @@ describe('StoresPage', () => {
         removeEventListener: vi.fn(), removeListener: vi.fn()
       }))
     });
-    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
-      if (pathOf(String(input)) === '/stores') return jsonResponse([{ ...exampleStore, ...exampleStatistics }]);
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      if (pathOf(String(input)) === '/stores') return jsonResponse([exampleStore]);
       if (pathOf(String(input)) === '/stores/12/item-statistics') return jsonResponse(exampleStatistics);
       throw new Error(`Unexpected request: ${input}`);
     });
@@ -61,13 +60,14 @@ describe('StoresPage', () => {
       render(<StoresPage />);
       const cards = await screen.findByRole('list', { name: 'Stores cards' });
       expect(within(cards).getByText('Website')).toBeVisible();
-      expect(within(cards).getByText('Total items')).not.toBeVisible();
       await user.click(within(cards).getByRole('button', { name: /Show .* more fields/ }));
-      for (const label of statisticsLabels) expect(within(cards).getByText(label)).toBeVisible();
-      expect(within(cards).getByText('31')).toBeVisible();
+      expect(within(cards).getByText('Country')).toBeVisible();
+      for (const label of statisticsLabels) expect(within(cards).queryByText(label)).not.toBeInTheDocument();
+      expect(fetchMock).toHaveBeenCalledTimes(1);
       await user.click(within(cards).getByRole('button', { name: 'Edit Example Juegos' }));
       expect(screen.getByRole('heading', { name: 'Edit Store' })).toBeInTheDocument();
-      expect(await screen.findByRole('region', { name: 'Store item statistics' })).toBeInTheDocument();
+      const statistics = await screen.findByRole('region', { name: 'Store item statistics' });
+      expect(await within(statistics).findByText('31')).toBeVisible();
     } finally {
       Object.defineProperty(window, 'matchMedia', { configurable: true, value: originalMatchMedia });
     }
@@ -221,7 +221,6 @@ describe('StoresPage', () => {
         return jsonResponse([
           {
             active: true,
-            ...exampleStatistics,
             canonical_domain: 'example.mx',
             city: 'Ciudad de Mexico',
             country: 'Mexico',
@@ -273,7 +272,7 @@ describe('StoresPage', () => {
 
     expect(await screen.findByText('Example Updated')).toBeInTheDocument();
     const updatedRow = screen.getByText('Example Updated').closest('tr')!;
-    expect(within(updatedRow).getAllByRole('cell').slice(5, 13).map((cell) => cell.textContent)).toEqual(['31', '17', '7', '2', '5', '11', '3', '2']);
+    expect(within(updatedRow).getByText('shopify')).toBeInTheDocument();
     const patchCall = fetchMock.mock.calls.find(([url, init]) => String(url).endsWith('/stores/12') && init?.method === 'PATCH');
     expect(JSON.parse(String(patchCall?.[1]?.body))).toMatchObject({
       active: false,
@@ -336,7 +335,8 @@ describe('StoresPage', () => {
 
     expect(await screen.findByText('New Store')).toBeInTheDocument();
     const createdRow = screen.getByText('New Store').closest('tr')!;
-    expect(within(createdRow).getAllByRole('cell').slice(5, 13).map((cell) => cell.textContent)).toEqual(['0', '0', '0', '0', '0', '0', '0', '0']);
+    expect(within(createdRow).getByText('woocommerce')).toBeInTheDocument();
+    expect(fetchMock.mock.calls.some(([input]) => pathOf(String(input)).endsWith('/item-statistics'))).toBe(false);
     const createCall = fetchMock.mock.calls.find(
       ([url, init]) => pathOf(String(url)) === '/stores' && init?.method === 'POST'
     );
