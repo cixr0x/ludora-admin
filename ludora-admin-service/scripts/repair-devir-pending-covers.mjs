@@ -266,8 +266,10 @@ function isTransientFailure(message) {
 function retryKind(state, id) {
   if (!state?.processed || !state.without_additional_items || state.listing_status !== 'PENDING') return null;
   const verifiedCleanupFailure = id === '186681' && state.processing_error === '500 Codex process could not be terminated.';
+  const verifiedInvalidOutputFailure = ['186380', '186747'].includes(id)
+    && state.processing_error === '500 Codex command returned invalid output.';
   if (!state.item_id && state.match_source === '' && !state.auto_list_status
-    && (isTransientFailure(state.processing_error) || verifiedCleanupFailure)) {
+    && (isTransientFailure(state.processing_error) || verifiedCleanupFailure || verifiedInvalidOutputFailure)) {
     return 'match';
   }
   const linked = state.item_id && ['LOCAL', 'BGG'].includes(state.match_source);
