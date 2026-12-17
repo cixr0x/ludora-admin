@@ -112,7 +112,32 @@ function replayRequestId(row) {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-8${hex.slice(13, 16)}-a${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
 }
 
-async function requestMatch(row, token) {
+async function matcherAuthHeaders() {
+  const token = process.env.LUDORA_INTERNAL_API_TOKEN?.trim();
+  if (token) return { 'X-Ludora-Internal-Token': token };
+
+  const username = process.env.ADMIN_USERNAME?.trim();
+  const password = process.env.ADMIN_PASSWORD?.trim();
+  if (!username || !password) throw new Error('ADMIN_USERNAME and ADMIN_PASSWORD are required for session authentication');
+
+  const login = await fetch(`${adminUrl}/admin/auth/login`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    signal: AbortSignal.timeout(20_000),
+    redirect: 'error',
+    body: JSON.stringify({ username, password })
+  });
+  const setCookie = login.headers.get('set-cookie') ?? '';
+  const cookie = setCookie.split(';', 1)[0];
+  await login.body?.cancel();
+  if (!login.ok) throw new Error(`Admin session login failed with HTTP ${login.status}`);
+  if (!cookie || !/;\s*secure/i.test(setCookie) || !/;\s*httponly/i.test(setCookie)) {
+    throw new Error('Admin session login did not return the expected secure session cookie');
+  }
+  return { cookie };
+}
+
+async function requestMatch(row, authHeaders) {
   const requestId = replayRequestId(row);
   const url = `${adminUrl}/discovery/listings/${row.id}/confirm-boardgame`;
   for (let attempt = 1; attempt <= maxMatchAttempts; attempt++) {
@@ -123,8 +148,8 @@ async function requestMatch(row, token) {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'X-Ludora-Internal-Token': token,
-          'X-Ludora-Match-Request-Id': requestId
+          'X-Ludora-Match-Request-Id': requestId,
+          ...authHeaders
         },
         body: JSON.stringify({ confirmation_source: 'automated' }),
         redirect: 'error',
@@ -144,7 +169,7 @@ async function requestMatch(row, token) {
   }
 }
 
-async function replayCovers(client, rows, token) {
+async function replayCovers(client, rows, authHeaders) {
   const summary = { replayed: 0, listed: 0, alreadyProcessed: 0, failed: 0 };
   for (const row of rows) {
     try {
@@ -161,7 +186,7 @@ async function replayCovers(client, rows, token) {
       }
       if (!state?.ready) throw new Error('Listing is no longer in the expected repaired state');
 
-      const result = await requestMatch(row, token);
+      const result = await requestMatch(row, authHeaders);
       if (result?.processing_error) throw new Error(result.processing_error);
       if (!result?.processed_at) throw new Error('Matcher returned without recording a result');
       if (result.auto_list_result?.status === 'ERROR') throw new Error('Auto-list evaluation failed');
@@ -202,8 +227,7 @@ async function main() {
   dotenv.config({ path: fileURLToPath(new URL('../.env', import.meta.url)), quiet: true });
   const databaseUrl = process.env.LUDORA_DATABASE_URL?.trim();
   if (!databaseUrl) throw new Error('LUDORA_DATABASE_URL is required');
-  const token = process.env.LUDORA_INTERNAL_API_TOKEN?.trim();
-  if (phase === 'replay' && !token) throw new Error('LUDORA_INTERNAL_API_TOKEN is required for replay');
+  const authHeaders = phase === 'replay' ? await matcherAuthHeaders() : undefined;
 
   const client = new pg.Client({
     connectionString: databaseUrl,
@@ -215,7 +239,7 @@ async function main() {
   await client.connect();
   try {
     if (phase === 'apply') await applyCovers(client, rows, manifest);
-    else await replayCovers(client, rows, token);
+    else await replayCovers(client, rows, authHeaders);
   } finally {
     await client.end();
   }
