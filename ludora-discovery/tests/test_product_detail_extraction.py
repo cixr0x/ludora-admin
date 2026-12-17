@@ -397,6 +397,39 @@ class ProductDetailExtractionTests(unittest.TestCase):
             "https://caravanagameshop.com/wp-content/uploads/2024/05/kitchen_rush_1.png",
         )
 
+    def test_devir_mx_uses_the_main_cover_and_ignores_related_thumbnails(self):
+        origin = "https://devir.mx/wp-content/uploads/catan.jpg"
+        full_cover = "https://i0.wp.com/devir.mx/wp-content/uploads/catan.jpg?fit=1200%2C1200&amp;ssl=1"
+        preview = "/wp-content/uploads/catan-preview.jpg"
+        for main_image, expected_image in (
+            (f'<img class="woocommerce-main-image img-responsive" src="{preview}" href="{full_cover}">', origin),
+            (f'<img class="woocommerce-main-image img-responsive" src="{preview}">', f"https://devir.mx{preview}"),
+            ("", ""),
+        ):
+            with self.subTest(main_image=main_image):
+                html = f"""
+                  <h1>Catan El Juego</h1>
+                  <div class="product-images images">
+                    <div class="product-image-slider owl-carousel">
+                      {main_image}
+                      <img class="img-responsive" src="/uploads/components.jpg">
+                    </div>
+                  </div>
+                  <section class="related products">
+                    <img class="wp-post-image" src="/uploads/catan-expansion.jpg" alt="Catan El Juego">
+                  </section>
+                """
+                record = extract_product_detail_candidate(
+                    html,
+                    "https://devir.mx/producto/catan-el-juego/",
+                    111,
+                    "https://devir.mx/sitemap.xml",
+                )
+
+                self.assertIsNotNone(record)
+                assert record is not None
+                self.assertEqual(record.image_url, expected_image)
+
     def test_prefers_visible_product_heading_over_suffixed_meta_title(self):
         html = """
         <html lang="es-MX">

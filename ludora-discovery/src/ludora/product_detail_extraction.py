@@ -129,7 +129,7 @@ class LanguageDetection:
 class ProductDetailParser(HTMLParser):
     def __init__(self, base_url: str):
         super().__init__(convert_charrefs=True)
-        self.base_url = base_url
+        self._is_devir_mx = urlparse(base_url).hostname in {"devir.mx", "www.devir.mx"}
         self.language = ""
         self.meta: dict[str, str] = {}
         self.text_nodes: list[str] = []
@@ -200,10 +200,16 @@ class ProductDetailParser(HTMLParser):
                 self._append_product_image_url(href)
         if normalized_tag == "img":
             image_url = _image_url_from_attrs(attr)
-            alt_text = attr.get("alt", "").strip()
-            self._append_image_candidate(alt_text, image_url)
-            if self._product_image_depth or _is_product_image_tag(class_value, attr):
-                self._append_product_image_url(image_url)
+            if self._is_devir_mx:
+                # Its related products use the generic WordPress thumbnail class.
+                if "woocommerce-main-image" in _class_tokens(class_value):
+                    self._append_product_image_url(_devir_main_image_url(attr, image_url))
+                elif self._product_image_depth:
+                    self._append_product_image_url(image_url)
+            else:
+                self._append_image_candidate(attr.get("alt", ""), image_url)
+                if self._product_image_depth or _is_product_image_tag(class_value, attr):
+                    self._append_product_image_url(image_url)
         if normalized_tag == "script":
             self._inside_script = True
             self._current_script_type = attr.get("type", "").casefold()
@@ -604,6 +610,17 @@ def _image_url_from_attrs(attrs: dict[str, str]) -> str:
         if value and not value.startswith("data:"):
             return value
     return _largest_srcset_url(attrs.get("srcset", ""))
+
+
+def _devir_main_image_url(attrs: dict[str, str], image_url: str) -> str:
+    # Devir's Porto theme stores the full cover in the image's href.
+    href = attrs.get("href", "").strip()
+    url = href if _looks_like_image_url(href) else image_url
+    parsed = urlparse(url)
+    # The WordPress image proxy can return 404 for covers available at Devir.
+    if parsed.hostname == "i0.wp.com" and parsed.path.startswith("/devir.mx/wp-content/uploads/"):
+        return f"https://{parsed.path[1:]}"
+    return url
 
 
 def _largest_srcset_url(srcset: str) -> str:
