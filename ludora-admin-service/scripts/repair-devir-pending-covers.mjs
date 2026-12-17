@@ -259,6 +259,7 @@ function retryTargets(rows, selections) {
 }
 
 function isTransientFailure(message) {
+  if (message === 'Connection terminated due to connection timeout') return true;
   return typeof message === 'string' && /^(?:(?:504 )?Codex command timed out|(?:503 )?Database temporarily unavailable|503 Service Unavailable|Request timed out|timeout exceeded when trying to connect|canceling statement due to statement timeout)\.?$/i.test(message.trim());
 }
 
@@ -267,7 +268,11 @@ function retryKind(state) {
   if (!state.item_id && state.match_source === '' && !state.auto_list_status && isTransientFailure(state.processing_error)) {
     return 'match';
   }
-  if (state.item_id && ['LOCAL', 'BGG'].includes(state.match_source) && !state.processing_error
+  const linked = state.item_id && ['LOCAL', 'BGG'].includes(state.match_source);
+  if (linked && state.auto_list_status === null && isTransientFailure(state.processing_error)) {
+    return 'linked-processing';
+  }
+  if (linked && !state.processing_error
     && state.auto_list_status === 'ERROR' && isTransientFailure(state.auto_list_reason)) {
     return 'auto-list';
   }
