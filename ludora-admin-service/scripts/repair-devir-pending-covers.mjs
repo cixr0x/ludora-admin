@@ -11,6 +11,7 @@ const matchRequestTimeoutMs = 180_000;
 const maxMatchAttempts = 4;
 const retryDelayMs = 2_500;
 const interruptedListingId = '186500';
+const approvedManifestSha256 = '4b7e967d1f275a3ff9d1f761a8c810d7b727549354cd95a41adafb13f52e1c59';
 
 const replayStateQuery = `
   select listing.processed_at is not null as processed,
@@ -37,6 +38,35 @@ const replayStateQuery = `
                where association.store_item_id = listing.id
            )
          ) as ready
+  from public.store_items as listing
+  join public.stores as store on store.id = listing.store_id
+  left join public.items as item on item.id = listing.item_id
+  where listing.id = $1
+    and store.id = 111
+    and store.canonical_domain = 'devir.mx'
+    and listing.source_url = $2
+    and listing.image_url = $3
+    and listing.store_active
+    and listing.is_boardgame
+`;
+
+const retryStateQuery = `
+  select listing.last_updated::text as revision,
+         listing.listing_status,
+         listing.item_id,
+         listing.match_source,
+         listing.processing_error,
+         listing.processed_at is not null as processed,
+         listing.auto_list_result ->> 'status' as auto_list_status,
+         listing.auto_list_result ->> 'reasoning' as auto_list_reason,
+         (
+           listing.auto_list_result is null
+           and coalesce(item.description_es, '') ~ '[^[:space:]]'
+         ) as missing_auto_list,
+         not exists (
+             select 1 from public.store_item_additional_items as association
+             where association.store_item_id = listing.id
+         ) as without_additional_items
   from public.store_items as listing
   join public.stores as store on store.id = listing.store_id
   left join public.items as item on item.id = listing.item_id
@@ -106,9 +136,12 @@ async function applyCovers(client, rows, manifest) {
   }
 }
 
-function replayRequestId(row) {
+function replayRequestId(row, retryRevision) {
   // Each reviewed row gets a stable request ID across retries and process restarts.
-  const hex = createHash('sha256').update(`devir-cover-repair:${row.id}:${row.last_updated}:${row.new_image_url}`).digest('hex');
+  const key = retryRevision
+    ? `devir-cover-repair-retry:${row.id}:${retryRevision}:${row.new_image_url}`
+    : `devir-cover-repair:${row.id}:${row.last_updated}:${row.new_image_url}`;
+  const hex = createHash('sha256').update(key).digest('hex');
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-8${hex.slice(13, 16)}-a${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
 }
 
@@ -137,8 +170,7 @@ async function matcherAuthHeaders() {
   return { cookie };
 }
 
-async function requestMatch(row, authHeaders) {
-  const requestId = replayRequestId(row);
+async function requestMatch(row, authHeaders, requestId = replayRequestId(row)) {
   const url = `${adminUrl}/discovery/listings/${row.id}/confirm-boardgame`;
   for (let attempt = 1; attempt <= maxMatchAttempts; attempt++) {
     let retryable;
@@ -213,32 +245,125 @@ async function replayCovers(client, rows, authHeaders) {
   if (summary.failed) process.exitCode = 1;
 }
 
+function retryTargets(rows, selections) {
+  const byId = new Map(rows.map(row => [row.id, row]));
+  const selected = new Set();
+  return selections.map(selection => {
+    const match = /^(\d+)@(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d{1,6})?[+-]\d{2}(?::\d{2})?)$/.exec(selection);
+    if (!match) throw new Error('Specify each retry as a quoted ID@last_updated using the exact PostgreSQL text');
+    const [, id, revision] = match;
+    if (!byId.has(id) || selected.has(id)) throw new Error(`Retry ID ${id} is absent from the approved manifest or duplicated`);
+    selected.add(id);
+    return { row: byId.get(id), revision };
+  });
+}
+
+function isTransientFailure(message) {
+  return typeof message === 'string' && /^(?:(?:504 )?Codex command timed out|(?:503 )?Database temporarily unavailable|503 Service Unavailable|Request timed out|timeout exceeded when trying to connect|canceling statement due to statement timeout)\.?$/i.test(message.trim());
+}
+
+function retryKind(state) {
+  if (!state?.processed || !state.without_additional_items || state.listing_status !== 'PENDING') return null;
+  if (!state.item_id && state.match_source === '' && !state.auto_list_status && isTransientFailure(state.processing_error)) {
+    return 'match';
+  }
+  if (state.item_id && ['LOCAL', 'BGG'].includes(state.match_source) && !state.processing_error
+    && state.auto_list_status === 'ERROR' && isTransientFailure(state.auto_list_reason)) {
+    return 'auto-list';
+  }
+  return null;
+}
+
+function retryCompletionError(state) {
+  if (!state?.processed) return 'Matcher did not record an outcome for the corrected cover';
+  if (state.processing_error) return state.processing_error;
+  if (state.auto_list_status === 'ERROR') return state.auto_list_reason || 'Auto-list evaluation failed';
+  if (state.missing_auto_list) return 'Translated catalog item still has no auto-list result';
+  if (!['PENDING', 'LISTED'].includes(state.listing_status)) return 'Listing workflow status changed';
+  if (state.item_id && ['LOCAL', 'BGG'].includes(state.match_source)) return null;
+  if (!state.item_id && state.match_source === 'NONE') return null;
+  return 'Matcher did not store a consistent catalog match outcome';
+}
+
+async function retryCovers(client, targets, authHeaders) {
+  const summary = { retried: 0, listed: 0, alreadyProcessed: 0, failed: 0 };
+  for (const { row, revision } of targets) {
+    try {
+      const params = [row.id, row.source_url, row.new_image_url];
+      const { rows: [state] } = await client.query(retryStateQuery, params);
+      if (!state) throw new Error('Listing no longer has the exact approved corrected cover, source, and active Devir store');
+      if (state.revision !== revision) {
+        const problem = retryCompletionError(state);
+        if (problem) throw new Error(`Recorded state changed after the pinned failure: ${problem}`);
+        summary.alreadyProcessed++;
+        console.log(JSON.stringify({ id: row.id, outcome: 'already_processed', listingStatus: state.listing_status }));
+        continue;
+      }
+      const kind = retryKind(state);
+      if (!kind) throw new Error('Pinned listing does not have an eligible recorded transient failure');
+
+      let requestError;
+      try {
+        await requestMatch(row, authHeaders, replayRequestId(row, revision));
+      } catch (error) {
+        requestError = error;
+      }
+      const { rows: [outcome] } = await client.query(retryStateQuery, params);
+      if (outcome?.revision === revision) {
+        throw requestError ?? new Error('Matcher left the original recorded failure unchanged');
+      }
+      const problem = retryCompletionError(outcome);
+      if (problem) throw new Error(problem);
+      summary.retried++;
+      if (outcome.listing_status === 'LISTED') summary.listed++;
+      console.log(JSON.stringify({
+        id: row.id,
+        outcome: 'retried',
+        kind,
+        listingStatus: outcome.listing_status,
+        matchSource: outcome.match_source,
+        autoListStatus: outcome.auto_list_status
+      }));
+    } catch (error) {
+      summary.failed++;
+      console.error(JSON.stringify({ id: row.id, outcome: 'failed', error: error.message }));
+    }
+  }
+  console.log(JSON.stringify({ phase: 'retry', ...summary }));
+  if (summary.failed) process.exitCode = 1;
+}
+
 async function main() {
   const [phase, manifestPath, ...extra] = process.argv.slice(2);
-  if (!['validate', 'apply', 'replay'].includes(phase) || !manifestPath || extra.length) {
-    throw new Error('Usage: node repair-devir-pending-covers.mjs <validate|apply|replay> <manifest.json>');
+  const retry = phase === 'retry';
+  if (!manifestPath || (retry ? !extra.length : !['validate', 'apply', 'replay'].includes(phase) || extra.length)) {
+    throw new Error('Usage: node repair-devir-pending-covers.mjs <validate|apply|replay> <manifest.json> or retry <manifest.json> "ID@last_updated" ...');
   }
 
   const manifest = await readFile(manifestPath, 'utf8');
   const rows = parseManifest(manifest);
-  console.log(JSON.stringify({ phase, manifestSha256: createHash('sha256').update(manifest).digest('hex'), rows: rows.length }));
+  const manifestSha256 = createHash('sha256').update(manifest).digest('hex');
+  if (retry && manifestSha256 !== approvedManifestSha256) throw new Error('Retry requires the original approved Devir cover repair manifest');
+  const targets = retry ? retryTargets(rows, extra) : [];
+  console.log(JSON.stringify({ phase, manifestSha256, rows: rows.length }));
   if (phase === 'validate') return;
 
   dotenv.config({ path: fileURLToPath(new URL('../.env', import.meta.url)), quiet: true });
   const databaseUrl = process.env.LUDORA_DATABASE_URL?.trim();
   if (!databaseUrl) throw new Error('LUDORA_DATABASE_URL is required');
-  const authHeaders = phase === 'replay' ? await matcherAuthHeaders() : undefined;
+  const authHeaders = phase === 'apply' ? undefined : await matcherAuthHeaders();
 
   const client = new pg.Client({
     connectionString: databaseUrl,
     connectionTimeoutMillis: 10_000,
     statement_timeout: 30_000,
     ssl: process.env.PGSSLMODE === 'no-verify' ? { rejectUnauthorized: false } : undefined,
-    options: phase === 'replay' ? '-c default_transaction_read_only=on' : undefined
+    options: phase === 'apply' ? undefined : '-c default_transaction_read_only=on'
   });
   await client.connect();
   try {
     if (phase === 'apply') await applyCovers(client, rows, manifest);
+    else if (retry) await retryCovers(client, targets, authHeaders);
     else await replayCovers(client, rows, authHeaders);
   } finally {
     await client.end();
