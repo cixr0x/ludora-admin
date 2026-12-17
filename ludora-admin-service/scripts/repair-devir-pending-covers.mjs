@@ -263,9 +263,11 @@ function isTransientFailure(message) {
   return typeof message === 'string' && /^(?:(?:504 )?Codex command timed out|(?:503 )?Database temporarily unavailable|503 Service Unavailable|Request timed out|timeout exceeded when trying to connect|canceling statement due to statement timeout)\.?$/i.test(message.trim());
 }
 
-function retryKind(state) {
+function retryKind(state, id) {
   if (!state?.processed || !state.without_additional_items || state.listing_status !== 'PENDING') return null;
-  if (!state.item_id && state.match_source === '' && !state.auto_list_status && isTransientFailure(state.processing_error)) {
+  const verifiedCleanupFailure = id === '186681' && state.processing_error === '500 Codex process could not be terminated.';
+  if (!state.item_id && state.match_source === '' && !state.auto_list_status
+    && (isTransientFailure(state.processing_error) || verifiedCleanupFailure)) {
     return 'match';
   }
   const linked = state.item_id && ['LOCAL', 'BGG'].includes(state.match_source);
@@ -304,7 +306,7 @@ async function retryCovers(client, targets, authHeaders) {
         console.log(JSON.stringify({ id: row.id, outcome: 'already_processed', listingStatus: state.listing_status }));
         continue;
       }
-      const kind = retryKind(state);
+      const kind = retryKind(state, row.id);
       if (!kind) throw new Error('Pinned listing does not have an eligible recorded transient failure');
 
       let requestError;
