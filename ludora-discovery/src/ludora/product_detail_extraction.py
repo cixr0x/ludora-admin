@@ -126,10 +126,18 @@ class LanguageDetection:
     evidence: str = ""
 
 
+def is_godaddy_product_url(url: str) -> bool:
+    # Websites + Marketing uses this route irrespective of the store's domain or locale.
+    return bool(re.search(r"/ols/products/[^/]+/?$", urlparse(url).path, re.IGNORECASE))
+
+
 class ProductDetailParser(HTMLParser):
     def __init__(self, base_url: str):
         super().__init__(convert_charrefs=True)
         self._is_devir_mx = urlparse(base_url).hostname in {"devir.mx", "www.devir.mx"}
+        self.is_godaddy_product = is_godaddy_product_url(base_url)
+        self.godaddy_stock_signals: set[str] = set()
+        self._inside_godaddy_product_link = False
         self.language = ""
         self.meta: dict[str, str] = {}
         self.text_nodes: list[str] = []
@@ -167,6 +175,11 @@ class ProductDetailParser(HTMLParser):
         if normalized_tag in {"style", "noscript"} or _is_menu_cart_container(class_value):
             self._ignored_text_depth = 1
             return
+        if self.is_godaddy_product:
+            if normalized_tag == "a":
+                self._inside_godaddy_product_link = True
+            if not self._inside_godaddy_product_link:
+                self._capture_godaddy_stock_signal(normalized_tag, attr)
         if self._product_image_depth:
             self._product_image_depth += 1
         elif _is_product_image_container(class_value):
@@ -223,6 +236,8 @@ class ProductDetailParser(HTMLParser):
             if normalized_tag not in VOID_LIKE_TAGS:
                 self._ignored_text_depth -= 1
             return
+        if normalized_tag == "a":
+            self._inside_godaddy_product_link = False
         if normalized_tag == "script":
             if self._inside_script and "ld+json" in self._current_script_type:
                 script = "".join(self._script_parts).strip()
@@ -293,6 +308,23 @@ class ProductDetailParser(HTMLParser):
         if image_url and not image_url.startswith("data:") and (alt_text, image_url) not in self.image_candidates:
             self.image_candidates.append((alt_text.strip(), image_url))
 
+    def _capture_godaddy_stock_signal(self, tag: str, attr: dict[str, str]) -> None:
+        if "hidden" in attr or attr.get("aria-hidden", "").casefold() == "true":
+            return
+        marker = attr.get("data-aid", "").casefold()
+        if marker == "out_of_stock":
+            self.godaddy_stock_signals.add("out_of_stock")
+        elif marker == "low_inventory_alert_rendered":
+            self.godaddy_stock_signals.add("available")
+        elif marker == "add_to_cart" and tag == "button":
+            disabled = (
+                "disabled" in attr
+                or attr.get("aria-disabled", "").casefold() == "true"
+                or attr.get("state", "").casefold() == "disabled"
+            )
+            if not disabled:
+                self.godaddy_stock_signals.add("available")
+
 
 def extract_product_detail_candidate(
     html: str,
@@ -346,9 +378,16 @@ def extract_product_detail_candidate(
     currency = _first_text(_json_text(offer, "priceCurrency"), _detect_currency(text), "MXN")
     availability = _availability_from_schema(_json_text(offer, "availability"))
     availability_source = "json_ld_offer" if availability != "unknown" else "none"
-    if availability == "unknown":
+    if parser.is_godaddy_product:
+        # The detail controls are independent of the store's language. Related
+        # product links and arbitrary description text are not evidence of stock.
+        if "out_of_stock" in parser.godaddy_stock_signals:
+            availability, availability_source = "out_of_stock", "godaddy_product_stock"
+        elif "available" in parser.godaddy_stock_signals:
+            availability, availability_source = "available", "godaddy_product_stock"
+    elif availability == "unknown":
         availability, availability_source = _availability_from_stock_blocks(parser.woocommerce_stock_blocks)
-    if availability == "unknown":
+    if availability == "unknown" and not parser.is_godaddy_product:
         _, availability = _extract_availability(text)
         availability_source = "generic_text" if availability != "unknown" else "none"
 

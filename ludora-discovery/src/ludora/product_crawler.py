@@ -24,7 +24,7 @@ from ludora.revilo_discovery import REVILO_CATALOG_PATH, discover_revilo_product
 from ludora.moonlight_discovery import MoonlightDiscoveryProfile, is_moonlight_store_url
 from ludora.odoo_stock import LEGACY_ODOO_COMBINATION_PATH, inspect_odoo_stock_page
 from ludora.discovery_pairs import discovery_url_pair
-from ludora.product_detail_extraction import extract_product_detail_candidate
+from ludora.product_detail_extraction import extract_product_detail_candidate, is_godaddy_product_url
 from ludora.product_discovery_throttle import wait_for_discovery_delay
 from ludora.shopify_storefront import (
     extract_shopify_storefront_candidate,
@@ -2641,6 +2641,14 @@ def _should_retry_detail_with_browser(
     platform: str = "",
     check_title_overlap: bool = False,
 ) -> bool:
+    if (
+        detail_candidate is not None
+        and is_godaddy_product_url(detail_candidate.source_url)
+        and detail_candidate.availability == "unknown"
+    ):
+        # GoDaddy detail metadata can be present before the purchase controls
+        # hydrate; valid title/price alone does not confirm stock.
+        return True
     return bool(
         _detail_rejection_reason(
             detail_candidate, listing_candidate, platform=platform, check_title_overlap=check_title_overlap

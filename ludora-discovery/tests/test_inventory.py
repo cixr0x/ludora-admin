@@ -1829,6 +1829,35 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(repository.item_records[0].classification_reasons, ["previously confirmed"])
         self.assertEqual(repository.update_change_log_calls, [])
 
+    def test_godaddy_refresh_retries_valid_static_product_without_stock_controls(self):
+        url = "https://avalonstore.com.mx/tienda/ols/products/flip-7-liquid-death"
+        existing = DiscoveryItemCandidateRecord(
+            store_id=5, source_url=url, title="Flip 7 Liquid Death", availability="unknown",
+        )
+        static_html = '<h1>Flip 7 Liquid Death</h1><p>$189.00 MXN</p>'
+        rendered_html = static_html + '<button data-aid="ADD_TO_CART" state="default">Add to Cart</button>'
+        browser_fetcher = Mock(return_value=FetchResult(url=url, text=rendered_html))
+        with patch("ludora.product_crawler.fetch_html", return_value=FetchResult(url=url, text=static_html)):
+            refreshed = refresh_confirmed_store_item_candidate(
+                existing, platform="godaddy_website_builder", browser_fetcher=browser_fetcher,
+            )
+        browser_fetcher.assert_called_once_with(url)
+        self.assertEqual(refreshed.price, "189.00")
+        self.assertEqual(refreshed.availability, "available")
+        self.assertEqual(refreshed.availability_source, "godaddy_product_stock")
+
+    def test_godaddy_refresh_does_not_retry_when_static_stock_is_known(self):
+        url = "https://example.mx/ols/products/flip-7"
+        existing = DiscoveryItemCandidateRecord(store_id=5, source_url=url, title="Flip 7")
+        html = '<h1>Flip 7</h1><p>$189.00</p><p data-aid="OUT_OF_STOCK">Out of Stock</p>'
+        browser_fetcher = Mock()
+        with patch("ludora.product_crawler.fetch_html", return_value=FetchResult(url=url, text=html)):
+            refreshed = refresh_confirmed_store_item_candidate(
+                existing, platform="godaddy_website_builder", browser_fetcher=browser_fetcher,
+            )
+        browser_fetcher.assert_not_called()
+        self.assertEqual(refreshed.availability, "out_of_stock")
+
     def test_refresh_demon_item_uses_browser_headers_and_product_microdata(self):
         existing = DiscoveryItemCandidateRecord(
             store_id=20,

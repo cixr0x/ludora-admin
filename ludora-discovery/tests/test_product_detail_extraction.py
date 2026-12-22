@@ -13,6 +13,76 @@ from ludora.product_detail_extraction import (
 
 
 class ProductDetailExtractionTests(unittest.TestCase):
+    def test_godaddy_product_availability_uses_storefront_stock_controls(self):
+        url = "https://avalonstore.com.mx/tienda/ols/products/flip-7-liquid-death"
+        cases = (
+            (
+                '<p role="alertdialog" data-aid="LOW_INVENTORY_ALERT_RENDERED">Almost Gone!</p>'
+                '<button data-aid="ADD_TO_CART" state="default">Add to Cart</button>',
+                "available",
+                "godaddy_product_stock",
+            ),
+            ('<button data-aid="ADD_TO_CART" state="default">Add to Cart</button>', "available", "godaddy_product_stock"),
+            ('<p role="alertdialog" data-aid="LOW_INVENTORY_ALERT_RENDERED">Almost Gone!</p>', "available", "godaddy_product_stock"),
+            (
+                '<p role="alertdialog" data-aid="OUT_OF_STOCK">Out of Stock</p>'
+                '<button disabled="" data-aid="ADD_TO_CART" state="disabled">Add to Cart</button>',
+                "out_of_stock",
+                "godaddy_product_stock",
+            ),
+            (
+                '<p role="alertdialog" data-aid="OUT_OF_STOCK">Agotado</p>'
+                '<button data-aid="ADD_TO_CART">Add to Cart</button>',
+                "out_of_stock",
+                "godaddy_product_stock",
+            ),
+            ('<button disabled data-aid="ADD_TO_CART">Add to Cart</button>', "unknown", "none"),
+            ('<button aria-disabled="true" data-aid="ADD_TO_CART">Add to Cart</button>', "unknown", "none"),
+            ('<button state="disabled" data-aid="ADD_TO_CART">Add to Cart</button>', "unknown", "none"),
+            ('<button hidden data-aid="ADD_TO_CART">Add to Cart</button>', "unknown", "none"),
+            (
+                '<button data-aid="ADD_TO_CART">Add to Cart</button>'
+                '<a href="/ols/products/related"><p data-aid="OUT_OF_STOCK">Out of Stock</p></a>',
+                "available",
+                "godaddy_product_stock",
+            ),
+            (
+                '<a href="/ols/products/related"><p data-aid="LOW_INVENTORY_ALERT_RENDERED">Almost Gone!</p></a>',
+                "unknown",
+                "none",
+            ),
+            ('<p>Otros productos disponibles para comprar</p>', "unknown", "none"),
+            ('<p>Almost Gone!</p><p>Add to Cart</p>', "unknown", "none"),
+        )
+        for controls, expected, source in cases:
+            with self.subTest(controls=controls):
+                record = extract_product_detail_candidate(
+                    f'<h1>Flip 7 Liquid Death</h1><p>$189.00 MXN</p>{controls}', url, 5, url,
+                )
+                self.assertIsNotNone(record)
+                self.assertEqual(record.price, "189.00")
+                self.assertEqual(record.availability, expected)
+                self.assertEqual(record.availability_source, source)
+
+    def test_godaddy_controls_do_not_override_availability_on_other_platforms(self):
+        url = "https://example.mx/products/flip-7"
+        record = extract_product_detail_candidate(
+            '<h1>Flip 7</h1><button data-aid="ADD_TO_CART">Add to Cart</button>', url, 5, url,
+        )
+        self.assertIsNotNone(record)
+        self.assertEqual(record.availability, "unknown")
+        self.assertEqual(record.availability_source, "none")
+
+    def test_godaddy_availability_preserves_structured_offer_when_controls_are_missing(self):
+        url = "https://example.mx/ols/products/flip-7"
+        html = '''<script type="application/ld+json">
+        {"@type":"Product","name":"Flip 7","offers":{"availability":"https://schema.org/InStock"}}
+        </script>'''
+        record = extract_product_detail_candidate(html, url, 5, url)
+        self.assertIsNotNone(record)
+        self.assertEqual(record.availability, "available")
+        self.assertEqual(record.availability_source, "json_ld_offer")
+
     def test_ignores_sku_before_mini_when_extracting_duration(self):
         html = """
         <html lang="es">
