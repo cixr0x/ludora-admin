@@ -1,6 +1,6 @@
-# Automatic Cover Flattening Workflow
+# Cover Flattening Workflow
 
-The admin application's **Flatten cover** dialog starts AI corner detection as soon as a source is chosen. With one source, clicking **Flatten cover** starts detection immediately. You can also select the four corners manually in the dialog.
+The admin application's **Flatten cover** dialog lets you choose a source image and how to select the front cover corners. When only one image is available, the dialog selects it for you.
 
 ## Entry points
 
@@ -10,8 +10,8 @@ The admin application's **Flatten cover** dialog starts AI corner detection as s
 
 ## Workflow
 
-1. When several sources are available, select one and click **Generate with AI**. The dialog starts the workflow with `skip_automatic: true` and the admin service downloads the source image into an ephemeral workflow directory.
-2. The service sends the selected original public image URL to the private CodexAPI and asks for the four visible front cover corners. It validates the response and uses the same Python warp as manual corner selection.
+1. Choose **Generate with AI** or **Select points manually**. Both options start the workflow with `skip_automatic: true` and the admin service downloads the source image into an ephemeral workflow directory.
+2. With AI, the service sends the source image URL to the private CodexAPI and validates the returned corners. With manual selection, mark all four corners on the source image and click **Generate manual candidate**. Both options use the same Python warp.
 3. Compare the original on the left with the selected candidate on the right. On small screens the original appears above the candidate. **Generate with AI** retries detection and **Select points manually** opens the four-corner selector, even if AI detection failed. When both results exist, use the radio buttons to change the preview and choose which one to save.
 4. Candidate generation preserves the complete warped cover with no automatic border trim. The administrator can trim all four borders symmetrically in 0.1% steps, starting at 0%, and chooses `image_url` or `image_url_es` as the destination.
 5. The service applies the selected trim and aspect ratio, then converts the candidate to WebP and progressively reduces quality and dimensions until it is strictly smaller than 100 KB.

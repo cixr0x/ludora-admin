@@ -81,7 +81,7 @@ export function CoverFlatteningDialog({
   const [trimSteps, setTrimSteps] = useState(0);
   const [sourceField, setSourceField] = useState<CoverFlatteningSourceField>('image_url');
   const [targetField, setTargetField] = useState<CoverImageField | ''>('');
-  const [startingMode, setStartingMode] = useState<CoverGeneration | null>(null);
+  const [startingMethod, setStartingMethod] = useState<CoverFlatteningMethod | null>(null);
   const [isAccepting, setIsAccepting] = useState(false);
   const [isGeneratingAiCandidate, setIsGeneratingAiCandidate] = useState(false);
   const [isCreatingManualCandidate, setIsCreatingManualCandidate] = useState(false);
@@ -94,8 +94,8 @@ export function CoverFlatteningDialog({
     ? `${request.kind}:${request.id}:${request.kind === 'review' ? request.itemId : ''}`
     : '';
   const selectableSources = request?.kind === 'item' || request?.kind === 'review' ? request.sources : [];
-  const needsSourceChoice = selectableSources.length > 1 && !workflow;
-  const isStarting = startingMode !== null;
+  const hasSource = request?.kind === 'store_item' || selectableSources.length > 0;
+  const isStarting = startingMethod !== null;
   const workflowId = workflow?.workflow_id;
   const previewCandidate = workflow?.candidates.find((candidate) => candidate.index === selectedCandidate);
   const source = useCoverImage(workflowId, 'source');
@@ -115,7 +115,7 @@ export function CoverFlatteningDialog({
     requestKeyRef.current = requestKey;
     cancelActiveWorkflow();
     setWorkflow(null);
-    setStartingMode(null);
+    setStartingMethod(null);
     setIsGeneratingAiCandidate(false);
     if (!request) {
       return;
@@ -129,21 +129,12 @@ export function CoverFlatteningDialog({
     setTrimSteps(0);
     setTargetField('');
     setError('');
-    const preferredSource = request.kind === 'review'
-      ? request.sources[0]?.field ?? 'store_item_image'
+    const preferredSource = request.kind === 'store_item'
+      ? 'store_item_image'
       : request.kind === 'item' && request.sources.some((source) => source.field === 'image_url')
         ? 'image_url'
-        : request.kind === 'item'
-          ? request.sources[0]?.field ?? 'image_url'
-          : 'image_url';
+        : request.sources[0]?.field ?? 'image_url';
     setSourceField(preferredSource);
-
-    if (request.kind === 'store_item' || selectableSources.length === 1) {
-      void startWorkflow(
-        request,
-        request.kind === 'store_item' ? 'store_item_image' : selectableSources[0]?.field ?? 'image_url'
-      );
-    }
   }, [request, requestKey]);
 
   useEffect(() => () => {
@@ -154,11 +145,11 @@ export function CoverFlatteningDialog({
   async function startWorkflow(
     activeRequest: CoverFlatteningRequest,
     selectedSource: CoverFlatteningSourceField,
-    initialGeneration: CoverGeneration = ENABLE_HEURISTIC_CANDIDATES ? 'automatic' : 'ai'
+    method: CoverFlatteningMethod
   ) {
     const version = requestVersionRef.current;
-    const skipAutomatic = initialGeneration === 'ai';
-    setStartingMode(initialGeneration);
+    const skipAutomatic = method !== 'automatic';
+    setStartingMethod(method);
     setError('');
     let started: CoverFlatteningWorkflow;
     try {
@@ -175,6 +166,7 @@ export function CoverFlatteningDialog({
       }
       activeWorkflowIdRef.current = started.workflow_id;
       setWorkflow(started);
+      setMode(method === 'manual' ? 'manual' : 'candidates');
       const onlyCandidate = started.candidates.length === 1 ? started.candidates[0] : undefined;
       setSelectedCandidate(onlyCandidate?.index ?? null);
       if (onlyCandidate) {
@@ -187,10 +179,10 @@ export function CoverFlatteningDialog({
       return;
     } finally {
       if (requestVersionRef.current === version) {
-        setStartingMode(null);
+        setStartingMethod(null);
       }
     }
-    if (skipAutomatic) {
+    if (method === 'ai') {
       await generateAiCandidate(started.workflow_id);
     }
   }
@@ -340,29 +332,34 @@ export function CoverFlatteningDialog({
       <DialogTitle>Flatten cover{request?.title ? `: ${request.title}` : ''}</DialogTitle>
       <DialogContent dividers>
         <Stack spacing={2.5}>
-          {needsSourceChoice ? (
+          {request && !workflow && hasSource ? (
             <FormControl>
               <FormLabel>Source image</FormLabel>
-              <RadioGroup
-                value={sourceField}
-                onChange={(event) => setSourceField(event.target.value as CoverFlatteningSourceField)}
-              >
-                {selectableSources.map((source) => (
-                  <FormControlLabel
-                    control={<Radio disabled={isStarting} />}
-                    key={source.field}
-                    label={coverSourceLabel(request, source.field)}
-                    value={source.field}
-                  />
-                ))}
-              </RadioGroup>
+              {selectableSources.length > 1 ? (
+                <RadioGroup
+                  aria-label="Source image"
+                  value={sourceField}
+                  onChange={(event) => setSourceField(event.target.value as CoverFlatteningSourceField)}
+                >
+                  {selectableSources.map((source) => (
+                    <FormControlLabel
+                      control={<Radio disabled={isStarting} />}
+                      key={source.field}
+                      label={coverSourceLabel(request, source.field)}
+                      value={source.field}
+                    />
+                  ))}
+                </RadioGroup>
+              ) : (
+                <Typography variant="body2">{coverSourceLabel(request, sourceField)}</Typography>
+              )}
               <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1} sx={{ mt: 1 }}>
                 {ENABLE_HEURISTIC_CANDIDATES ? (
                   <Button
                     disabled={isStarting}
                     startIcon={<AutoFixHighIcon />}
                     variant="outlined"
-                    onClick={() => request && startWorkflow(request, sourceField, 'automatic')}
+                    onClick={() => startWorkflow(request, sourceField, 'automatic')}
                   >
                     Generate candidates
                   </Button>
@@ -371,9 +368,16 @@ export function CoverFlatteningDialog({
                   disabled={isStarting}
                   startIcon={<AutoAwesomeIcon />}
                   variant="contained"
-                  onClick={() => request && startWorkflow(request, sourceField, 'ai')}
+                  onClick={() => startWorkflow(request, sourceField, 'ai')}
                 >
                   Generate with AI
+                </Button>
+                <Button
+                  disabled={isStarting}
+                  variant="outlined"
+                  onClick={() => startWorkflow(request, sourceField, 'manual')}
+                >
+                  Select points manually
                 </Button>
               </Stack>
             </FormControl>
@@ -383,9 +387,9 @@ export function CoverFlatteningDialog({
             <Stack alignItems="center" direction="row" role="status" spacing={1.5}>
               <CircularProgress size={20} />
               <Typography>
-                {startingMode === 'ai'
-                  ? 'Preparing the source image…'
-                  : 'Detecting the box perspective and flattening its cover…'}
+                {startingMethod === 'automatic'
+                  ? 'Detecting the box perspective and flattening its cover…'
+                  : 'Preparing the source image…'}
               </Typography>
             </Stack>
           ) : null}
@@ -626,26 +630,24 @@ export function CoverFlatteningDialog({
               {isCreatingManualCandidate ? 'Generating…' : 'Generate manual candidate'}
             </Button>
           </>
-        ) : (
+        ) : workflow ? (
           <>
-            {workflow ? (
-              <Button
-                disabled={isAccepting || isGeneratingAiCandidate}
-                startIcon={<AutoAwesomeIcon />}
-                variant="outlined"
-                onClick={() => generateAiCandidate(workflow.workflow_id)}
-              >
-                Generate with AI
-              </Button>
-            ) : null}
             <Button
-              disabled={!workflow || isAccepting || isGeneratingAiCandidate}
+              disabled={isAccepting || isGeneratingAiCandidate}
+              startIcon={<AutoAwesomeIcon />}
+              variant="outlined"
+              onClick={() => generateAiCandidate(workflow.workflow_id)}
+            >
+              Generate with AI
+            </Button>
+            <Button
+              disabled={isAccepting || isGeneratingAiCandidate}
               variant="outlined"
               onClick={handleStartManualSelection}
             >
               Select points manually
             </Button>
-            {workflow && workflow.candidates.length > 0 ? (
+            {workflow.candidates.length > 0 ? (
               <Button
                 disabled={
                   !preview.url ||
@@ -662,7 +664,7 @@ export function CoverFlatteningDialog({
               </Button>
             ) : null}
           </>
-        )}
+        ) : null}
       </DialogActions>
     </Dialog>
   );
@@ -775,7 +777,7 @@ function CoverCandidatePreview({
 type AspectRatioChoice = 'auto' | 'square' | '4:5' | '3:4' | '2:3' | '1:2' | '1:3' | 'custom';
 type AspectRatioOrientation = 'vertical' | 'horizontal';
 type CoverFlatteningMode = 'candidates' | 'manual';
-type CoverGeneration = 'automatic' | 'ai';
+type CoverFlatteningMethod = 'automatic' | 'ai' | 'manual';
 const FIRST_AI_CANDIDATE_INDEX = 4;
 const MAX_TRIM_STEPS = 100;
 
@@ -836,11 +838,11 @@ function automaticSizingLabel(candidate: CoverFlatteningWorkflow['candidates'][n
   return 'edge estimate';
 }
 
-function coverSourceLabel(request: CoverFlatteningRequest | null, sourceField: CoverFlatteningSourceField): string {
-  if (request?.kind === 'review') {
-    if (sourceField === 'store_item_image') {
-      return 'Store item cover';
-    }
+function coverSourceLabel(request: CoverFlatteningRequest, sourceField: CoverFlatteningSourceField): string {
+  if (sourceField === 'store_item_image') {
+    return 'Store item cover';
+  }
+  if (request.kind === 'review') {
     return sourceField === 'image_url' ? 'Item image' : 'Item Spanish image';
   }
   return sourceField === 'image_url' ? 'Image' : 'Spanish image';

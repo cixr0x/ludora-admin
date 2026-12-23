@@ -164,6 +164,9 @@ describe('CoverFlatteningDialog', () => {
     );
     const { rerender, unmount } = render(renderDialog(request));
 
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(screen.getByRole('button', { name: 'Select points manually' })).toBeEnabled();
+    fireEvent.click(screen.getByRole('button', { name: 'Generate with AI' }));
     expect(await screen.findByText('Detecting the front cover corners with AI…')).toBeInTheDocument();
     expect(JSON.parse(String(fetchMock.mock.calls[0][1].body))).toEqual({ store_item_id: '920', skip_automatic: true });
     const generateButton = screen.getByRole('button', { name: 'Generate with AI' });
@@ -185,6 +188,7 @@ describe('CoverFlatteningDialog', () => {
       expect.objectContaining({ method: 'DELETE' })
     );
 
+    fireEvent.click(screen.getByRole('button', { name: 'Generate with AI' }));
     expect(await screen.findByAltText('AI-flattened cover candidate')).toBeInTheDocument();
     await act(async () => {
       completeAi(jsonResponse({
@@ -220,6 +224,7 @@ describe('CoverFlatteningDialog', () => {
       />
     );
 
+    fireEvent.click(screen.getByRole('button', { name: 'Generate with AI' }));
     const generated = await screen.findByAltText('AI-flattened cover candidate');
     expect(await screen.findByText('Original temporarily unavailable.')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
@@ -249,6 +254,9 @@ describe('CoverFlatteningDialog', () => {
       />
     );
 
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(screen.getByRole('button', { name: 'Select points manually' })).toBeEnabled();
+    fireEvent.click(screen.getByRole('button', { name: 'Generate with AI' }));
     expect(
       await screen.findByAltText('AI-flattened cover candidate', {}, { timeout: 10_000 })
     ).toBeInTheDocument();
@@ -290,6 +298,7 @@ describe('CoverFlatteningDialog', () => {
       <CoverFlatteningDialog request={request} onAccepted={() => undefined} onClose={() => undefined} />
     );
 
+    fireEvent.click(screen.getByRole('button', { name: 'Generate with AI' }));
     expect(await screen.findByText('0.0%')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Increase trim by 0.1%' }));
     expect(screen.getByText('0.1%')).toBeInTheDocument();
@@ -298,6 +307,7 @@ describe('CoverFlatteningDialog', () => {
     await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
     rerender(<CoverFlatteningDialog request={request} onAccepted={() => undefined} onClose={() => undefined} />);
 
+    fireEvent.click(screen.getByRole('button', { name: 'Generate with AI' }));
     await waitFor(() => {
       const starts = fetchMock.mock.calls.filter(([url]) => String(url).endsWith('/admin/cover-flattening-workflows/items'));
       expect(starts).toHaveLength(2);
@@ -451,6 +461,55 @@ describe('CoverFlatteningDialog', () => {
     expect(JSON.parse(String(startRequest?.[1]?.body))).toEqual({ ...expectedBody, skip_automatic: true });
   });
 
+  it('starts manual corner selection from the chosen source without requesting an AI candidate', async () => {
+    const workflow: CoverFlatteningWorkflow = { ...itemWorkflow, source_field: 'image_url_es' };
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/flatten-77/manual-candidate')) {
+        return jsonResponse({ data: { ...workflow, candidates: [manualCandidate] } });
+      }
+      if (url.endsWith('/flatten-77/candidates/3')) {
+        return imageResponse('candidate');
+      }
+      return itemWorkflowResponse(url, workflow);
+    });
+
+    render(
+      <CoverFlatteningDialog
+        request={{
+          id: '77',
+          kind: 'item',
+          sources: [
+            { field: 'image_url', url: 'https://example.com/box.jpg' },
+            { field: 'image_url_es', url: 'https://example.com/box-es.jpg' }
+          ],
+          title: 'Coffee Rush'
+        }}
+        onAccepted={() => undefined}
+        onClose={() => undefined}
+      />
+    );
+
+    fireEvent.click(screen.getByRole('radio', { name: 'Spanish image' }));
+    expect(fetchMock).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: 'Select points manually' }));
+
+    expect(await screen.findByAltText('Source box image for Coffee Rush')).toHaveAttribute('src', 'blob:source');
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1].body))).toEqual({
+      item_id: '77', source_field: 'image_url_es', skip_automatic: true
+    });
+    await selectManualCorner(30, 40);
+    await selectManualCorner(190, 40);
+    await selectManualCorner(190, 100);
+    await selectManualCorner(30, 100);
+    fireEvent.click(screen.getByRole('button', { name: 'Generate manual candidate' }));
+
+    expect(await screen.findByAltText('Flattened cover candidate 3')).toBeInTheDocument();
+    expect(screen.getByRole('radio', { name: 'Manual candidate' })).toBeChecked();
+    expect(screen.getByRole('button', { name: 'Generate with AI' })).toBeEnabled();
+    expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith('/ai-candidate'))).toBe(false);
+  });
+
   it('selects four source points, cancels back without deleting, and generates manual candidate 3', async () => {
     fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
       const url = String(input);
@@ -476,6 +535,7 @@ describe('CoverFlatteningDialog', () => {
       />
     );
 
+    fireEvent.click(screen.getByRole('button', { name: 'Generate with AI' }));
     expect(await screen.findByAltText('AI-flattened cover candidate')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Select points manually' }));
     expect(screen.getByAltText('Source box image for Coffee Rush')).toHaveAttribute('src', 'blob:source');
@@ -561,6 +621,7 @@ describe('CoverFlatteningDialog', () => {
       />
     );
 
+    fireEvent.click(screen.getByRole('button', { name: 'Generate with AI' }));
     expect(await screen.findByText(error)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Generate with AI' })).toBeEnabled();
     if (aiFailed) {
