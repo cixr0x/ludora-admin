@@ -8,6 +8,7 @@ import { Alert, Box, Button, Chip, CircularProgress, Paper, Stack, TextField, Ty
 import { type FormEvent, useState } from 'react';
 import { adminApi, type AdminRecord, type FrontPageCategoryInput } from '../api/client';
 import { DataTable, type DataTableColumn } from '../components/DataTable';
+import { categoryTypeFilter } from '../components/tableFilterOptions';
 import { FloatingSuccessAlert } from '../components/FloatingSuccessAlert';
 import { useInfiniteServerRows, useServerTableState } from '../components/useServerTableState';
 
@@ -84,6 +85,7 @@ function frontPageCategoryColumns(): DataTableColumn<AdminRecord>[] {
   return [
     {
       filterValue: (row) => valueFor(row, ['order']),
+      filter: 'number',
       id: 'order',
       label: 'Order',
       minWidth: 100,
@@ -100,6 +102,7 @@ function frontPageCategoryColumns(): DataTableColumn<AdminRecord>[] {
     },
     {
       filterValue: (row) => valueFor(row, ['category_type']),
+      filter: categoryTypeFilter,
       id: 'category_type',
       label: 'Type',
       minWidth: 130,
@@ -108,6 +111,7 @@ function frontPageCategoryColumns(): DataTableColumn<AdminRecord>[] {
     },
     {
       filterValue: (row) => valueFor(row, ['category_id']),
+      filter: 'integer',
       id: 'category_id',
       label: 'Category ID',
       minWidth: 130,
@@ -124,6 +128,7 @@ function frontPageCategoryColumns(): DataTableColumn<AdminRecord>[] {
     },
     {
       filterValue: (row) => valueFor(row, ['updated_at']),
+      filter: 'date',
       id: 'updated_at',
       label: 'Updated',
       minWidth: 190,

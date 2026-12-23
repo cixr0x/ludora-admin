@@ -4,6 +4,7 @@ import { Alert, Box, Button, Checkbox, Chip, CircularProgress, FormControlLabel,
 import { useEffect, useState } from 'react';
 import { adminApi, type FrontPageCategoryOption } from '../api/client';
 import { DataTable, type DataTableColumn } from '../components/DataTable';
+import { categoryTypeFilter } from '../components/tableFilterOptions';
 import { FloatingSuccessAlert } from '../components/FloatingSuccessAlert';
 
 type LoadState = 'error' | 'loading' | 'ready';
@@ -42,6 +43,7 @@ function taxonomyOptionColumns(
   return [
     {
       filterValue: (row) => row.category_type,
+      filter: categoryTypeFilter,
       id: 'category_type',
       label: 'Type',
       minWidth: 130,
@@ -59,6 +61,7 @@ function taxonomyOptionColumns(
     {
       align: 'right',
       filterValue: (row) => String(row.game_count ?? 0),
+      filter: 'integer',
       id: 'game_count',
       label: 'Games',
       minWidth: 120,

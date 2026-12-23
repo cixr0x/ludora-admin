@@ -25,6 +25,7 @@ const TERMINAL_STATUSES = new Set(['cancelled', 'completed', 'failed']);
 const updateChangeColumns: DataTableColumn<AdminRecord>[] = [
   {
     filterValue: (row) => recordText(row, 'created_at'),
+    filter: 'date',
     id: 'created_at',
     label: 'Date',
     minWidth: 190,
@@ -41,6 +42,7 @@ const updateChangeColumns: DataTableColumn<AdminRecord>[] = [
   },
   {
     filterValue: (row) => recordText(row, 'store_item_id'),
+    filter: 'integer',
     id: 'store_item_id',
     label: 'Store item ID',
     minWidth: 130,

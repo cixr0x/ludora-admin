@@ -901,9 +901,9 @@ describe('ludora admin service', () => {
 
     expect(response.status).toBe(200);
     const rowQuery = queries.find((query) => normalizeSql(query.sql).startsWith('select id, canonical_name'));
-    expect(normalizeSql(rowQuery?.sql ?? '')).toContain("where coalesce((id)::text, '') ilike $1 escape '\\'");
+    expect(normalizeSql(rowQuery?.sql ?? '')).toContain('where id = $1::bigint');
     expect(normalizeSql(rowQuery?.sql ?? '')).toContain('order by id desc');
-    expect(rowQuery?.params).toEqual(['%377061%', 25, 0]);
+    expect(rowQuery?.params).toEqual(['377061', 25, 0]);
   });
 
   it('lists catalog items from all items when no table query is provided', async () => {
@@ -2319,8 +2319,8 @@ describe('ludora admin service', () => {
 
     expect(response.status).toBe(200);
     expect(query).toHaveBeenCalledWith(
-      expect.stringContaining("where coalesce((store_active)::text, '') ilike $1"),
-      [`%${expected}%`, 25, 0]
+      expect.stringContaining('where store_active = $1::boolean'),
+      [expected, 25, 0]
     );
   });
 
@@ -3395,9 +3395,9 @@ describe('ludora admin service', () => {
     expect(sql).not.toContain("dic.status = 'listed'");
     expect(sql).not.toContain('dic.item_id is not null');
     expect(sql).toContain("coalesce((concat_ws(' ', i.canonical_name, i.canonical_name_es))::text, '') ilike $1 escape '\\'");
-    expect(sql).toContain("case dic.store_active when true then 'visible' when false then 'hidden' else 'unknown' end ilike $2");
+    expect(sql).toContain('dic.store_active is null');
     expect(sql).toContain('order by i.canonical_name asc');
-    expect(rowQuery?.params).toEqual(['%kitchen%', '%unknown%', 25, 0]);
+    expect(rowQuery?.params).toEqual(['%kitchen%', 25, 0]);
   });
 
   it('filters and sorts store item reviews by listing status', async () => {
@@ -3435,9 +3435,9 @@ describe('ludora admin service', () => {
     });
     const rowQuery = queries.find((query) => normalizeSql(query.sql).startsWith('select dic.id as candidate_id'));
     const sql = normalizeSql(rowQuery?.sql ?? '');
-    expect(sql).toContain("coalesce((dic.listing_status)::text, '') ilike $1 escape '\\'");
+    expect(sql).toContain('lower((dic.listing_status)::text) = lower($1)');
     expect(sql).toContain('order by dic.listing_status asc');
-    expect(rowQuery?.params).toEqual(['%listed%', 25, 0]);
+    expect(rowQuery?.params).toEqual(['listed', 25, 0]);
   });
 
   it('queries admin review tasks by latest update', async () => {
@@ -5689,7 +5689,7 @@ describe('ludora admin service', () => {
     };
 
     const response = await request(createApp({ database, operationsClient: idleOperationsClient() })).get(
-      '/admin/operations/store-item-update-jobs/run-update-27/changes?filter_field_name=price'
+      '/admin/operations/store-item-update-jobs/run-update-27/changes?filter_created_at=2026-07-05&filter_field_name=price&filter_store_item_id=509'
     );
 
     expect(response.status).toBe(200);
@@ -5703,12 +5703,14 @@ describe('ludora admin service', () => {
     expect(queries[0]?.params).toEqual(['run-update-27']);
     expect(normalizeSql(queries[1]?.sql ?? '')).toContain('from store_item_update_change_log changes');
     expect(normalizeSql(queries[1]?.sql ?? '')).toContain('where store_items.store_id = $1');
-    expect(normalizeSql(queries[1]?.sql ?? '')).toContain("coalesce((changes.field_name)::text, '') ilike $2 escape '\\'");
+    expect(normalizeSql(queries[1]?.sql ?? '')).toContain("changes.created_at >= ($2::date::timestamp at time zone 'utc')");
+    expect(normalizeSql(queries[1]?.sql ?? '')).toContain("coalesce((changes.field_name)::text, '') ilike $3 escape '\\'");
+    expect(normalizeSql(queries[1]?.sql ?? '')).toContain('changes.store_item_id = $4::bigint');
     expect(normalizeSql(queries[1]?.sql ?? '')).toContain('order by changes.created_at desc, changes.id desc');
-    expect(normalizeSql(queries[1]?.sql ?? '')).toContain('limit $3 offset $4');
-    expect(queries[1]?.params).toEqual([12, '%price%', 25, 0]);
+    expect(normalizeSql(queries[1]?.sql ?? '')).toContain('limit $5 offset $6');
+    expect(queries[1]?.params).toEqual([12, '2026-07-05', '%price%', '509', 25, 0]);
     expect(normalizeSql(queries[2]?.sql ?? '')).toContain('select count(*)::int as total');
-    expect(queries[2]?.params).toEqual([12, '%price%']);
+    expect(queries[2]?.params).toEqual([12, '2026-07-05', '%price%', '509']);
   });
 
   it('streams store item update trace entries after the requested cursor', async () => {

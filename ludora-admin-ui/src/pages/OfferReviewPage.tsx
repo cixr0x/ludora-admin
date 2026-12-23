@@ -26,6 +26,7 @@ import {
 } from '@mui/material';
 import { adminApi, type AdminRecord, type StoreItemListingStatus } from '../api/client';
 import { DataTable, type DataTableColumn } from '../components/DataTable';
+import { availabilityFilter, itemTypeFilter, listingStatusFilter, visibilityFilter } from '../components/tableFilterOptions';
 import { FloatingSuccessAlert } from '../components/FloatingSuccessAlert';
 import { CATALOG_ITEM_SEARCH_LIMIT } from '../components/catalogItemSearch';
 import { storeItemVisibilityLabel } from '../components/storeItemVisibility';
@@ -320,6 +321,8 @@ function bggLink(record: AdminRecord) {
   );
 }
 
+const offerVisibilityFilter = { options: visibilityFilter.options.filter((option) => option.value !== 'false') };
+
 function buildOfferReviewColumns(
   onOpenItemSearch: (row: AdminRecord) => void,
   onSetSpanishName: (row: AdminRecord) => void,
@@ -340,7 +343,8 @@ function buildOfferReviewColumns(
     sortValue: (row) => field(row, ['candidate_name'])
   },
   {
-    filterValue: (row) => storeItemVisibilityLabel(row.store_active),
+    filterValue: (row) => row.store_active == null ? 'unknown' : field(row, ['store_active']),
+    filter: offerVisibilityFilter,
     id: 'store_active',
     label: 'Item visibility',
     mobilePreview: true,
@@ -400,6 +404,7 @@ function buildOfferReviewColumns(
   },
   {
     filterValue: (row) => field(row, ['store_item_listing_status']),
+    filter: listingStatusFilter,
     id: 'store_item_listing_status',
     label: 'Listing status',
     mobilePreview: true,
@@ -417,6 +422,7 @@ function buildOfferReviewColumns(
   },
   {
     filterValue: (row) => field(row, ['match_score']),
+    filter: 'number',
     id: 'match_score',
     label: 'Score',
     minWidth: 100,
@@ -425,6 +431,7 @@ function buildOfferReviewColumns(
   },
   {
     filterValue: (row) => field(row, ['candidate_price']),
+    filter: 'number',
     id: 'candidate_price',
     label: 'Store item price',
     minWidth: 140,
@@ -433,6 +440,7 @@ function buildOfferReviewColumns(
   },
   {
     filterValue: (row) => field(row, ['candidate_availability']),
+    filter: availabilityFilter,
     id: 'candidate_availability',
     label: 'Store item availability',
     minWidth: 190,
@@ -449,6 +457,7 @@ function buildOfferReviewColumns(
   },
   {
     filterValue: (row) => field(row, ['item_type']),
+    filter: itemTypeFilter,
     id: 'item_type',
     label: 'Item type',
     minWidth: 130,
@@ -465,6 +474,7 @@ function buildOfferReviewColumns(
   },
   {
     filterValue: (row) => field(row, ['item_bgg_id']),
+    filter: 'integer',
     id: 'bgg',
     label: 'BGG',
     minWidth: 130,

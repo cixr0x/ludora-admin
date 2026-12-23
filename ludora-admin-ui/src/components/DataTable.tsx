@@ -28,6 +28,13 @@ import { type UIEvent, type ReactNode, useId, useMemo, useState } from 'react';
 
 export type SortDirection = 'asc' | 'desc';
 type SortValue = boolean | number | string | null | undefined;
+export type TableFilterOption = { label: string; value: string };
+type ColumnFilter =
+  | 'integer'
+  | 'number'
+  | 'date'
+  | { options: readonly TableFilterOption[] }
+  | { suggestions: readonly string[] };
 
 export type DataTableState = {
   filters: Record<string, string>;
@@ -38,6 +45,7 @@ export type DataTableState = {
 export type DataTableColumn<Row> = {
   align?: TableCellProps['align'];
   cellSx?: SxProps<Theme>;
+  filter?: ColumnFilter;
   filterValue?: (row: Row) => SortValue;
   filterable?: boolean;
   id: string;
@@ -120,9 +128,8 @@ export function DataTable<Row>({
   const filterableColumns = columns.filter((column) => column.filterable !== false);
   const sortableColumns = columns.filter((column) => column.sortable !== false);
   const activeFilterCount = Object.values(filters).filter((value) => value.trim()).length;
-  const activeMobileFilterColumnId = filterableColumns.some((column) => column.id === mobileFilterColumnId)
-    ? mobileFilterColumnId
-    : (filterableColumns[0]?.id ?? '');
+  const mobileFilterColumn =
+    filterableColumns.find((column) => column.id === mobileFilterColumnId) ?? filterableColumns[0];
   const prioritizedMobileColumns = useMemo(() => {
     const selectedIds = new Set(columns.filter((column) => column.mobilePreview).map((column) => column.id));
     const previewCount = Math.max(MOBILE_PREVIEW_COLUMN_COUNT, selectedIds.size);
@@ -147,12 +154,12 @@ export function DataTable<Row>({
 
     const filteredRows = rows.filter((row) =>
       columns.every((column) => {
-        const filter = filters[column.id]?.trim().toLocaleLowerCase();
+        const filter = filters[column.id]?.trim();
         if (!filter || column.filterable === false) {
           return true;
         }
 
-        return filterText(column, row).includes(filter);
+        return matchesFilter(column, row, filter);
       })
     );
 
@@ -232,14 +239,14 @@ export function DataTable<Row>({
             </Button>
             <Collapse in={mobileControlsOpen}>
               <Stack spacing={1.5} sx={{ pt: 1.5 }}>
-                {filterableColumns.length ? (
+                {mobileFilterColumn ? (
                   <>
                     <FormControl fullWidth size="small">
                       <InputLabel id={mobileFilterColumnLabelId}>Filter field</InputLabel>
                       <Select
                         label="Filter field"
                         labelId={mobileFilterColumnLabelId}
-                        value={activeMobileFilterColumnId}
+                        value={mobileFilterColumn.id}
                         onChange={(event) => setMobileFilterColumnId(event.target.value)}
                       >
                         {filterableColumns.map((column) => (
@@ -249,15 +256,13 @@ export function DataTable<Row>({
                         ))}
                       </Select>
                     </FormControl>
-                    <TextField
-                      fullWidth
-                      inputProps={{ 'aria-label': 'Filter value' }}
-                      label={
-                        filterableColumns.find((column) => column.id === activeMobileFilterColumnId)?.label ?? 'Filter'
-                      }
-                      size="small"
-                      value={filters[activeMobileFilterColumnId] ?? ''}
-                      onChange={(event) => handleFilterChange(activeMobileFilterColumnId, event.target.value)}
+                    <ColumnFilterInput
+                      key={mobileFilterColumn.id}
+                      ariaLabel="Filter value"
+                      filter={mobileFilterColumn.filter}
+                      label={mobileFilterColumn.label}
+                      value={filters[mobileFilterColumn.id] ?? ''}
+                      onChange={(value) => handleFilterChange(mobileFilterColumn.id, value)}
                     />
                   </>
                 ) : null}
@@ -464,16 +469,11 @@ export function DataTable<Row>({
                     ]}
                   >
                     {column.filterable === false ? null : (
-                      <TextField
-                        fullWidth
-                        inputProps={{ 'aria-label': `Filter ${column.label}` }}
-                        placeholder="Filter"
-                        size="small"
+                      <ColumnFilterInput
+                        ariaLabel={`Filter ${column.label}`}
+                        filter={column.filter}
                         value={filters[column.id] ?? ''}
-                        variant="standard"
-                        onChange={(event) => {
-                          handleFilterChange(column.id, event.target.value);
-                        }}
+                        onChange={(value) => handleFilterChange(column.id, value)}
                       />
                     )}
                   </TableCell>
@@ -565,9 +565,96 @@ function mobileField<Row>(column: DataTableColumn<Row>, row: Row) {
   );
 }
 
-function filterText<Row>(column: DataTableColumn<Row>, row: Row) {
-  const value = column.filterValue ? column.filterValue(row) : sortValue(column, row);
-  return stringify(value).toLocaleLowerCase();
+function ColumnFilterInput({
+  ariaLabel,
+  filter,
+  label,
+  onChange,
+  value
+}: {
+  ariaLabel: string;
+  filter?: ColumnFilter;
+  label?: string;
+  onChange: (value: string) => void;
+  value: string;
+}) {
+  const variant = label ? 'outlined' : 'standard';
+  const suggestionsId = useId();
+
+  if (typeof filter === 'object' && 'options' in filter) {
+    return (
+      <TextField
+        fullWidth
+        label={label}
+        select
+        size="small"
+        slotProps={{
+          inputLabel: { shrink: true },
+          select: { native: true, inputProps: { 'aria-label': ariaLabel } }
+        }}
+        value={value}
+        variant={variant}
+        onChange={(event) => onChange(event.target.value)}
+      >
+        <option value="">Any</option>
+        {value && !filter.options.some((option) => option.value === value) ? <option value={value}>{value}</option> : null}
+        {filter.options.map((option) => (
+          <option key={option.value} value={option.value}>{option.label}</option>
+        ))}
+      </TextField>
+    );
+  }
+
+  const isDate = filter === 'date';
+  const isNumber = filter === 'number' || filter === 'integer';
+  const suggestions = typeof filter === 'object' ? filter.suggestions : undefined;
+  return (
+    <>
+      <TextField
+        fullWidth
+        label={label}
+        placeholder="Filter"
+        size="small"
+        slotProps={{
+          htmlInput: {
+            'aria-label': ariaLabel,
+            list: suggestions ? suggestionsId : undefined,
+            ...(isDate ? { min: '0001-01-01', max: '9999-12-31', title: 'Date (UTC)' } : {}),
+            ...(isNumber ? { step: filter === 'integer' ? 1 : 'any' } : {})
+          },
+          inputLabel: isDate ? { shrink: true } : undefined
+        }}
+        type={isDate ? 'date' : isNumber ? 'number' : 'text'}
+        value={value}
+        variant={variant}
+        onChange={(event) => onChange(event.target.value)}
+      />
+      {suggestions ? (
+        <datalist id={suggestionsId}>
+          {suggestions.map((suggestion) => <option key={suggestion} value={suggestion} />)}
+        </datalist>
+      ) : null}
+    </>
+  );
+}
+
+function matchesFilter<Row>(column: DataTableColumn<Row>, row: Row, filter: string) {
+  const value = stringify(column.filterValue ? column.filterValue(row) : sortValue(column, row));
+  if (typeof column.filter === 'object') {
+    return value.toLocaleLowerCase() === filter.toLocaleLowerCase();
+  }
+  if (column.filter === 'integer') {
+    const isInteger = /^[+-]?\d+$/;
+    return isInteger.test(value) && isInteger.test(filter) && BigInt(value) === BigInt(filter);
+  }
+  if (column.filter === 'number') {
+    return value.trim() !== '' && Number.isFinite(Number(filter)) && Number(value) === Number(filter);
+  }
+  if (column.filter === 'date') {
+    const timestamp = Date.parse(value);
+    return Number.isFinite(timestamp) && new Date(timestamp).toISOString().slice(0, 10) === filter;
+  }
+  return value.toLocaleLowerCase().includes(filter.toLocaleLowerCase());
 }
 
 function sortValue<Row>(column: DataTableColumn<Row>, row: Row) {

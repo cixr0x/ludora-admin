@@ -9,21 +9,7 @@ import type { ExternalCoverImageOptimizerOptions, ExternalCoverImageOptimizerRes
 import type { StoreItemUpdateScheduleManager } from '../storeItemUpdateScheduleManager.js';
 import { createStoreItemUpdateMonitor } from '../storeItemUpdateMonitor.js';
 import { StoreItemUpdateScheduleConflictError } from '../storeItemUpdateScheduleService.js';
-
-type SortDirection = 'asc' | 'desc';
-
-type TableColumnConfig = {
-  filterSql: string;
-  sortSql: string;
-};
-
-type TableQueryConfig = {
-  columns: Record<string, TableColumnConfig>;
-  defaultSortColumnId: string;
-  defaultSortDirection: SortDirection;
-  fromSql: string;
-  selectSql: string;
-};
+import { buildTableWhere, columnSql, parseTableSort, stringQueryField, type TableQueryConfig } from './tableFilters.js';
 
 export type ExternalCoverImageOptimizerRunner = {
   run(options: ExternalCoverImageOptimizerOptions): Promise<ExternalCoverImageOptimizerResult>;
@@ -73,13 +59,13 @@ end`;
 
 const storeItemUpdateChangesTableConfig: TableQueryConfig = {
   columns: {
-    created_at: columnSql('changes.created_at'),
+    created_at: columnSql('changes.created_at', 'date'),
     event: columnSql(storeItemUpdateEventSql),
     field_name: columnSql('changes.field_name'),
     new_value: columnSql('changes.new_value'),
     old_value: columnSql('changes.old_value'),
     run_id: columnSql('changes.run_id'),
-    store_item_id: columnSql('changes.store_item_id'),
+    store_item_id: columnSql('changes.store_item_id', 'integer'),
     store_item_title: columnSql('store_items.title'),
     store_name: columnSql('stores.name')
   },
@@ -93,22 +79,22 @@ const storeItemUpdateChangesTableConfig: TableQueryConfig = {
 
 const storeItemDiscoveryJobsTableConfig: TableQueryConfig = {
   columns: {
-    completed_at: columnSql('jobs.completed_at'),
-    created_at: columnSql('jobs.created_at'),
+    completed_at: columnSql('jobs.completed_at', 'date'),
+    created_at: columnSql('jobs.created_at', 'date'),
     error: columnSql('jobs.error'),
-    confirmed_boardgames: columnSql('jobs.confirmed_boardgames'),
-    confirmed_non_boardgames: columnSql('jobs.confirmed_non_boardgames'),
-    id: columnSql('jobs.id'),
-    items_discovered: columnSql('jobs.items_discovered'),
-    new_items: columnSql('jobs.new_items'),
+    confirmed_boardgames: columnSql('jobs.confirmed_boardgames', 'integer'),
+    confirmed_non_boardgames: columnSql('jobs.confirmed_non_boardgames', 'integer'),
+    id: columnSql('jobs.id', 'integer'),
+    items_discovered: columnSql('jobs.items_discovered', 'integer'),
+    new_items: columnSql('jobs.new_items', 'integer'),
     run_id: columnSql('jobs.run_id'),
-    started_at: columnSql('jobs.started_at'),
-    status: columnSql('jobs.status'),
-    store_id: columnSql('jobs.store_id'),
+    started_at: columnSql('jobs.started_at', 'date'),
+    status: columnSql('jobs.status', 'choice'),
+    store_id: columnSql('jobs.store_id', 'integer'),
     store_name: columnSql('stores.name'),
-    unconfirmed_boardgames: columnSql('jobs.unconfirmed_boardgames'),
-    unconfirmed_non_boardgames: columnSql('jobs.unconfirmed_non_boardgames'),
-    updated_at: columnSql('jobs.updated_at'),
+    unconfirmed_boardgames: columnSql('jobs.unconfirmed_boardgames', 'integer'),
+    unconfirmed_non_boardgames: columnSql('jobs.unconfirmed_non_boardgames', 'integer'),
+    updated_at: columnSql('jobs.updated_at', 'date'),
     website_url: columnSql('jobs.website_url')
   },
   defaultSortColumnId: 'started_at',
@@ -119,18 +105,18 @@ const storeItemDiscoveryJobsTableConfig: TableQueryConfig = {
 
 const storeItemUpdateJobsTableConfig: TableQueryConfig = {
   columns: {
-    completed_at: columnSql('jobs.completed_at'),
-    created_at: columnSql('jobs.created_at'),
+    completed_at: columnSql('jobs.completed_at', 'date'),
+    created_at: columnSql('jobs.created_at', 'date'),
     error: columnSql('jobs.error'),
-    id: columnSql('jobs.id'),
+    id: columnSql('jobs.id', 'integer'),
     run_id: columnSql('jobs.run_id'),
-    scanned_items: columnSql('jobs.scanned_items'),
-    started_at: columnSql('jobs.started_at'),
-    status: columnSql('jobs.status'),
-    store_id: columnSql('jobs.store_id'),
+    scanned_items: columnSql('jobs.scanned_items', 'integer'),
+    started_at: columnSql('jobs.started_at', 'date'),
+    status: columnSql('jobs.status', 'choice'),
+    store_id: columnSql('jobs.store_id', 'integer'),
     store_name: columnSql('stores.name'),
-    updated_at: columnSql('jobs.updated_at'),
-    updated_items: columnSql('jobs.updated_items')
+    updated_at: columnSql('jobs.updated_at', 'date'),
+    updated_items: columnSql('jobs.updated_items', 'integer')
   },
   defaultSortColumnId: 'started_at',
   defaultSortDirection: 'desc',
@@ -371,15 +357,15 @@ export function createOperationsRouter(
       const scopeSql = storeId === null ? 'changes.run_id = $1' : 'store_items.store_id = $1';
       const scopeValue = storeId === null ? runId : storeId;
       const pagination = parsePagination(request.query);
-      const tableQuery = parseTableQuery(request.query, storeItemUpdateChangesTableConfig);
-      const whereClause = buildScopedWhereClause(tableQuery.filters, scopeSql, scopeValue);
+      const { orderBySql, direction } = parseTableSort(request.query, storeItemUpdateChangesTableConfig);
+      const whereClause = buildTableWhere(request.query, storeItemUpdateChangesTableConfig, { sql: scopeSql, value: scopeValue });
       const limitParam = whereClause.params.length + 1;
       const offsetParam = whereClause.params.length + 2;
       const changesResult = await database.query(
         `select ${storeItemUpdateChangesTableConfig.selectSql}
          ${storeItemUpdateChangesTableConfig.fromSql}
          ${whereClause.sql}
-         order by ${tableQuery.sortSql} ${tableQuery.sortDirection}, changes.id ${tableQuery.sortDirection}
+         order by ${orderBySql}, changes.id ${direction}
          limit $${limitParam} offset $${offsetParam}`,
         [...whereClause.params, pagination.pageSize, pagination.page * pagination.pageSize]
       );
@@ -586,8 +572,8 @@ function parseStoreRunScope(body: unknown, operationLabel: string): ItemDiscover
 
 async function queryTable(database: Database, config: TableQueryConfig, query: Record<string, unknown>) {
   const pagination = parsePagination(query);
-  const tableQuery = parseTableQuery(query, config);
-  const whereClause = buildWhereClause(tableQuery.filters);
+  const { orderBySql } = parseTableSort(query, config);
+  const whereClause = buildTableWhere(query, config);
   const dataParams = [...whereClause.params, pagination.pageSize, pagination.page * pagination.pageSize];
   const limitParam = whereClause.params.length + 1;
   const offsetParam = whereClause.params.length + 2;
@@ -596,7 +582,7 @@ async function queryTable(database: Database, config: TableQueryConfig, query: R
     `select ${config.selectSql}
      ${config.fromSql}
      ${whereClause.sql}
-     order by ${tableQuery.sortSql} ${tableQuery.sortDirection}
+     order by ${orderBySql}
      limit $${limitParam} offset $${offsetParam}`,
     dataParams
   );
@@ -618,93 +604,11 @@ async function queryTable(database: Database, config: TableQueryConfig, query: R
   };
 }
 
-function parseTableQuery(query: Record<string, unknown>, config: TableQueryConfig) {
-  const requestedSort = stringQueryField(query.sort);
-  const hasValidRequestedSort = Boolean(requestedSort && config.columns[requestedSort]);
-  const sortColumn = hasValidRequestedSort ? config.columns[requestedSort] : config.columns[config.defaultSortColumnId];
-  const requestedDirection = stringQueryField(query.sort_direction).toLowerCase();
-
-  return {
-    filters: tableFilters(query, config),
-    sortDirection: (hasValidRequestedSort
-      ? requestedDirection === 'desc'
-        ? 'desc'
-        : 'asc'
-      : config.defaultSortDirection) as SortDirection,
-    sortSql: sortColumn.sortSql
-  };
-}
-
-function tableFilters(query: Record<string, unknown>, config: TableQueryConfig) {
-  const filters: Array<{ column: TableColumnConfig; value: string }> = [];
-  for (const [columnId, column] of Object.entries(config.columns)) {
-    const value = stringQueryField(query[`filter_${columnId}`]).trim();
-    if (value) {
-      filters.push({ column, value });
-    }
-  }
-  return filters;
-}
-
-function buildWhereClause(filters: Array<{ column: TableColumnConfig; value: string }>): { params: string[]; sql: string } {
-  const params: string[] = [];
-  const predicates: string[] = [];
-
-  for (const filter of filters) {
-    params.push(likePattern(filter.value));
-    predicates.push(`${filter.column.filterSql} ilike $${params.length} escape '\\'`);
-  }
-
-  return {
-    params,
-    sql: predicates.length ? `where ${predicates.join(' and ')}` : ''
-  };
-}
-
-function buildScopedWhereClause(
-  filters: Array<{ column: TableColumnConfig; value: string }>,
-  scopeSql: string,
-  scopeValue: number | string
-): { params: Array<number | string>; sql: string } {
-  const params: Array<number | string> = [scopeValue];
-  const predicates = [scopeSql];
-
-  for (const filter of filters) {
-    params.push(likePattern(filter.value));
-    predicates.push(`${filter.column.filterSql} ilike $${params.length} escape '\\'`);
-  }
-
-  return {
-    params,
-    sql: `where ${predicates.join(' and ')}`
-  };
-}
-
-function columnSql(columnName: string): TableColumnConfig {
-  return {
-    filterSql: textSql(columnName),
-    sortSql: columnName
-  };
-}
-
-function textSql(expression: string): string {
-  return `coalesce((${expression})::text, '')`;
-}
-
-function likePattern(value: string): string {
-  return `%${value.replace(/[\\%_]/g, (match) => `\\${match}`)}%`;
-}
-
 function parsePagination(query: Record<string, unknown>) {
   return {
     page: integerQueryField(query.page, 0, 0, 100000),
     pageSize: integerQueryField(query.page_size, 25, 1, 200)
   };
-}
-
-function stringQueryField(value: unknown): string {
-  const rawValue = Array.isArray(value) ? value[0] : value;
-  return typeof rawValue === 'string' || typeof rawValue === 'number' ? String(rawValue) : '';
 }
 
 function integerQueryField(value: unknown, fallback: number, min: number, max: number): number {

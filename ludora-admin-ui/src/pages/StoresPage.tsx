@@ -28,6 +28,7 @@ import { type FormEvent, useEffect, useState } from 'react';
 import { adminApi, type AdminRecord, type StoreInput } from '../api/client';
 import { storeCreationApi, storeStatisticsApi, type StoreItemStatistics } from '../api/stores';
 import { DataTable, type DataTableColumn } from '../components/DataTable';
+import { booleanFilter } from '../components/tableFilterOptions';
 import { FloatingSuccessAlert } from '../components/FloatingSuccessAlert';
 import { useInfiniteServerRows, useServerTableState } from '../components/useServerTableState';
 
@@ -156,7 +157,8 @@ function inputFromForm(form: StoreFormState): StoreInput {
 function storeColumns(): DataTableColumn<AdminRecord>[] {
   return [
     ...storeFlags.map<DataTableColumn<AdminRecord>>(({ id, label, enabled, disabled }) => ({
-      filterValue: (row) => String(booleanValueFor(row, id)),
+      filter: booleanFilter(enabled, disabled),
+      filterValue: (row) => booleanValueFor(row, id),
       id,
       label,
       mobilePreview: id === 'active',
@@ -310,6 +312,7 @@ function storeColumns(): DataTableColumn<AdminRecord>[] {
     },
     {
       filterValue: (row) => valueFor(row, ['updated_at']),
+      filter: 'date',
       id: 'updated_at',
       label: 'Updated',
       minWidth: 190,

@@ -201,7 +201,7 @@ describe('StoresPage', () => {
     for (const heading of ['Public visibility', 'Automatic discovery', 'Item updates', 'Name', 'Domain', 'Website', 'Platform', 'City', 'State', 'Country', 'Logo', 'Status', 'Updated']) {
       expect(await screen.findByRole('columnheader', { name: heading })).toBeInTheDocument();
     }
-    expect(screen.getByText('Hidden')).toBeInTheDocument();
+    expect(screen.getByRole('cell', { name: 'Hidden' })).toBeInTheDocument();
     expect(await screen.findByText('Example Juegos')).toBeInTheDocument();
     expect(screen.getByText('shopify')).toBeInTheDocument();
     expect(screen.getByText('CDMX')).toBeInTheDocument();

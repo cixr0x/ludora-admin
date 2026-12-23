@@ -3,6 +3,7 @@ import userEvent from '@testing-library/user-event';
 import { useState } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DataTable, type DataTableColumn, type DataTableState } from './DataTable';
+import { booleanFilter, choiceFilter } from './tableFilterOptions';
 
 type Row = {
   city: string;
@@ -115,6 +116,61 @@ describe('DataTable', () => {
     expect(within(table).getByText('Alpha Mesa')).toBeInTheDocument();
     expect(within(table).queryByText('Beta Juegos')).not.toBeInTheDocument();
     expect(within(table).queryByText('Gamma Ludica')).not.toBeInTheDocument();
+  });
+
+  it('combines exact choices, numbers and UTC dates in the desktop filters', async () => {
+    const user = userEvent.setup();
+    const records = [
+      { name: 'Matching record', active: false, status: 'LISTED', id: '9007199254740993', date: '2026-07-05T23:30:00Z' },
+      { name: 'Active record', active: true, status: 'LISTED', id: '9007199254740993', date: '2026-07-05T23:30:00Z' },
+      { name: 'Unlisted record', active: false, status: 'UNLISTED', id: '9007199254740993', date: '2026-07-05T23:30:00Z' },
+      { name: 'Different ID', active: false, status: 'LISTED', id: '9007199254740992', date: '2026-07-05T23:30:00Z' },
+      { name: 'Following day', active: false, status: 'LISTED', id: '9007199254740993', date: '2026-07-05T23:30:00-02:00' },
+      { name: 'Missing values', active: null, status: 'LISTED', id: '', date: '' }
+    ];
+    const typedColumns: DataTableColumn<(typeof records)[number]>[] = [
+      { id: 'name', label: 'Name', render: (row) => row.name },
+      { id: 'active', label: 'Active', filter: booleanFilter(), render: (row) => String(row.active), filterValue: (row) => row.active },
+      { id: 'status', label: 'Status', filter: choiceFilter(['LISTED', 'UNLISTED']), render: (row) => row.status, filterValue: (row) => row.status },
+      { id: 'id', label: 'ID', filter: 'integer', render: (row) => row.id, filterValue: (row) => row.id },
+      { id: 'date', label: 'Date', filter: 'date', render: (row) => row.date, filterValue: (row) => row.date }
+    ];
+    render(<DataTable ariaLabel="Records" columns={typedColumns} getRowKey={(row) => row.name} rows={records} />);
+
+    const active = screen.getByRole('combobox', { name: 'Filter Active' });
+    await user.selectOptions(active, 'false');
+    await user.selectOptions(screen.getByRole('combobox', { name: 'Filter Status' }), 'LISTED');
+    fireEvent.change(screen.getByRole('spinbutton', { name: 'Filter ID' }), { target: { value: '9007199254740993' } });
+    fireEvent.change(screen.getByLabelText('Filter Date'), { target: { value: '2026-07-05' } });
+
+    expect(screen.getByRole('cell', { name: 'Matching record' })).toBeInTheDocument();
+    expect(screen.queryByRole('cell', { name: /Active record|Unlisted record|Different ID|Following day|Missing values/ })).not.toBeInTheDocument();
+
+    await user.selectOptions(active, '');
+    expect(screen.getByRole('cell', { name: 'Active record' })).toBeInTheDocument();
+  });
+
+  it('renders typed filter choices in the mobile controls', async () => {
+    useMobileViewport();
+    const user = userEvent.setup();
+    const onTableStateChange = vi.fn();
+    const typedColumns: DataTableColumn<Row>[] = [
+      { ...columns[0], filter: choiceFilter(['Alpha Mesa', 'Gamma Ludica']) }
+    ];
+    render(
+      <DataTable
+        ariaLabel="Stores"
+        columns={typedColumns}
+        getRowKey={(row) => row.id}
+        onTableStateChange={onTableStateChange}
+        rows={rows}
+      />
+    );
+
+    await user.click(screen.getByRole('button', { name: 'Filter and sort' }));
+    await user.selectOptions(screen.getByRole('combobox', { name: 'Filter value' }), 'Alpha Mesa');
+    expect(screen.getAllByTestId('store-name')).toHaveLength(1);
+    expect(onTableStateChange).toHaveBeenCalledWith(expect.objectContaining({ filters: { store: 'Alpha Mesa' } }));
   });
 
   it('emits server-side filter and sort state without filtering the current page locally', async () => {

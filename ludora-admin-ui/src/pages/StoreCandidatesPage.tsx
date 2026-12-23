@@ -18,6 +18,7 @@ import {
 import { type FormEvent, useState } from 'react';
 import { adminApi, type AdminRecord, type StoreCandidateInput, type StoreCandidateStatus } from '../api/client';
 import { DataTable, type DataTableColumn } from '../components/DataTable';
+import { choiceFilter } from '../components/tableFilterOptions';
 import { useInfiniteServerRows, useServerTableState } from '../components/useServerTableState';
 
 type FormMode = 'create' | 'edit' | 'table';
@@ -90,6 +91,11 @@ function confidenceNumber(record: AdminRecord) {
   return Number.isFinite(numericValue) ? numericValue : null;
 }
 
+const confidencePercentFormat = new Intl.NumberFormat('en-US', {
+  maximumFractionDigits: 2,
+  useGrouping: false
+});
+
 function confidenceLabel(record: AdminRecord) {
   const numericValue = confidenceNumber(record);
   if (numericValue === null) {
@@ -97,7 +103,7 @@ function confidenceLabel(record: AdminRecord) {
   }
 
   const percentage = numericValue <= 1 ? numericValue * 100 : numericValue;
-  return `${Math.round(percentage * 100) / 100}%`;
+  return `${confidencePercentFormat.format(percentage)}%`;
 }
 
 function statusFor(record: AdminRecord): StoreCandidateStatus {
@@ -328,6 +334,7 @@ function storeCandidateColumns(
   },
   {
     filterValue: (row) => statusFor(row),
+    filter: choiceFilter(['PENDING', 'ACCEPTED', 'REJECTED']),
     id: 'status',
     label: 'Status',
     mobilePreview: true,
@@ -354,7 +361,8 @@ function storeCandidateColumns(
     sortable: false
   },
   {
-    filterValue: (row) => confidenceLabel(row),
+    filterValue: (row) => confidenceLabel(row).replace('%', ''),
+    filter: 'number',
     id: 'confidence',
     label: 'Confidence',
     minWidth: 110,
@@ -371,6 +379,7 @@ function storeCandidateColumns(
   },
   {
     filterValue: (row) => valueFor(row, ['first_seen_at']),
+    filter: 'date',
     id: 'first_seen_at',
     label: 'First Seen',
     minWidth: 190,
@@ -379,6 +388,7 @@ function storeCandidateColumns(
   },
   {
     filterValue: (row) => valueFor(row, ['last_seen_at']),
+    filter: 'date',
     id: 'last_seen_at',
     label: 'Last Seen',
     minWidth: 190,

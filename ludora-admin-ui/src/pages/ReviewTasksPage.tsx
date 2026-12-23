@@ -8,6 +8,17 @@ function read(record: AdminRecord, keys: string[], fallback = '-') {
   return value === undefined ? fallback : String(value);
 }
 
+function reviewTaskEntity(row: AdminRecord) {
+  const legacy = read(row, ['entity_type', 'entity_id'], '');
+  if (legacy) return legacy;
+
+  const storeCandidate = read(row, ['discovery_store_candidate_id'], '');
+  const storeItem = read(row, ['discovery_item_candidate_id'], '');
+  if (storeCandidate) return `Store candidate ${storeCandidate}`;
+  if (storeItem) return `Store item ${storeItem}`;
+  return '-';
+}
+
 const reviewTaskColumns: DataTableColumn<AdminRecord>[] = [
   {
     filterValue: (row) => read(row, ['task_type', 'type', 'title']),
@@ -18,12 +29,12 @@ const reviewTaskColumns: DataTableColumn<AdminRecord>[] = [
     sortValue: (row) => read(row, ['task_type', 'type', 'title'])
   },
   {
-    filterValue: (row) => read(row, ['entity_type', 'entity_id']),
+    filterValue: reviewTaskEntity,
     id: 'entity',
     label: 'Entity',
     minWidth: 180,
-    render: (row) => read(row, ['entity_type', 'entity_id']),
-    sortValue: (row) => read(row, ['entity_type', 'entity_id'])
+    render: reviewTaskEntity,
+    sortValue: reviewTaskEntity
   },
   {
     filterValue: (row) => read(row, ['status', 'state']),
@@ -35,6 +46,7 @@ const reviewTaskColumns: DataTableColumn<AdminRecord>[] = [
   },
   {
     filterValue: (row) => read(row, ['updated_at', 'created_at']),
+    filter: 'date',
     id: 'updated',
     label: 'Updated',
     minWidth: 190,

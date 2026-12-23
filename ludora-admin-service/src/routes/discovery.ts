@@ -20,6 +20,7 @@ import {
 import { createTraceLoggerFromHeaders } from '../trace.js';
 import { parsePagination } from './pagination.js';
 import { storeSelect } from './stores.js';
+import { buildTableWhere, columnSql, integerRangeSql, parseTableSort, type TableQueryConfig } from './tableFilters.js';
 
 const bggCacheRequestTypesSql = `array[${BGG_CACHE_REQUEST_TYPES.map((type) => `'${type}'`).join(', ')}]`;
 const automatedMatchRequestIdPattern = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
@@ -157,24 +158,6 @@ type ItemRelationshipInput = {
   related_item_id: number;
   source: string;
   source_ref: string;
-};
-
-type SortDirection = 'asc' | 'desc';
-
-type TableColumnConfig = {
-  filterSql: string;
-  normalizeFilterValue?: (value: string) => string;
-  sortSql: string;
-  sortTieBreakerSql?: string;
-};
-
-type TableQueryConfig = {
-  columns: Record<string, TableColumnConfig>;
-  defaultSortColumnId: string;
-  defaultSortDirection: SortDirection;
-  fromSql: string;
-  selectSql: string;
-  whereSql?: string;
 };
 
 const storeCandidateSelect = `
@@ -647,11 +630,11 @@ const offerReviewSelect = `
 
 const cleanStoresTableConfig: TableQueryConfig = {
   columns: {
-    active: columnSql('active'),
+    active: columnSql('active', 'boolean'),
     canonical_domain: columnSql('canonical_domain'),
     city: columnSql('city'),
     country: columnSql('country'),
-    discovery_active: columnSql('discovery_active'),
+    discovery_active: columnSql('discovery_active', 'boolean'),
     facebook_url: columnSql('facebook_url'),
     instagram_url: columnSql('instagram_url'),
     logo_url: columnSql('logo_url'),
@@ -659,8 +642,8 @@ const cleanStoresTableConfig: TableQueryConfig = {
     platform: columnSql('platform'),
     state: columnSql('state'),
     status: columnSql('status'),
-    updated_at: columnSql('updated_at'),
-    update_active: columnSql('update_active'),
+    updated_at: columnSql('updated_at', 'date'),
+    update_active: columnSql('update_active', 'boolean'),
     website_url: columnSql('website_url')
   },
   defaultSortColumnId: 'canonical_domain',
@@ -671,15 +654,15 @@ const cleanStoresTableConfig: TableQueryConfig = {
 
 const frontPageCategoriesTableConfig: TableQueryConfig = {
   columns: {
-    category_id: columnSql('fpc.category_id'),
+    category_id: columnSql('fpc.category_id', 'integer'),
     category_name: {
-      filterSql: textSql("coalesce(bc.name, bf.name, bm.name, '')"),
+      filterSql: "coalesce(bc.name, bf.name, bm.name, '')",
       sortSql: "coalesce(bc.name, bf.name, bm.name, '')"
     },
-    category_type: columnSql('fpc.category_type'),
-    order: columnSql('fpc."order"'),
+    category_type: columnSql('fpc.category_type', 'choice'),
+    order: columnSql('fpc."order"', 'number'),
     title: columnSql('fpc.title'),
-    updated_at: columnSql('fpc.updated_at')
+    updated_at: columnSql('fpc.updated_at', 'date')
   },
   defaultSortColumnId: 'order',
   defaultSortDirection: 'asc',
@@ -691,15 +674,18 @@ const storeCandidatesTableConfig: TableQueryConfig = {
   columns: {
     canonical_domain: columnSql('canonical_domain'),
     city: columnSql('city'),
-    confidence: columnSql('confidence'),
+    confidence: {
+      ...columnSql('confidence', 'number'),
+      filterSql: 'round(case when confidence <= 1 then confidence * 100 else confidence end, 2)'
+    },
     country: columnSql('country'),
     evidence: columnSql('evidence'),
     facebook_url: columnSql('facebook_url'),
-    first_seen_at: columnSql('first_seen_at'),
+    first_seen_at: columnSql('first_seen_at', 'date'),
     instagram_url: columnSql('instagram_url'),
-    last_seen_at: columnSql('last_seen_at'),
+    last_seen_at: columnSql('last_seen_at', 'date'),
     state: columnSql('state'),
-    status: columnSql('status'),
+    status: columnSql('status', 'choice'),
     store_logo: columnSql('store_logo'),
     store_name: columnSql('store_name'),
     website_url: columnSql('website_url')
@@ -713,60 +699,45 @@ const storeCandidatesTableConfig: TableQueryConfig = {
 const itemCandidatesTableConfig: TableQueryConfig = {
   columns: {
     auto_list_result: {
-      filterSql: textSql("coalesce(auto_list_result ->> 'verdict', auto_list_result ->> 'status', '')"),
+      filterSql: "coalesce(auto_list_result ->> 'verdict', auto_list_result ->> 'status', '')",
       sortSql: "coalesce(auto_list_result ->> 'verdict', auto_list_result ->> 'status', '')"
     },
-    availability: columnSql('availability'),
+    availability: columnSql('availability', 'choice'),
     store_active: {
-      ...columnSql('store_active'),
-      normalizeFilterValue(value) {
-        switch (value.toLowerCase()) {
-          case 'visible':
-            return 'true';
-          case 'hidden':
-            return 'false';
-          default:
-            return value;
-        }
-      }
+      ...columnSql('store_active', 'nullableBoolean'),
+      normalizeFilterValue: normalizeVisibilityFilter
     },
     availability_source: columnSql('availability_source'),
-    category_confidence: columnSql('category_confidence'),
+    category_confidence: columnSql('category_confidence', 'number'),
     classification_reasons: columnSql('classification_reasons'),
     currency: columnSql('currency'),
     image_url: columnSql('image_url'),
-    is_boardgame: columnSql('is_boardgame'),
-    is_boardgame_confirmed: columnSql('is_boardgame_confirmed'),
-    item_type: columnSql('item_type'),
+    is_boardgame: columnSql('is_boardgame', 'boolean'),
+    is_boardgame_confirmed: columnSql('is_boardgame_confirmed', 'boolean'),
+    item_type: columnSql('item_type', 'choice'),
     language: columnSql('language'),
     language_evidence: columnSql('language_evidence'),
     language_source: columnSql('language_source'),
-    last_seen_at: columnSql('last_seen_at'),
-    last_updated: columnSql('last_updated'),
-    max_minutes: columnSql('max_minutes'),
-    match_score: columnSql('match_score'),
+    last_seen_at: columnSql('last_seen_at', 'date'),
+    last_updated: columnSql('last_updated', 'date'),
+    max_minutes: columnSql('max_minutes', 'integer'),
+    match_score: columnSql('match_score', 'number'),
     match_source: columnSql('match_source'),
     matched_name: columnSql('matched_name'),
-    min_age: columnSql('min_age'),
-    min_minutes: columnSql('min_minutes'),
+    min_age: columnSql('min_age', 'integer'),
+    min_minutes: columnSql('min_minutes', 'integer'),
     original_title: columnSql('original_title'),
-    players: {
-      filterSql: textSql("concat_ws(' ', min_players, max_players)"),
-      sortSql: 'min_players'
-    },
-    price: {
-      filterSql: textSql("concat_ws(' ', price, raw_price)"),
-      sortSql: 'price'
-    },
+    players: integerRangeSql('min_players', 'max_players'),
+    price: columnSql('price', 'number'),
     price_source: columnSql('price_source'),
     processing_error: columnSql('processing_error'),
     publisher: columnSql('publisher'),
     raw_payload: columnSql('raw_payload'),
-    refreshed_date: columnSql('refreshed_date'),
+    refreshed_date: columnSql('refreshed_date', 'date'),
     source_listing_url: columnSql('source_listing_url'),
     source_url: columnSql('source_url'),
-    listing_status: columnSql('listing_status'),
-    store: columnSql('store_id'),
+    listing_status: columnSql('listing_status', 'choice'),
+    store: columnSql('store_id', 'integer'),
     store_sku: columnSql('store_sku'),
     title: columnSql('title')
   },
@@ -778,44 +749,40 @@ const itemCandidatesTableConfig: TableQueryConfig = {
 
 const itemsTableConfig: TableQueryConfig = {
   columns: {
-    bgg_id: columnSql('bgg_id'),
-    bgg_last_sync_at: columnSql('bgg_last_sync_at'),
+    bgg_id: columnSql('bgg_id', 'integer'),
+    bgg_last_sync_at: columnSql('bgg_last_sync_at', 'date'),
     bgg_url: columnSql('bgg_url'),
     canonical_name: { ...columnSql('canonical_name'), sortTieBreakerSql: 'id asc' },
     canonical_name_es: columnSql('canonical_name_es'),
-    complexity: columnSql('complexity'),
-    created_at: columnSql('created_at'),
+    complexity: columnSql('complexity', 'number'),
+    created_at: columnSql('created_at', 'date'),
     description: columnSql('description'),
     description_es: columnSql('description_es'),
     image_url: columnSql('image_url'),
     image_url_es: columnSql('image_url_es'),
-    id: columnSql('id'),
-    item_type: columnSql('item_type'),
+    id: columnSql('id', 'integer'),
+    item_type: columnSql('item_type', 'choice'),
     name: {
-      filterSql: textSql(
-        "concat_ws(' ', canonical_name, canonical_name_es, normalized_name, normalized_name_es)"
-      ),
+      filterSql: "concat_ws(' ', canonical_name, canonical_name_es, normalized_name, normalized_name_es)",
       normalizeFilterValue: normalizeItemName,
       sortSql: 'canonical_name',
       sortTieBreakerSql: 'id asc'
     },
-    max_minutes: columnSql('max_minutes'),
-    max_players: columnSql('max_players'),
-    min_age: columnSql('min_age'),
-    min_minutes: columnSql('min_minutes'),
-    min_players: columnSql('min_players'),
+    max_minutes: columnSql('max_minutes', 'integer'),
+    max_players: columnSql('max_players', 'integer'),
+    min_age: columnSql('min_age', 'integer'),
+    min_minutes: columnSql('min_minutes', 'integer'),
+    min_players: columnSql('min_players', 'integer'),
     normalized_name: columnSql('normalized_name'),
     normalized_name_es: columnSql('normalized_name_es'),
-    parent_item_id: columnSql('parent_item_id'),
-    players: {
-      filterSql: textSql("concat_ws(' ', min_players, max_players)"),
-      sortSql: 'min_players'
-    },
-    rating: columnSql('rating'),
+    parent_item_id: columnSql('parent_item_id', 'integer'),
+    minutes: integerRangeSql('min_minutes', 'max_minutes'),
+    players: integerRangeSql('min_players', 'max_players'),
+    rating: columnSql('rating', 'number'),
     status: columnSql('status'),
-    updated_at: columnSql('updated_at'),
-    weight: columnSql('weight'),
-    year_published: columnSql('year_published')
+    updated_at: columnSql('updated_at', 'date'),
+    weight: columnSql('weight', 'number'),
+    year_published: columnSql('year_published', 'integer')
   },
   defaultSortColumnId: 'canonical_name',
   defaultSortDirection: 'asc',
@@ -825,74 +792,33 @@ const itemsTableConfig: TableQueryConfig = {
 
 const offerReviewsTableConfig: TableQueryConfig = {
   columns: {
-    bgg: {
-      filterSql: textSql('i.bgg_id'),
-      sortSql: 'i.bgg_id'
-    },
-    candidate_availability: {
-      filterSql: textSql('dic.availability'),
-      sortSql: 'dic.availability'
-    },
-    candidate_image: {
-      filterSql: textSql('dic.image_url'),
-      sortSql: 'dic.image_url'
-    },
-    candidate_language: {
-      filterSql: textSql('dic.language'),
-      sortSql: 'dic.language'
-    },
-    candidate_name: {
-      filterSql: textSql('dic.title'),
-      sortSql: 'dic.title'
-    },
-    candidate_price: {
-      filterSql: textSql('dic.price'),
-      sortSql: 'dic.price'
-    },
-    candidate_url: {
-      filterSql: textSql('dic.source_url'),
-      sortSql: 'dic.source_url'
-    },
-    item_image: {
-      filterSql: textSql('i.image_url'),
-      sortSql: 'i.image_url'
-    },
+    bgg: columnSql('i.bgg_id', 'integer'),
+    candidate_availability: columnSql('dic.availability', 'choice'),
+    candidate_image: columnSql('dic.image_url'),
+    candidate_language: columnSql('dic.language'),
+    candidate_name: columnSql('dic.title'),
+    candidate_price: columnSql('dic.price', 'number'),
+    candidate_url: columnSql('dic.source_url'),
+    item_image: columnSql('i.image_url'),
     item_name: {
-      filterSql: textSql("concat_ws(' ', i.canonical_name, i.canonical_name_es)"),
+      filterSql: "concat_ws(' ', i.canonical_name, i.canonical_name_es)",
       sortSql: 'i.canonical_name'
     },
-    item_type: {
-      filterSql: textSql('i.item_type'),
-      sortSql: 'i.item_type'
-    },
-    match_score: {
-      filterSql: textSql('dic.match_score'),
-      sortSql: 'dic.match_score'
-    },
-    match_source: {
-      filterSql: textSql('dic.match_source'),
-      sortSql: 'dic.match_source'
-    },
-    store_item_availability: {
-      filterSql: textSql('dic.availability'),
-      sortSql: 'dic.availability'
-    },
-    store_item_price: {
-      filterSql: textSql('dic.price'),
-      sortSql: 'dic.price'
-    },
+    item_type: columnSql('i.item_type', 'choice'),
+    match_score: columnSql('dic.match_score', 'number'),
+    match_source: columnSql('dic.match_source'),
+    store_item_availability: columnSql('dic.availability', 'choice'),
+    store_item_price: columnSql('dic.price', 'number'),
     store: {
-      filterSql: textSql("concat_ws(' ', s.name, s.canonical_domain)"),
+      filterSql: "concat_ws(' ', s.name, s.canonical_domain)",
       sortSql: 's.name'
     },
     store_active: {
-      filterSql: "case dic.store_active when true then 'visible' when false then 'hidden' else 'unknown' end",
+      ...columnSql('dic.store_active', 'nullableBoolean'),
+      normalizeFilterValue: normalizeVisibilityFilter,
       sortSql: '(dic.store_active, dic.id)'
     },
-    store_item_listing_status: {
-      filterSql: textSql('dic.listing_status'),
-      sortSql: 'dic.listing_status'
-    }
+    store_item_listing_status: columnSql('dic.listing_status', 'choice')
   },
   defaultSortColumnId: 'candidate_name',
   defaultSortDirection: 'asc',
@@ -905,19 +831,32 @@ const offerReviewsTableConfig: TableQueryConfig = {
   whereSql: offerReviewEligibility
 };
 
+const reviewTaskEntityType = `coalesce(
+  nullif(to_jsonb(admin_review_tasks) ->> 'entity_type', ''),
+  case
+    when discovery_store_candidate_id is not null then 'Store candidate'
+    when discovery_item_candidate_id is not null then 'Store item'
+  end
+)`;
+const reviewTaskEntityId = `coalesce(
+  nullif(to_jsonb(admin_review_tasks) ->> 'entity_id', ''),
+  discovery_store_candidate_id::text,
+  discovery_item_candidate_id::text
+)`;
+
 const reviewTasksTableConfig: TableQueryConfig = {
   columns: {
     entity: {
-      filterSql: textSql("concat_ws(' ', entity_type, entity_id)"),
-      sortSql: 'entity_type'
+      filterSql: `concat_ws(' ', ${reviewTaskEntityType}, ${reviewTaskEntityId})`,
+      sortSql: reviewTaskEntityType
     },
     status: columnSql('status'),
     task: {
-      filterSql: textSql("concat_ws(' ', task_type, type, title)"),
+      filterSql: `concat_ws(' ', task_type, to_jsonb(admin_review_tasks) ->> 'type', to_jsonb(admin_review_tasks) ->> 'title')`,
       sortSql: 'task_type'
     },
     updated: {
-      filterSql: textSql("coalesce(updated_at, created_at)"),
+      ...columnSql('coalesce(updated_at, created_at)', 'date'),
       sortSql: 'updated_at'
     }
   },
@@ -926,6 +865,17 @@ const reviewTasksTableConfig: TableQueryConfig = {
   fromSql: 'from admin_review_tasks',
   selectSql: '*'
 };
+
+function normalizeVisibilityFilter(value: string) {
+  switch (value.toLowerCase()) {
+    case 'visible':
+      return 'true';
+    case 'hidden':
+      return 'false';
+    default:
+      return value;
+  }
+}
 
 export function createDiscoveryRouter(
   database: Database,
@@ -2770,8 +2720,8 @@ function isPositiveBigintId(id: string): boolean {
 
 async function queryTable(database: Database, config: TableQueryConfig, query: Record<string, unknown>) {
   const pagination = parsePagination(query);
-  const tableQuery = parseTableQuery(query, config);
-  const whereClause = buildWhereClause(config, tableQuery.filters);
+  const { orderBySql } = parseTableSort(query, config);
+  const whereClause = buildTableWhere(query, config);
   const dataParams = [...whereClause.params, pagination.pageSize, pagination.page * pagination.pageSize];
   const limitParam = whereClause.params.length + 1;
   const offsetParam = whereClause.params.length + 2;
@@ -2780,7 +2730,7 @@ async function queryTable(database: Database, config: TableQueryConfig, query: R
     `select ${config.selectSql}
      ${config.fromSql}
      ${whereClause.sql}
-     order by ${tableQuery.orderBySql}
+     order by ${orderBySql}
      limit $${limitParam} offset $${offsetParam}`,
     dataParams
   );
@@ -2802,76 +2752,8 @@ async function queryTable(database: Database, config: TableQueryConfig, query: R
   };
 }
 
-function parseTableQuery(query: Record<string, unknown>, config: TableQueryConfig) {
-  const requestedSort = stringQueryField(query.sort);
-  const hasValidRequestedSort = Boolean(requestedSort && config.columns[requestedSort]);
-  const sortColumn = hasValidRequestedSort ? config.columns[requestedSort] : config.columns[config.defaultSortColumnId];
-  const requestedDirection = stringQueryField(query.sort_direction).toLowerCase();
-  const sortDirection = hasValidRequestedSort
-    ? requestedDirection === 'desc' ? 'desc' : 'asc'
-    : config.defaultSortDirection;
-
-  return {
-    filters: tableFilters(query, config),
-    orderBySql: [`${sortColumn.sortSql} ${sortDirection}`, sortColumn.sortTieBreakerSql].filter(Boolean).join(', ')
-  };
-}
-
-function tableFilters(query: Record<string, unknown>, config: TableQueryConfig) {
-  const filters: Array<{ column: TableColumnConfig; value: string }> = [];
-  for (const [columnId, column] of Object.entries(config.columns)) {
-    const rawValue = stringQueryField(query[`filter_${columnId}`]).trim();
-    const value = column.normalizeFilterValue ? column.normalizeFilterValue(rawValue) : rawValue;
-    if (value) {
-      filters.push({ column, value });
-    }
-  }
-  return filters;
-}
-
-function buildWhereClause(
-  config: TableQueryConfig,
-  filters: Array<{ column: TableColumnConfig; value: string }>
-): { params: string[]; sql: string } {
-  const params: string[] = [];
-  const predicates: string[] = [];
-  if (config.whereSql) {
-    predicates.push(`(${config.whereSql})`);
-  }
-
-  for (const filter of filters) {
-    params.push(likePattern(filter.value));
-    predicates.push(`${filter.column.filterSql} ilike $${params.length} escape '\\'`);
-  }
-
-  return {
-    params,
-    sql: predicates.length ? `where ${predicates.join(' and ')}` : ''
-  };
-}
-
 function hasTableQuery(query: Record<string, unknown>) {
   return Object.keys(query).some((key) => key === 'page' || key === 'page_size' || key === 'sort' || key.startsWith('filter_'));
-}
-
-function columnSql(columnName: string): TableColumnConfig {
-  return {
-    filterSql: textSql(columnName),
-    sortSql: columnName
-  };
-}
-
-function textSql(expression: string): string {
-  return `coalesce((${expression})::text, '')`;
-}
-
-function likePattern(value: string): string {
-  return `%${value.replace(/[\\%_]/g, (match) => `\\${match}`)}%`;
-}
-
-function stringQueryField(value: unknown): string {
-  const rawValue = Array.isArray(value) ? value[0] : value;
-  return typeof rawValue === 'string' || typeof rawValue === 'number' ? String(rawValue) : '';
 }
 
 function integerPathParam(value: string): number {

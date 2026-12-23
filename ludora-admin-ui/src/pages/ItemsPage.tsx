@@ -37,6 +37,8 @@ import { BggVersionPicker } from '../components/BggVersionPicker';
 import { CATALOG_ITEM_SEARCH_LIMIT } from '../components/catalogItemSearch';
 import { CoverFlatteningDialog, type CoverFlatteningRequest } from '../components/CoverFlatteningDialog';
 import { DataTable, type DataTableColumn } from '../components/DataTable';
+import { storeItemVisibilityLabel } from '../components/storeItemVisibility';
+import { availabilityFilter, choiceFilter, itemTypeFilter, listingStatusFilter, visibilityFilter } from '../components/tableFilterOptions';
 import { FloatingSuccessAlert } from '../components/FloatingSuccessAlert';
 import { useInfiniteServerRows, useServerTableState } from '../components/useServerTableState';
 
@@ -300,6 +302,7 @@ function fetchLinkedItemData(itemId: string) {
 const itemColumns: DataTableColumn<AdminRecord>[] = [
   {
     filterValue: (row) => field(row, ['id']),
+    filter: 'integer',
     id: 'id',
     label: 'ID',
     minWidth: 80,
@@ -332,6 +335,7 @@ const itemColumns: DataTableColumn<AdminRecord>[] = [
   },
   {
     filterValue: (row) => field(row, ['item_type']),
+    filter: itemTypeFilter,
     id: 'item_type',
     label: 'Type',
     minWidth: 130,
@@ -351,6 +355,7 @@ const itemColumns: DataTableColumn<AdminRecord>[] = [
   },
   {
     filterValue: (row) => field(row, ['bgg_id']),
+    filter: 'integer',
     id: 'bgg_id',
     label: 'BGG',
     minWidth: 100,
@@ -359,6 +364,7 @@ const itemColumns: DataTableColumn<AdminRecord>[] = [
   },
   {
     filterValue: (row) => field(row, ['year_published']),
+    filter: 'integer',
     id: 'year_published',
     label: 'Year',
     minWidth: 90,
@@ -367,6 +373,7 @@ const itemColumns: DataTableColumn<AdminRecord>[] = [
   },
   {
     filterValue: (row) => field(row, ['rating']),
+    filter: 'number',
     id: 'rating',
     label: 'Rating',
     minWidth: 100,
@@ -375,6 +382,7 @@ const itemColumns: DataTableColumn<AdminRecord>[] = [
   },
   {
     filterValue: (row) => playersLabel(row),
+    filter: 'integer',
     id: 'players',
     label: 'Players',
     minWidth: 100,
@@ -383,7 +391,8 @@ const itemColumns: DataTableColumn<AdminRecord>[] = [
   },
   {
     filterValue: (row) => minutesLabel(row),
-    id: 'min_minutes',
+    filter: 'integer',
+    id: 'minutes',
     label: 'Minutes',
     minWidth: 110,
     render: (row) => minutesLabel(row),
@@ -391,6 +400,7 @@ const itemColumns: DataTableColumn<AdminRecord>[] = [
   },
   {
     filterValue: (row) => field(row, ['min_age']),
+    filter: 'integer',
     id: 'min_age',
     label: 'Age',
     minWidth: 80,
@@ -399,6 +409,7 @@ const itemColumns: DataTableColumn<AdminRecord>[] = [
   },
   {
     filterValue: (row) => field(row, ['complexity']),
+    filter: 'number',
     id: 'complexity',
     label: 'Complexity',
     minWidth: 120,
@@ -415,6 +426,7 @@ const itemColumns: DataTableColumn<AdminRecord>[] = [
   },
   {
     filterValue: (row) => field(row, ['updated_at']),
+    filter: 'date',
     id: 'updated_at',
     label: 'Updated',
     minWidth: 190,
@@ -442,15 +454,17 @@ const baseLinkedCandidateColumns: DataTableColumn<AdminRecord>[] = [
     sortValue: (row) => storeLabel(row)
   },
   {
-    filterValue: (row) => field(row, ['status']),
+    filterValue: (row) => field(row, ['listing_status', 'status']),
+    filter: listingStatusFilter,
     id: 'status',
     label: 'Status',
     minWidth: 140,
-    render: (row) => field(row, ['status']),
-    sortValue: (row) => field(row, ['status'])
+    render: (row) => field(row, ['listing_status', 'status']),
+    sortValue: (row) => field(row, ['listing_status', 'status'])
   },
   {
-    filterValue: (row) => field(row, ['price', 'raw_price']),
+    filterValue: (row) => field(row, ['price'], ''),
+    filter: 'number',
     id: 'price',
     label: 'Price',
     minWidth: 110,
@@ -458,15 +472,17 @@ const baseLinkedCandidateColumns: DataTableColumn<AdminRecord>[] = [
     sortValue: (row) => numericField(row, ['price']) ?? field(row, ['price', 'raw_price'])
   },
   {
-    filterValue: (row) => field(row, ['store_active']),
+    filterValue: (row) => row.store_active == null ? 'unknown' : field(row, ['store_active']),
+    filter: visibilityFilter,
     id: 'store_active',
     label: 'Item visibility',
     minWidth: 150,
-    render: (row) => field(row, ['store_active'], '') === 'false' ? 'Hidden' : 'Visible',
+    render: (row) => storeItemVisibilityLabel(row.store_active),
     sortValue: (row) => field(row, ['store_active'])
   },
   {
     filterValue: (row) => field(row, ['availability']),
+    filter: availabilityFilter,
     id: 'availability',
     label: 'Product availability',
     minWidth: 140,
@@ -483,6 +499,7 @@ const baseLinkedCandidateColumns: DataTableColumn<AdminRecord>[] = [
   },
   {
     filterValue: (row) => field(row, ['last_updated']),
+    filter: 'date',
     id: 'last_updated',
     label: 'Updated',
     minWidth: 190,
@@ -555,6 +572,7 @@ const baseItemRelationshipColumns: DataTableColumn<AdminRecord>[] = [
   },
   {
     filterValue: (row) => field(row, ['related_item_id']),
+    filter: 'integer',
     id: 'related_item_id',
     label: 'Related ID',
     minWidth: 110,
@@ -563,6 +581,7 @@ const baseItemRelationshipColumns: DataTableColumn<AdminRecord>[] = [
   },
   {
     filterValue: (row) => field(row, ['created_at']),
+    filter: 'date',
     id: 'created_at',
     label: 'Created',
     minWidth: 190,
@@ -573,13 +592,21 @@ const baseItemRelationshipColumns: DataTableColumn<AdminRecord>[] = [
 
 function itemRelationshipColumns({
   deletingRelationshipId,
+  relationships,
   onDeleteRelationship
 }: {
   deletingRelationshipId: string;
+  relationships: AdminRecord[];
   onDeleteRelationship: (record: AdminRecord) => void;
 }): DataTableColumn<AdminRecord>[] {
+  const relationshipLabels = [...new Set([
+    ...relationshipChoices.map((choice) => choice.label),
+    ...relationships.map(relationshipTypeLabel)
+  ])];
   return [
-    ...baseItemRelationshipColumns,
+    ...baseItemRelationshipColumns.map((column) =>
+      column.id === 'relationship_type' ? { ...column, filter: choiceFilter(relationshipLabels) } : column
+    ),
     {
       align: 'center',
       filterable: false,
@@ -1671,7 +1698,7 @@ function ItemRelations({
       />
       <DataTable
         ariaLabel="Item relationships"
-        columns={itemRelationshipColumns({ deletingRelationshipId, onDeleteRelationship })}
+        columns={itemRelationshipColumns({ deletingRelationshipId, relationships: itemRelationships, onDeleteRelationship })}
         defaultSortColumnId="relationship_type"
         getRowKey={(row, index) => field(row, ['id'], String(index))}
         minWidth={800}

@@ -48,12 +48,12 @@ describe('OperationsPage', () => {
     await screen.findByText('No recent operation run.');
     await userEvent.click(screen.getByRole('button', { name: /Run Store Discovery/i }));
 
-    expect(await screen.findByText('completed')).toBeInTheDocument();
+    expect(await screen.findByRole('cell', { name: 'completed' })).toBeInTheDocument();
     expect(screen.getByText('3')).toBeInTheDocument();
     expect(screen.getByText('5')).toBeInTheDocument();
     expect(screen.getByText('2')).toBeInTheDocument();
-    await userEvent.type(screen.getByLabelText('Filter Status'), 'completed');
-    expect(screen.getByText('completed')).toBeInTheDocument();
+    await userEvent.selectOptions(screen.getByLabelText('Filter Status'), 'completed');
+    expect(screen.getByRole('cell', { name: 'completed' })).toBeInTheDocument();
     expect(fetchMock).toHaveBeenCalledWith('http://127.0.0.1:4001/admin/operations/store-discovery-runs', {
       credentials: 'include',
       method: 'POST'
@@ -470,8 +470,8 @@ describe('OperationsPage', () => {
     await screen.findByText('No recent operation run.');
     await userEvent.click(screen.getByRole('button', { name: /Run Item Embeddings/i }));
 
-    expect(await screen.findByText('completed')).toBeInTheDocument();
-    expect(screen.getByText('item_embeddings')).toBeInTheDocument();
+    expect(await screen.findByRole('cell', { name: 'completed' })).toBeInTheDocument();
+    expect(screen.getByRole('cell', { name: 'item_embeddings' })).toBeInTheDocument();
     expect(screen.getAllByText('8').length).toBeGreaterThan(0);
     expect(screen.getByText('text-embedding-3-small')).toBeInTheDocument();
     expect(fetchMock).toHaveBeenCalledWith('http://127.0.0.1:4001/admin/operations/item-embedding-runs', {
@@ -878,10 +878,10 @@ describe('OperationsPage', () => {
 
     render(<OperationsPage />);
 
-    await screen.findByText('running');
+    await screen.findByRole('cell', { name: 'running' });
     await userEvent.click(screen.getByRole('button', { name: /Stop Operation/i }));
 
-    expect(await screen.findByText('cancelling')).toBeInTheDocument();
+    expect(await screen.findByRole('cell', { name: 'cancelling' })).toBeInTheDocument();
     expect(fetchMock).toHaveBeenCalledWith('http://127.0.0.1:4001/admin/operations/store-discovery-runs/run-active/cancel', {
       credentials: 'include',
       method: 'POST'
@@ -915,7 +915,7 @@ describe('OperationsPage', () => {
 
     render(<OperationsPage />);
 
-    expect(await screen.findByText('failed')).toBeInTheDocument();
+    expect(await screen.findByRole('cell', { name: 'failed' })).toBeInTheDocument();
     expect(screen.getByRole('columnheader', { name: 'Error' })).toBeInTheDocument();
     expect(screen.getByText('relation "discovery_item_candidates" does not exist')).toBeInTheDocument();
   });

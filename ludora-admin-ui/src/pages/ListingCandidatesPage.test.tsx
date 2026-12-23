@@ -88,8 +88,8 @@ describe('ListingCandidatesPage', () => {
     expect(screen.getByText('899.00')).toBeInTheDocument();
     expect(screen.getByText('in_stock')).toBeInTheDocument();
     expect(screen.getByText('unavailable')).toBeInTheDocument();
-    expect(screen.getByText('Hidden')).toBeInTheDocument();
-    expect(screen.getByText('Visible')).toBeInTheDocument();
+    expect(screen.getByRole('cell', { name: 'Hidden' })).toBeInTheDocument();
+    expect(screen.getByRole('cell', { name: 'Visible' })).toBeInTheDocument();
     expect(screen.getByRole('columnheader', { name: 'Item visibility' })).toBeInTheDocument();
     expect(screen.getByText('2026-05-26T09:00:00.000Z')).toBeInTheDocument();
     expect(screen.getAllByText('json_ld_offer').length).toBeGreaterThanOrEqual(2);
@@ -98,7 +98,7 @@ describe('ListingCandidatesPage', () => {
     expect(screen.queryByRole('columnheader', { name: 'Language Evidence' })).not.toBeInTheDocument();
     expect(screen.queryByText('Highlights: 10+ 2-4 jugadores 45 min Español')).not.toBeInTheDocument();
     expect(screen.getByText('2-4')).toBeInTheDocument();
-    expect(screen.getByText('LISTED')).toBeInTheDocument();
+    expect(screen.getByRole('cell', { name: 'LISTED' })).toBeInTheDocument();
     expect(screen.getByText('LOCAL')).toBeInTheDocument();
     expect(screen.getByText('Azul')).toBeInTheDocument();
     expect(screen.getByText('0.9400')).toBeInTheDocument();

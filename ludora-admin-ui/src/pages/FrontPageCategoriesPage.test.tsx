@@ -31,7 +31,7 @@ describe('FrontPageCategoriesPage', () => {
     }
     expect(await screen.findByText('10')).toBeInTheDocument();
     expect(await screen.findByText('Need a laugh?')).toBeInTheDocument();
-    expect(screen.getByText('category')).toBeInTheDocument();
+    expect(screen.getByRole('cell', { name: 'category' })).toBeInTheDocument();
     expect(screen.getByText('5')).toBeInTheDocument();
     expect(screen.getByText('Juego de fiesta')).toBeInTheDocument();
     expect(fetchMock).toHaveBeenCalledWith(

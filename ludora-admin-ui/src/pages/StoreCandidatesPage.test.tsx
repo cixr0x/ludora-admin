@@ -94,7 +94,7 @@ describe('StoreCandidatesPage', () => {
     expect(screen.getByText('Ciudad de Mexico')).toBeInTheDocument();
     expect(screen.getByText('CDMX')).toBeInTheDocument();
     expect(screen.getByText('Mexico')).toBeInTheDocument();
-    expect(screen.getByText('PENDING')).toBeInTheDocument();
+    expect(screen.getByRole('cell', { name: 'PENDING' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Approve' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Reject' })).toBeInTheDocument();
     expect(screen.getByText('91%')).toBeInTheDocument();
@@ -337,7 +337,7 @@ describe('StoreCandidatesPage', () => {
 
     await user.click(await screen.findByRole('button', { name: 'Approve' }));
 
-    expect(await screen.findByText('ACCEPTED')).toBeInTheDocument();
+    expect(await screen.findByRole('cell', { name: 'ACCEPTED' })).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument();
     expect(fetchMock).toHaveBeenCalledWith('http://127.0.0.1:4001/discovery/stores/store-1/approve', {
       credentials: 'include',
@@ -392,7 +392,7 @@ describe('StoreCandidatesPage', () => {
 
     await user.click(await screen.findByRole('button', { name: 'Reject' }));
 
-    expect(await screen.findByText('REJECTED')).toBeInTheDocument();
+    expect(await screen.findByRole('cell', { name: 'REJECTED' })).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Reject' })).not.toBeInTheDocument();
     expect(fetchMock).toHaveBeenCalledWith('http://127.0.0.1:4001/discovery/stores/store-1/reject', {
       credentials: 'include',

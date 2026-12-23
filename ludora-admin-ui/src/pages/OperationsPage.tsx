@@ -31,6 +31,7 @@ import {
   type StoreDiscoveryRunResult
 } from '../api/client';
 import { DataTable, type DataTableColumn } from '../components/DataTable';
+import { choiceFilter, jobStatusFilter } from '../components/tableFilterOptions';
 import { useInfiniteServerRows, useServerTableState } from '../components/useServerTableState';
 
 type LoadState = 'loading' | 'ready' | 'error';
@@ -63,6 +64,7 @@ const operationPageContent: Record<OperationPageMode, { description: string; tit
 const operationRunColumns: DataTableColumn<StoreDiscoveryRun>[] = [
   {
     filterValue: (run) => run.type,
+    filter: choiceFilter(['store_discovery', 'item_discovery', 'item_update', 'item_embeddings']),
     id: 'type',
     label: 'Type',
     minWidth: 150,
@@ -71,6 +73,7 @@ const operationRunColumns: DataTableColumn<StoreDiscoveryRun>[] = [
   },
   {
     filterValue: (run) => run.status,
+    filter: choiceFilter(['running', 'cancelling', 'completed', 'failed', 'cancelled']),
     id: 'status',
     label: 'Status',
     minWidth: 140,
@@ -94,6 +97,7 @@ const operationRunColumns: DataTableColumn<StoreDiscoveryRun>[] = [
   },
   {
     filterValue: (run) => run.started_at,
+    filter: 'date',
     id: 'started',
     label: 'Started',
     minWidth: 190,
@@ -102,6 +106,7 @@ const operationRunColumns: DataTableColumn<StoreDiscoveryRun>[] = [
   },
   {
     filterValue: (run) => run.completed_at ?? '-',
+    filter: 'date',
     id: 'completed',
     label: 'Completed',
     minWidth: 190,
@@ -110,6 +115,7 @@ const operationRunColumns: DataTableColumn<StoreDiscoveryRun>[] = [
   },
   {
     filterValue: (run) => storeDiscoveryResult(run)?.accepted_stores ?? '-',
+    filter: 'integer',
     id: 'accepted_stores',
     label: 'Accepted stores',
     minWidth: 160,
@@ -118,6 +124,7 @@ const operationRunColumns: DataTableColumn<StoreDiscoveryRun>[] = [
   },
   {
     filterValue: (run) => storeDiscoveryResult(run)?.candidate_domains ?? '-',
+    filter: 'integer',
     id: 'candidate_domains',
     label: 'Candidate domains',
     minWidth: 170,
@@ -126,6 +133,7 @@ const operationRunColumns: DataTableColumn<StoreDiscoveryRun>[] = [
   },
   {
     filterValue: (run) => storeDiscoveryResult(run)?.searched_queries ?? '-',
+    filter: 'integer',
     id: 'searched_queries',
     label: 'Searched queries',
     minWidth: 160,
@@ -134,6 +142,7 @@ const operationRunColumns: DataTableColumn<StoreDiscoveryRun>[] = [
   },
   {
     filterValue: (run) => itemDiscoveryResult(run)?.item_candidates ?? '-',
+    filter: 'integer',
     id: 'item_candidates',
     label: 'New items',
     minWidth: 130,
@@ -142,6 +151,7 @@ const operationRunColumns: DataTableColumn<StoreDiscoveryRun>[] = [
   },
   {
     filterValue: (run) => itemUpdateResult(run)?.updated_items ?? '-',
+    filter: 'integer',
     id: 'updated_items',
     label: 'Updated items',
     minWidth: 150,
@@ -150,6 +160,7 @@ const operationRunColumns: DataTableColumn<StoreDiscoveryRun>[] = [
   },
   {
     filterValue: (run) => itemEmbeddingResult(run)?.selected_items ?? '-',
+    filter: 'integer',
     id: 'selected_embeddings',
     label: 'Selected embeddings',
     minWidth: 190,
@@ -158,6 +169,7 @@ const operationRunColumns: DataTableColumn<StoreDiscoveryRun>[] = [
   },
   {
     filterValue: (run) => itemEmbeddingResult(run)?.embedded_items ?? '-',
+    filter: 'integer',
     id: 'embedded_items',
     label: 'Embedded items',
     minWidth: 170,
@@ -243,6 +255,7 @@ function websiteLink(record: AdminRecord) {
 const storeItemDiscoveryJobColumns: DataTableColumn<AdminRecord>[] = [
   {
     filterValue: (row) => recordText(row, 'id'),
+    filter: 'integer',
     id: 'id',
     label: 'ID',
     minWidth: 90,
@@ -282,6 +295,7 @@ const storeItemDiscoveryJobColumns: DataTableColumn<AdminRecord>[] = [
   },
   {
     filterValue: (row) => recordText(row, 'status'),
+    filter: jobStatusFilter,
     id: 'status',
     label: 'Status',
     minWidth: 130,
@@ -298,6 +312,7 @@ const storeItemDiscoveryJobColumns: DataTableColumn<AdminRecord>[] = [
   },
   {
     filterValue: (row) => recordText(row, 'started_at'),
+    filter: 'date',
     id: 'started_at',
     label: 'Started at',
     minWidth: 190,
@@ -306,6 +321,7 @@ const storeItemDiscoveryJobColumns: DataTableColumn<AdminRecord>[] = [
   },
   {
     filterValue: (row) => recordText(row, 'completed_at'),
+    filter: 'date',
     id: 'completed_at',
     label: 'Completed at',
     minWidth: 190,
@@ -314,6 +330,7 @@ const storeItemDiscoveryJobColumns: DataTableColumn<AdminRecord>[] = [
   },
   {
     filterValue: (row) => recordText(row, 'items_discovered'),
+    filter: 'integer',
     id: 'items_discovered',
     label: 'Items discovered',
     minWidth: 160,
@@ -322,6 +339,7 @@ const storeItemDiscoveryJobColumns: DataTableColumn<AdminRecord>[] = [
   },
   {
     filterValue: (row) => recordText(row, 'confirmed_boardgames'),
+    filter: 'integer',
     id: 'confirmed_boardgames',
     label: 'Confirmed boardgames',
     minWidth: 195,
@@ -330,6 +348,7 @@ const storeItemDiscoveryJobColumns: DataTableColumn<AdminRecord>[] = [
   },
   {
     filterValue: (row) => recordText(row, 'confirmed_non_boardgames'),
+    filter: 'integer',
     id: 'confirmed_non_boardgames',
     label: 'Confirmed non-boardgames',
     minWidth: 225,
@@ -338,6 +357,7 @@ const storeItemDiscoveryJobColumns: DataTableColumn<AdminRecord>[] = [
   },
   {
     filterValue: (row) => recordText(row, 'unconfirmed_boardgames'),
+    filter: 'integer',
     id: 'unconfirmed_boardgames',
     label: 'Unconfirmed boardgames',
     minWidth: 215,
@@ -346,6 +366,7 @@ const storeItemDiscoveryJobColumns: DataTableColumn<AdminRecord>[] = [
   },
   {
     filterValue: (row) => recordText(row, 'unconfirmed_non_boardgames'),
+    filter: 'integer',
     id: 'unconfirmed_non_boardgames',
     label: 'Unconfirmed non-boardgames',
     minWidth: 245,
@@ -354,6 +375,7 @@ const storeItemDiscoveryJobColumns: DataTableColumn<AdminRecord>[] = [
   },
   {
     filterValue: (row) => recordText(row, 'new_items'),
+    filter: 'integer',
     id: 'new_items',
     label: 'New items',
     minWidth: 130,
@@ -362,6 +384,7 @@ const storeItemDiscoveryJobColumns: DataTableColumn<AdminRecord>[] = [
   },
   {
     filterValue: (row) => recordText(row, 'created_at'),
+    filter: 'date',
     id: 'created_at',
     label: 'Created at',
     minWidth: 190,
@@ -370,6 +393,7 @@ const storeItemDiscoveryJobColumns: DataTableColumn<AdminRecord>[] = [
   },
   {
     filterValue: (row) => recordText(row, 'updated_at'),
+    filter: 'date',
     id: 'updated_at',
     label: 'Updated at',
     minWidth: 190,
@@ -381,6 +405,7 @@ const storeItemDiscoveryJobColumns: DataTableColumn<AdminRecord>[] = [
 const storeItemUpdateJobColumns: DataTableColumn<AdminRecord>[] = [
   {
     filterValue: (row) => recordText(row, 'id'),
+    filter: 'integer',
     id: 'id',
     label: 'ID',
     minWidth: 90,
@@ -412,6 +437,7 @@ const storeItemUpdateJobColumns: DataTableColumn<AdminRecord>[] = [
   },
   {
     filterValue: (row) => recordText(row, 'status'),
+    filter: jobStatusFilter,
     id: 'status',
     label: 'Status',
     minWidth: 130,
@@ -428,6 +454,7 @@ const storeItemUpdateJobColumns: DataTableColumn<AdminRecord>[] = [
   },
   {
     filterValue: (row) => recordText(row, 'started_at'),
+    filter: 'date',
     id: 'started_at',
     label: 'Started at',
     minWidth: 190,
@@ -436,6 +463,7 @@ const storeItemUpdateJobColumns: DataTableColumn<AdminRecord>[] = [
   },
   {
     filterValue: (row) => recordText(row, 'completed_at'),
+    filter: 'date',
     id: 'completed_at',
     label: 'Completed at',
     minWidth: 190,
@@ -444,6 +472,7 @@ const storeItemUpdateJobColumns: DataTableColumn<AdminRecord>[] = [
   },
   {
     filterValue: (row) => recordText(row, 'scanned_items'),
+    filter: 'integer',
     id: 'scanned_items',
     label: 'Scanned items',
     minWidth: 150,
@@ -452,6 +481,7 @@ const storeItemUpdateJobColumns: DataTableColumn<AdminRecord>[] = [
   },
   {
     filterValue: (row) => recordText(row, 'updated_items'),
+    filter: 'integer',
     id: 'updated_items',
     label: 'Updated items',
     minWidth: 150,
@@ -460,6 +490,7 @@ const storeItemUpdateJobColumns: DataTableColumn<AdminRecord>[] = [
   },
   {
     filterValue: (row) => recordText(row, 'created_at'),
+    filter: 'date',
     id: 'created_at',
     label: 'Created at',
     minWidth: 190,
@@ -468,6 +499,7 @@ const storeItemUpdateJobColumns: DataTableColumn<AdminRecord>[] = [
   },
   {
     filterValue: (row) => recordText(row, 'updated_at'),
+    filter: 'date',
     id: 'updated_at',
     label: 'Updated at',
     minWidth: 190,

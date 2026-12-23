@@ -53,7 +53,7 @@ describe('OfferReviewPage', () => {
     expect(screen.getByRole('columnheader', { name: 'Item visibility' })).toBeInTheDocument();
     expect(screen.getByRole('cell', { name: 'Unknown' })).toBeInTheDocument();
     expect(screen.getByRole('columnheader', { name: 'Listing status' })).toBeInTheDocument();
-    expect(screen.getByText('PENDING')).toBeInTheDocument();
+    expect(screen.getByRole('cell', { name: 'PENDING' })).toBeInTheDocument();
     expect(screen.queryByRole('columnheader', { name: 'Admin links' })).not.toBeInTheDocument();
     expect(screen.queryByRole('link', { name: 'Candidate form' })).not.toBeInTheDocument();
     expect(screen.queryByRole('link', { name: 'Item form' })).not.toBeInTheDocument();
@@ -359,8 +359,7 @@ describe('OfferReviewPage', () => {
       const filterValue = screen.getByLabelText('Filter value');
       expect(filterValue).toHaveValue('PENDING');
 
-      await user.clear(filterValue);
-      await user.type(filterValue, 'LISTED');
+      await user.selectOptions(filterValue, 'LISTED');
 
       await waitFor(() => {
         expect(
@@ -428,19 +427,19 @@ describe('OfferReviewPage', () => {
 
     render(<OfferReviewPage />);
 
-    expect(await screen.findByText('PENDING')).toBeInTheDocument();
+    expect(await screen.findByRole('cell', { name: 'PENDING' })).toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: 'Approve listing' }));
 
     await waitFor(() => {
-      expect(screen.getByText('LISTED')).toBeInTheDocument();
+      expect(screen.getByRole('cell', { name: 'LISTED' })).toBeInTheDocument();
     });
     expect(screen.getByText('Store item listing approved.')).toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: 'Reject listing' }));
 
     await waitFor(() => {
-      expect(screen.getByText('REJECTED')).toBeInTheDocument();
+      expect(screen.getByRole('cell', { name: 'REJECTED' })).toBeInTheDocument();
     });
     expect(screen.getByText('Store item listing rejected.')).toBeInTheDocument();
     expect(fetchMock.mock.calls.filter(([, init]) => init?.method === 'PATCH')).toHaveLength(2);

@@ -42,9 +42,9 @@ describe('stores routes', () => {
 
     expect(response.status).toBe(200);
     const [sql, params] = query.mock.calls[0];
-    expect(normalizeSql(sql)).toContain(`where coalesce((${flag})::text, '') ilike $1`);
+    expect(normalizeSql(sql)).toContain(`where ${flag} = $1::boolean`);
     expect(normalizeSql(sql)).toContain(`order by ${flag} asc`);
-    expect(params?.[0]).toBe('%false%');
+    expect(params?.[0]).toBe('false');
   });
 
   it('ignores obsolete item count sorting and filtering on the stores list', async () => {

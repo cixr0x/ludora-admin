@@ -42,6 +42,7 @@ import {
 } from '../api/client';
 import { CoverFlatteningDialog, type CoverFlatteningRequest } from '../components/CoverFlatteningDialog';
 import { DataTable, type DataTableColumn } from '../components/DataTable';
+import { availabilityFilter, booleanFilter, listingStatusFilter, visibilityFilter } from '../components/tableFilterOptions';
 import { FloatingSuccessAlert } from '../components/FloatingSuccessAlert';
 import { CATALOG_ITEM_SEARCH_LIMIT } from '../components/catalogItemSearch';
 import { storeItemVisibilityLabel } from '../components/storeItemVisibility';
@@ -569,6 +570,7 @@ function buildItemCandidateColumns(
   },
   {
     filterValue: (row) => field(row, ['store_active']),
+    filter: visibilityFilter,
     id: 'store_active',
     label: 'Item visibility',
     mobilePreview: true,
@@ -604,6 +606,7 @@ function buildItemCandidateColumns(
   },
   {
     filterValue: (row) => field(row, ['store_id']),
+    filter: 'integer',
     id: 'store',
     label: 'Store',
     minWidth: 90,
@@ -620,6 +623,7 @@ function buildItemCandidateColumns(
   },
   {
     filterValue: (row) => field(row, ['is_boardgame']),
+    filter: booleanFilter(),
     id: 'is_boardgame',
     label: 'Boardgame',
     minWidth: 120,
@@ -628,6 +632,7 @@ function buildItemCandidateColumns(
   },
   {
     filterValue: (row) => field(row, ['is_boardgame_confirmed']),
+    filter: booleanFilter(),
     id: 'is_boardgame_confirmed',
     label: 'BG Confirmed',
     minWidth: 140,
@@ -636,6 +641,7 @@ function buildItemCandidateColumns(
   },
   {
     filterValue: (row) => playersLabel(row),
+    filter: 'integer',
     id: 'players',
     label: 'Players',
     minWidth: 100,
@@ -659,7 +665,8 @@ function buildItemCandidateColumns(
     sortValue: (row) => field(row, ['language_source'])
   },
   {
-    filterValue: (row) => field(row, ['raw_price', 'price']),
+    filterValue: (row) => field(row, ['price'], ''),
+    filter: 'number',
     id: 'price',
     label: 'Price',
     minWidth: 110,
@@ -676,6 +683,7 @@ function buildItemCandidateColumns(
   },
   {
     filterValue: (row) => field(row, ['availability']),
+    filter: availabilityFilter,
     id: 'availability',
     label: 'Product availability',
     minWidth: 150,
@@ -692,6 +700,7 @@ function buildItemCandidateColumns(
   },
   {
     filterValue: (row) => field(row, ['listing_status']),
+    filter: listingStatusFilter,
     id: 'listing_status',
     label: 'Listing Status',
     minWidth: 130,
@@ -716,6 +725,7 @@ function buildItemCandidateColumns(
   },
   {
     filterValue: (row) => field(row, ['match_score']),
+    filter: 'number',
     id: 'match_score',
     label: 'Match Score',
     minWidth: 140,
@@ -732,6 +742,7 @@ function buildItemCandidateColumns(
   },
   {
     filterValue: (row) => field(row, ['refreshed_date']),
+    filter: 'date',
     id: 'refreshed_date',
     label: 'Refreshed At',
     minWidth: 190,
@@ -740,6 +751,7 @@ function buildItemCandidateColumns(
   },
   {
     filterValue: (row) => field(row, ['last_updated']),
+    filter: 'date',
     id: 'last_updated',
     label: 'Last Updated',
     minWidth: 190,

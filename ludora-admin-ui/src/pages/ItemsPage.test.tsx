@@ -86,7 +86,7 @@ describe('ItemsPage', () => {
       'https://cf.geekdo-images.com/coffee-thumb.jpg'
     );
     expect(screen.getByText('Coffee Rush')).toBeInTheDocument();
-    expect(screen.getByText('base_game')).toBeInTheDocument();
+    expect(screen.getByRole('cell', { name: 'base_game' })).toBeInTheDocument();
     expect(screen.getByText('2023')).toBeInTheDocument();
     expect(screen.getByText('7.37125')).toBeInTheDocument();
   });
@@ -617,7 +617,8 @@ describe('ItemsPage', () => {
     expect(storeItems.getByRole('button', { name: 'Unlink Coffee Rush at Caravana Game Shop' })).toBeVisible();
     expect(storeItems.queryByRole('button', { name: /cover.*Coffee Rush/ })).not.toBeInTheDocument();
     expect(storeItems.getByText('Caravana Game Shop')).toBeInTheDocument();
-    expect(storeItems.getByText('LISTED')).toBeInTheDocument();
+    const listingStatus = mobile ? storeItems.getByText('LISTED') : storeItems.getByRole('cell', { name: 'LISTED' });
+    expect(listingStatus).toBeInTheDocument();
     if (!mobile) {
       expect(storeItems.getByText('799.00')).toBeInTheDocument();
     }
@@ -907,7 +908,7 @@ describe('ItemsPage', () => {
 
     const relationshipsTable = await screen.findByRole('table', { name: 'Item relationships' });
     expect(within(relationshipsTable).getByText('Coffee Rush Deluxe')).toBeInTheDocument();
-    expect(within(relationshipsTable).getByText('Extended by')).toBeInTheDocument();
+    expect(within(relationshipsTable).getByRole('cell', { name: 'Extended by' })).toBeInTheDocument();
 
     const addRelationshipForm = screen.getByRole('form', { name: 'Add item relationship' });
     expect(within(addRelationshipForm).queryByLabelText('Direction')).not.toBeInTheDocument();
@@ -935,7 +936,7 @@ describe('ItemsPage', () => {
     expect(relatedItem).toHaveValue('');
     expect(addButton).toBeDisabled();
     expect(within(relationshipsTable).getByText('Coffee Rush Original')).toBeInTheDocument();
-    expect(within(relationshipsTable).getByText('Implemented by')).toBeInTheDocument();
+    expect(within(relationshipsTable).getByRole('cell', { name: 'Implemented by' })).toBeInTheDocument();
 
     const postCall = fetchMock.mock.calls.find(
       ([url, init]) => pathOf(String(url)) === '/items/77/relationships' && init?.method === 'POST'
@@ -1127,7 +1128,7 @@ describe('ItemsPage', () => {
     render(<ItemsPage selectedItemId="77" />);
 
     const relationshipsTable = await screen.findByRole('table', { name: 'Item relationships' });
-    expect(within(relationshipsTable).getByText('Implemented by')).toBeInTheDocument();
+    expect(within(relationshipsTable).getByRole('cell', { name: 'Implemented by' })).toBeInTheDocument();
 
     const addRelationshipForm = screen.getByRole('form', { name: 'Add item relationship' });
     await user.click(within(addRelationshipForm).getByRole('combobox', { name: /relationship type/i }));
@@ -1137,8 +1138,8 @@ describe('ItemsPage', () => {
     await user.click(within(addRelationshipForm).getByRole('button', { name: 'Add Relationship' }));
 
     expect(await screen.findByText('Relationship added.')).toBeInTheDocument();
-    await waitFor(() => expect(within(relationshipsTable).queryByText('Implemented by')).not.toBeInTheDocument());
-    expect(within(relationshipsTable).getByText('Implements')).toBeInTheDocument();
+    await waitFor(() => expect(within(relationshipsTable).queryByRole('cell', { name: 'Implemented by' })).not.toBeInTheDocument());
+    expect(within(relationshipsTable).getByRole('cell', { name: 'Implements' })).toBeInTheDocument();
     expect(within(relationshipsTable).getAllByText('Coffee Rush Original')).toHaveLength(1);
 
     const postCall = fetchMock.mock.calls.find(
@@ -1222,7 +1223,7 @@ describe('ItemsPage', () => {
     render(<ItemsPage selectedItemId="77" />);
 
     const relationshipsTable = await screen.findByRole('table', { name: 'Item relationships' });
-    expect(within(relationshipsTable).getByText('Extended by')).toBeInTheDocument();
+    expect(within(relationshipsTable).getByRole('cell', { name: 'Extended by' })).toBeInTheDocument();
 
     const addRelationshipForm = screen.getByRole('form', { name: 'Add item relationship' });
     await user.type(within(addRelationshipForm).getByRole('combobox', { name: 'Related Item' }), '#88');
@@ -1230,8 +1231,8 @@ describe('ItemsPage', () => {
     await user.click(within(addRelationshipForm).getByRole('button', { name: 'Add Relationship' }));
 
     expect(await screen.findByText('Relationship added.')).toBeInTheDocument();
-    await waitFor(() => expect(within(relationshipsTable).queryByText('Extended by')).not.toBeInTheDocument());
-    expect(within(relationshipsTable).getByText('Extends')).toBeInTheDocument();
+    await waitFor(() => expect(within(relationshipsTable).queryByRole('cell', { name: 'Extended by' })).not.toBeInTheDocument());
+    expect(within(relationshipsTable).getByRole('cell', { name: 'Extends' })).toBeInTheDocument();
     expect(within(relationshipsTable).getAllByText('Coffee Rush')).toHaveLength(1);
 
     const postCall = fetchMock.mock.calls.find(
