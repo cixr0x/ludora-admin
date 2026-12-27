@@ -28,6 +28,7 @@ from ludora.config import (
     resolve_web_bot_auth_enabled,
 )
 from ludora.database import ClaimedStoreItemUpdate, DiscoveryRepository, connect_database
+from ludora import ml_affiliate
 from ludora.product_crawler import (
     PreparedItemUpdateRedirect,
     ProductPageRemovedError,
@@ -51,7 +52,7 @@ BROWSER_RECYCLE_MAX_FETCHES = 250
 BROWSER_RECYCLE_MAX_AGE_SECONDS = 6 * 60 * 60
 ITEM_FAILURE_BACKOFF_MINUTES = (15, 60, 360, 1_440)
 STORE_429_BACKOFF_MINUTES = (15, 60, 360, 1_440)
-RATE_LIMITED_PLATFORMS = {"shopify", "woocommerce"}
+RATE_LIMITED_PLATFORMS = {"shopify", "woocommerce", ml_affiliate.PLATFORM}
 _LOG_LOCK = threading.Lock()
 _SlotInbox = Queue[tuple[ClaimedStoreItemUpdate, Future[None]] | None]
 
@@ -159,6 +160,7 @@ def _run_worker_session(
     connection = connect_database(database_url, statement_timeout_ms=STATEMENT_TIMEOUT_MS)
     repository = DiscoveryRepository(connection)
     batch_refresher = ChocitaBatchRefresher()
+    affiliate_lists = ml_affiliate.AffiliateListRefresher(ttl_seconds=300)
     from ludora.operations import create_item_update_redirect_handler
 
     job_id: int | None = None
@@ -213,7 +215,7 @@ def _run_worker_session(
                             identity_sku=claim.record.identity_sku,
                             update_attempt_id=claim.attempt_id,
                         )
-                        if browser_fetch_enabled:
+                        if browser_fetch_enabled and claim.platform != ml_affiliate.PLATFORM:
                             if browser_session is None:
                                 browser_session = resources.enter_context(_create_continuous_browser_session(attempt_trace_logger))
                             else:
@@ -231,6 +233,7 @@ def _run_worker_session(
                             worker_id=worker_id,
                             redirect_handler=redirect_handler,
                             batch_refresher=batch_refresher,
+                            affiliate_lists=affiliate_lists,
                             sitemap_checker=sitemap_checker,
                         )
                         if browser_session is not None:
@@ -390,6 +393,7 @@ def _process_claim(
     worker_id: str,
     redirect_handler=None,
     batch_refresher: ChocitaBatchRefresher | None = None,
+    affiliate_lists: ml_affiliate.AffiliateListRefresher | None = None,
     sitemap_checker: UpdateSitemapChecker | None = None,
 ) -> None:
     store_item_id = claim.record.store_item_id
@@ -406,8 +410,9 @@ def _process_claim(
         if isinstance(exc, QueryCanceled):
             # PostgreSQL leaves the slot transaction aborted after a cancellation.
             repository.connection.rollback()
-        status_code = exc.status_code if isinstance(exc, TransientProductFetchError) else None
-        retry_after_seconds = exc.retry_after_seconds if isinstance(exc, TransientProductFetchError) else None
+        fetch_error = isinstance(exc, (TransientProductFetchError, ml_affiliate.ListRequestError))
+        status_code = exc.status_code if fetch_error else None
+        retry_after_seconds = exc.retry_after_seconds if fetch_error else None
         next_update_at = _item_failure_retry_at(claim.consecutive_failures + 1)
         store_blocked_until = None
         if claim.platform in RATE_LIMITED_PLATFORMS and status_code == 429:
@@ -440,7 +445,8 @@ def _process_claim(
         )
 
     try:
-        sitemap_membership = sitemap_contains(claim.record.source_url)
+        is_affiliate_list = claim.platform == ml_affiliate.PLATFORM
+        sitemap_membership = None if is_affiliate_list else sitemap_contains(claim.record.source_url)
         if sitemap_membership is False:
             changed = repository.mark_item_candidate_sitemap_missing(
                 claim.record, job_id=job_id, run_id=run_id, claim=claim,
@@ -459,10 +465,15 @@ def _process_claim(
                 store_item_id=store_item_id,
             )
             return
-        if claim.record.availability == "unavailable" and sitemap_membership is None:
+        if claim.record.availability == "unavailable" and sitemap_membership is None and not is_affiliate_list:
             raise RuntimeError("Verified sitemap membership unavailable; will retry the sitemap check")
         try:
-            if batch_refresher is not None and batch_refresher.supports(claim):
+            if is_affiliate_list:
+                refreshed_record = (affiliate_lists or ml_affiliate.AffiliateListRefresher()).refresh(
+                    claim.record, claim.website_url or claim.record.source_listing_url, trace_logger=trace_logger,
+                    before_request=lambda url: throttle.wait_before_request(url),
+                )
+            elif batch_refresher is not None and batch_refresher.supports(claim):
                 refreshed_record = batch_refresher.refresh(
                     claim, trace_logger=trace_logger,
                     is_sitemap_missing=lambda url: sitemap_contains(url) is False,

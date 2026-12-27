@@ -1,0 +1,268 @@
+import sys
+import unittest
+from dataclasses import replace
+from html import escape
+from pathlib import Path
+from unittest.mock import Mock, call, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from ludora import ml_affiliate as ml
+from ludora.cancellation import CancellationToken, OperationCancelled
+from ludora.continuous_update_worker import _process_claim
+from ludora.database import ClaimedStoreItemUpdate, ItemCandidateUpsertResult, StoreItemDiscoverySource
+from ludora.inventory import collect_store_inventory, update_confirmed_store_items
+from ludora.models import DiscoveryItemCandidateRecord
+from ludora.webfetch import FetchResult
+
+SHARE = "https://meli.la/test123"
+LIST = "https://www.mercadolibre.com.mx/social/example/lists/491e6cae-32d1-4b14-9478-10cddb60ab8b"
+MATCH = ("https://www.mercadolibre.com.mx/devir-match-juego-de-mesa-en-espanol/p/MLM50185464"
+         "?matt_tracing_id=example&matt_event_ts=123&matt_d2id=abc%2Fdef"
+         "#polycard_client=social-profile-middleend&source=lists&type=product&tracking_id=example"
+         "&wid=MLM4206181256&sid=storefronts")
+SHUFFLER = ("https://articulo.mercadolibre.com.mx/MLM-5961027308-barajador-automatico-de-cartas-_JM"
+            "?matt_tracing_id=test#source=lists&type=item&tracking_id=other&sid=storefronts")
+IMAGE = "https://http2.mlstatic.com/D_123-MLM.webp"
+TITLE = "Devir Match Juego De Mesa En Español Por Devir"
+
+
+def card(href=MATCH, title=TITLE, whole="273", cents="42", suffix=""):
+    return f"""
+    <div class="poly-card poly-card--grid">
+      <div><img class="poly-component__picture" src="data:blank" data-src="{IMAGE}"></div>
+      <a href="{escape(href)}" class="poly-component__title">{title}</a>
+      <div class="poly-component__price">
+        <s aria-label="Antes: 279 pesos mexicanos"><span>279</span></s>
+        <div class="poly-price__current">
+          <span class="andes-money-amount" aria-label="Ahora: {whole} pesos mexicanos con {cents} centavos">
+            <span class="andes-money-amount__fraction">{whole}</span>
+            <span class="andes-money-amount__cents">{cents}</span>
+          </span>
+          <span>2% OFF</span>
+        </div>
+      </div>
+      <div class="poly-component__installments">12 meses de
+        <span aria-label="24 pesos mexicanos">24</span>
+      </div>
+      {suffix}
+    </div>
+    """
+
+
+def snapshot(html, total=2, url=LIST):
+    return FetchResult(url, f'<script>window.page={{"totalItems":{total},"limit":16}}</script>{html}')
+
+
+def offer(sku="MLM4206181256"):
+    return DiscoveryItemCandidateRecord(
+        store_id=7, store_item_id=71, source_url=MATCH.replace("example", "previous"), title="Match",
+        original_title=TITLE, source_listing_url=LIST, store_sku=sku, item_id=12, listing_status="LISTED",
+        price="275.15", price_source=ml.PLATFORM, language="en", is_boardgame=True, is_boardgame_confirmed=True,
+    )
+
+
+def claim(record):
+    return ClaimedStoreItemUpdate(
+        attempt_id=5, consecutive_failures=0, lease_token="lease", platform=ml.PLATFORM,
+        record=record, store_consecutive_429s=0, store_name="ML", website_url=SHARE,
+    )
+
+
+class AffiliateTests(unittest.TestCase):
+    def setUp(self):
+        self.fetch = self.enter_patch("ludora.ml_affiliate.fetch_html")
+        self.fetch.return_value = snapshot(
+            card() + card(SHUFFLER, "Barajador Automático De Cartas Con Cable Usb Para 2 Mazos", "215", "12")
+        )
+        self.detail = self.enter_patch("ludora.product_crawler._fetch_detail_candidate")
+        self.detail.side_effect = AssertionError("must not fetch individual product pages")
+        self.repository = Mock()
+        self.repository.discovery_url_exists.return_value = False
+        self.repository.prepare_discovery_pair.return_value = ItemCandidateUpsertResult(
+            1, "PENDING", None, True, created=True, activate_if_ready=True,
+        )
+        self.source = StoreItemDiscoverySource(7, "ML", SHARE, ml.PLATFORM)
+        self.repository.list_store_item_discovery_sources.return_value = [self.source]
+        self.repository.update_item_candidate_with_change_log.return_value.changed = True
+        self.trace = Mock()
+
+    def enter_patch(self, target):
+        patcher = patch(target)
+        self.addCleanup(patcher.stop)
+        return patcher.start()
+
+    def test_discovery_uses_card_anchors_and_real_seller_identity_for_classifier_and_matcher(self):
+        processor, classifier = Mock(), Mock()
+        match, other = collect_store_inventory(
+            SHARE, 7, self.repository, platform=" ML_AFFILIATE ", item_processor=processor,
+            item_classifier=classifier, trace_logger=self.trace, browser_sitemap_fetch_enabled=True,
+        )
+        self.assertEqual(self.fetch.call_count, 1)
+        self.assertEqual(self.fetch.call_args.args, (SHARE,))
+        self.assertFalse(self.fetch.call_args.kwargs["allow_redirect"](MATCH))
+        self.assertTrue(self.fetch.call_args.kwargs["allow_redirect"](LIST))
+        self.assertEqual((match.source_url, match.source_listing_url), (MATCH, SHARE))
+        self.assertEqual((match.title, match.store_sku, match.price, match.image_url),
+                         (TITLE, "MLM4206181256", "273.42", IMAGE))
+        self.assertEqual((match.language, match.language_source), ("es", "title"))
+        self.assertEqual((other.source_url, other.store_sku, other.price), (SHUFFLER, "MLM5961027308", "215.12"))
+        self.assertEqual((other.language, other.availability), ("", "unknown"))
+        self.assertEqual(classifier.call_args_list, [call(match), call(other)])
+        self.assertEqual(processor.process_candidate.call_count, 2)
+        self.assertEqual(self.repository.complete_discovery_pair.call_count, 2)
+        self.assertFalse(any("detail_fetch" in c.args[0] for c in self.trace.log.call_args_list))
+        self.detail.assert_not_called()
+
+    def test_tracking_churn_does_not_create_extra_candidates_and_distinct_sellers_remain_distinct(self):
+        self.fetch.return_value = snapshot(card() + card(MATCH.replace("example", "later"))
+                                           + card(MATCH.replace("4206181256", "4206181257")))
+        self.repository.discovery_url_exists.side_effect = [True, False]
+        rows = collect_store_inventory(SHARE, 7, self.repository, platform=ml.PLATFORM)
+        self.assertEqual([row.store_sku for row in rows], ["MLM4206181257"])
+        checks = self.repository.discovery_url_exists.call_args_list
+        self.assertTrue(checks[0].args[1].endswith("4206181256"))
+        self.assertEqual(checks[0].kwargs, {"completed_only": True})
+
+    def test_price_fallback_and_rejection_of_old_prices_installments_overflow_and_foreign_links(self):
+        basic = card(whole="1,299", cents="05").replace('aria-label="Ahora:', 'data-label="Ahora:')
+        bad = card(SHUFFLER).replace("poly-price__current", "poly-price__installments").replace("Ahora:", "Antes:")
+        self.fetch.return_value = snapshot(
+            basic + bad + card(SHUFFLER, whole="10000000000") + card(SHUFFLER, whole="0", cents="00")
+            + card(SHUFFLER.replace(".com.mx", ".com.mx.invalid")) + card(SHUFFLER.replace("source=lists", "source=ads"))
+        )
+        found = ml.load_list(LIST, 7, trace_logger=self.trace)
+        self.assertEqual([c.price for c in found.values()], ["1299.05"])
+        self.assertTrue(self.trace.log.call_args.kwargs["partial"])
+
+    def test_same_list_next_links_only_and_duplicates_across_pages(self):
+        second = LIST + "?page=2"
+        self.fetch.side_effect = [
+            snapshot(card() + '<a rel="next" href="?page=2">Siguiente</a>'),
+            snapshot(card() + card(SHUFFLER), url=second),
+        ]
+        self.assertEqual(len(ml.load_list(SHARE, 7)), 2)
+        self.assertEqual([c.args[0] for c in self.fetch.call_args_list], [SHARE, second])
+        self.fetch.side_effect = None
+        for href in (LIST, MATCH, LIST.replace("example", "other"), "https://evil.invalid/"):
+            with self.subTest(href=href), self.assertRaises(RuntimeError):
+                self.fetch.return_value = snapshot(card() + f'<a rel="next" href="{escape(href)}">Siguiente</a>')
+                ml.load_list(LIST, 7)
+
+    def test_unrelated_recommendations_and_conflicting_merchant_ids_are_not_list_products(self):
+        for url in (
+            MATCH.replace("source=lists&", ""), MATCH.replace("source=lists", "source=lists&source=other"),
+            SHUFFLER.split("?")[0], SHUFFLER + "&wid=MLM999", MATCH.replace("?", "?wid=MLM999&"),
+            MATCH.replace("&wid=MLM4206181256", ""),
+        ):
+            with self.subTest(url=url), self.assertRaises(RuntimeError):
+                self.fetch.return_value = snapshot(card(url))
+                ml.load_list(LIST, 7)
+
+    def test_rejects_nonlist_sources_login_and_unreadable_lists(self):
+        for url in (MATCH, SHARE.replace("meli.la", "meli.la.invalid"), "http://meli.la/test123", LIST + "/extra"):
+            with self.subTest(url=url), self.assertRaises(ValueError):
+                ml.load_list(url, 7)
+        self.fetch.assert_not_called()
+        for response in (None, FetchResult(LIST, "", 403), snapshot("", total=0),
+                         snapshot(card(), url="https://www.mercadolibre.com.mx/gz/account-verification")):
+            with self.subTest(response=response), self.assertRaises(RuntimeError):
+                self.fetch.return_value = response
+                collect_store_inventory(SHARE, 7, self.repository, platform=ml.PLATFORM)
+        self.repository.prepare_discovery_pair.assert_not_called()
+
+    def test_cancelled_inventory_never_requests_list(self):
+        token = CancellationToken()
+        token.cancel()
+        with self.assertRaises(OperationCancelled):
+            collect_store_inventory(SHARE, 7, self.repository, platform=ml.PLATFORM, cancellation_token=token)
+        self.fetch.assert_not_called()
+
+    def test_manual_update_reads_one_current_list_for_update_only_store_and_skips_missing_items(self):
+        self.repository.list_store_item_discovery_sources.side_effect = [[], [self.source]]
+        self.repository.list_confirmed_boardgame_item_candidates.return_value = [
+            offer(), replace(offer("MLM5961027308"), store_item_id=72, source_url=SHUFFLER),
+            replace(offer("MLM99999999"), store_item_id=73, availability="available"),
+        ]
+        sitemap = Mock(verified_store_ids=())
+        with patch("ludora.browser_fetch.BrowserTextFetcher") as browser:
+            rows = update_confirmed_store_items(
+                self.repository, run_id="update", job_id=17, trace_logger=self.trace, sitemap_checker=sitemap,
+                browser_fetch_enabled=True,
+            )
+        browser.assert_not_called()
+        self.assertEqual(self.fetch.call_count, 1)
+        self.assertEqual(self.fetch.call_args.args, (SHARE,))
+        self.assertEqual((len(rows), rows.updated_items), (3, 2))
+        self.assertEqual(self.repository.update_item_candidate_with_change_log.call_count, 2)
+        self.repository.mark_item_candidate_inactive.assert_not_called()
+        sitemap.contains.assert_not_called()
+        self.detail.assert_not_called()
+        refreshed = next(r for r in rows if r.store_item_id == 71)
+        self.assertEqual((refreshed.source_url, refreshed.source_listing_url, refreshed.price), (MATCH, SHARE, "273.42"))
+        self.assertEqual((refreshed.item_id, refreshed.title, refreshed.language), (12, "Match", "en"))
+        self.assertEqual(next(r for r in rows if r.store_item_id == 73).availability, "available")
+
+    def process(self, cache, record):
+        _process_claim(
+            browser_fetcher=None, claim=claim(record), item_title_extractor=None,
+            job_id=12, repository=self.repository, request_headers_provider=None,
+            run_id="test", throttle=Mock(), worker_id="worker", affiliate_lists=cache,
+        )
+
+    def test_single_store_failure_is_visible_but_other_stores_continue(self):
+        self.fetch.return_value = FetchResult(LIST, "", 403)
+        self.repository.list_confirmed_boardgame_item_candidates.return_value = [offer()]
+        with self.assertRaisesRegex(ml.ListLoadError, "403"):
+            update_confirmed_store_items(self.repository, store_ids=[7])
+        self.fetch.reset_mock()
+        self.repository.list_store_item_discovery_sources.return_value = [
+            self.source, StoreItemDiscoverySource(8, "Other", "https://other.test", "generic"),
+        ]
+        other = DiscoveryItemCandidateRecord(
+            store_id=8, store_item_id=80, source_url="https://other.test/product", title="Other",
+        )
+        self.repository.list_confirmed_boardgame_item_candidates.return_value = [
+            offer(), replace(offer("MLM5961027308"), store_item_id=72, source_url=SHUFFLER), other,
+        ]
+        self.detail.side_effect = None
+        self.detail.return_value = replace(other, price="123.00")
+        rows = update_confirmed_store_items(self.repository, run_id="mixed", job_id=14, trace_logger=self.trace)
+        self.assertEqual([r.store_id for r in rows], [8])
+        self.assertEqual(self.fetch.call_count, 1)
+        self.detail.assert_called_once()
+        self.assertTrue(any(c.args[0] == "item_update.store.list_failed" for c in self.trace.log.call_args_list))
+
+    @patch("ludora.continuous_update_worker._log")
+    def test_worker_reuses_snapshot_and_reloads_after_ttl_with_stock_recovery(self, _log):
+        cache = ml.AffiliateListRefresher(ttl_seconds=300)
+        self.fetch.side_effect = [
+            snapshot(card(suffix="<span>Agotado</span>") + card(SHUFFLER)),
+            snapshot(card()),
+        ]
+        with patch("ludora.ml_affiliate.monotonic", return_value=0) as clock:
+            self.process(cache, offer())
+            self.process(cache, replace(offer("MLM5961027308"), store_item_id=72, source_url=SHUFFLER))
+            self.assertEqual(self.fetch.call_count, 1)
+            first = self.repository.complete_claimed_store_item_update.call_args_list[0]
+            self.assertEqual(first.args[1].availability, "out_of_stock")
+            self.assertEqual(first.kwargs["lease_token"], "lease")
+            clock.return_value = 301
+            self.process(cache, first.args[1])
+        self.assertEqual(self.fetch.call_count, 2)
+        self.assertEqual(self.repository.complete_claimed_store_item_update.call_args.args[1].availability, "unknown")
+        self.detail.assert_not_called()
+
+    @patch("ludora.continuous_update_worker._log")
+    def test_worker_failure_cools_down_entire_list_and_never_deactivates(self, _log):
+        self.fetch.return_value = FetchResult(LIST, "", 429, retry_after_seconds=180)
+        cache = ml.AffiliateListRefresher(ttl_seconds=300)
+        self.process(cache, offer())
+        self.process(cache, offer("MLM5961027308"))
+        self.assertEqual(self.fetch.call_count, 1)
+        failures = self.repository.fail_claimed_store_item_update.call_args_list
+        self.assertEqual(failures[0].kwargs["http_status"], 429)
+        self.assertIsNotNone(failures[0].kwargs["store_blocked_until"])
+        self.repository.complete_claimed_store_item_update.assert_not_called()
+        self.repository.deactivate_claimed_store_item_update.assert_not_called()
+        self.detail.assert_not_called()

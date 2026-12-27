@@ -108,6 +108,41 @@ Browser fallback uses the installed Chrome executable when available. You can ov
 $env:LUDORA_BROWSER_EXECUTABLE_PATH='C:\Program Files\Google\Chrome\Application\chrome.exe'
 ```
 
+## Mercado Libre México affiliate lists
+
+In Admin → Stores, set **Platform** to `ml_affiliate` and **Website URL** to the
+list's original HTTPS `meli.la` share link or the full
+`https://www.mercadolibre.com.mx/social/<profile>/lists/<list-id>` URL.
+Use the list link from **Compartir lista**. A profile home page or an individual
+product share link does not identify a list.
+
+Mercado Libre's [affiliate obligations](https://www.mercadolibre.com.mx/ayuda/obligaciones-complementarias-afiliado_32818)
+restrict automated data extraction. Confirm authorization before running the
+provider against a live list. Configuring a store and enabling its jobs are
+separate from installing the code.
+
+Discovery sends new cards through the existing classifier and matcher. The
+seller listing ID identifies an offer within a store. For catalog pages this is
+the `wid` value, which can differ from the product ID in the path. Each offer
+retains the card's full destination in `source_url`, including its query and
+fragment. The configured list stays in `source_listing_url`. Ludo Radar uses
+the card destination without a separate affiliate link mapping.
+
+Manual updates reuse one list snapshot per store during a job. The continuous
+worker reuses it for up to five minutes and keeps each item's normal schedule.
+Both match current MXN prices by listing ID without opening product pages.
+Missing or unreadable cards leave the previous price and stock untouched.
+
+The reader follows explicit next-page links for the same list. For a list
+that loads more cards only through JavaScript, coverage can be incomplete.
+Check `ml_affiliate.list.loaded` in the trace. When the page reports a
+`totalItems` count above the number of readable offers, `partial` is true.
+
+Mercado Libre documents commissions on purchases made through a
+[shared list](https://www.mercadolibre.com.mx/ayuda/porcentaje-pago-afiliados_27913).
+Attribution when a visitor opens a copied card destination directly is
+unverified. An outbound click in Ludo Radar only confirms navigation.
+
 ## Chocita continuous item updates
 
 The continuous updater uses Chocita's public WooCommerce Store API for stores

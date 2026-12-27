@@ -10,6 +10,7 @@ from typing import Any, Sequence
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 from ludora.models import DiscoveryItemCandidateRecord, StoreRecord
+from ludora.ml_affiliate import PLATFORM as ML_AFFILIATE
 from ludora.discovery_pairs import DiscoveryPairState, discovery_url_pair, reconcile_discovery_pairs
 from ludora.update_sitemap import SITEMAP_MISSING
 from ludora.sku_identity import VariantReconciliationDeferred, reconcile_snapshot, resolve_legacy_key
@@ -112,6 +113,7 @@ class ClaimedStoreItemUpdate:
     store_consecutive_429s: int
     store_name: str
     canonical_domain: str = ""
+    website_url: str = ""
 
 
 STORE_ITEM_PRICE_AVAILABILITY_REFRESH_FIELDS = (
@@ -125,7 +127,7 @@ STORE_ITEM_PRICE_AVAILABILITY_REFRESH_FIELDS = (
     "availability",
     "availability_source",
 )
-STORE_ITEM_UPDATE_RATE_LIMITED_PLATFORMS = {"shopify", "woocommerce"}
+STORE_ITEM_UPDATE_RATE_LIMITED_PLATFORMS = {"shopify", "woocommerce", ML_AFFILIATE}
 STORE_ITEM_UPDATE_COORDINATOR_KEY = "ludora:store-item-update-coordinator"
 PER_STORE_CURSOR_ADVANCE_LIMIT = 8
 
@@ -1048,7 +1050,8 @@ class DiscoveryRepository:
                 coalesce(nullif(lower(trim(stores.platform)), ''), 'unknown'),
                 store_items.consecutive_update_failures,
                 coalesce(cooldown.consecutive_429s, 0),
-                coalesce(stores.canonical_domain, '')
+                coalesce(stores.canonical_domain, ''),
+                coalesce(stores.website_url, '')
             from store_items
             join stores on stores.id = store_items.store_id
             left join store_item_update_store_cooldown cooldown
@@ -1097,6 +1100,7 @@ class DiscoveryRepository:
             store_consecutive_429s=int(store_row[3]) if store_row else 0,
             store_name=store_name or f"Store {record.store_id}",
             canonical_domain=_text(store_row[4]) if store_row else "",
+            website_url=_text(store_row[5]) if store_row and len(store_row) > 5 else "",
         )
 
     def list_store_item_update_batch_targets(
@@ -1711,10 +1715,11 @@ class DiscoveryRepository:
                     self.connection.rollback()
                     raise VariantReconciliationDeferred("Mixed generic and keyed offers for this URL")
                 item_id = _optional_int(existing[2])
-                if pending_discovery and record.identity_sku and len(existing) > 7 and existing[7]:
+                keyed = record.identity_sku is not None or record.price_source == ML_AFFILIATE
+                if pending_discovery and keyed and len(existing) > 7 and existing[7]:
                     self.connection.rollback()
-                    raise VariantReconciliationDeferred("SKU matching already in progress")
-                if pending_discovery and record.identity_sku and existing[4] and not existing[5]:
+                    raise VariantReconciliationDeferred("Listing matching already in progress")
+                if pending_discovery and keyed and existing[4] and not existing[5]:
                     # A concurrent run may have finished after snapshot selection.
                     self.connection.commit()
                     record.store_item_id = int(existing[0])
@@ -2297,6 +2302,19 @@ class DiscoveryRepository:
         )
 
     def _find_item_candidate(self, cursor: Any, record: DiscoveryItemCandidateRecord):
+        if record.price_source == ML_AFFILIATE and record.source_url_origin:
+            # Card tracking parameters rotate. Recheck the stable listing under
+            # the same advisory lock as preparation, including failed retries.
+            cursor.execute("""
+                select id, listing_status, item_id, match_source, processed_at, processing_error, identity_sku,
+                       (not store_active and processed_at is null and processing_error = ''
+                        and last_updated > clock_timestamp() - interval '10 minutes') as recently_started
+                from store_items
+                where store_id is not distinct from %s
+                  and coalesce(source_url_origin, source_url) = %s and store_sku = %s
+                limit 1 for update
+            """, (record.store_id, record.source_url_origin, record.store_sku))
+            return cursor.fetchone()
         cursor.execute(
             """
             select id, listing_status, item_id, match_source, processed_at, processing_error, identity_sku,
@@ -2332,9 +2350,20 @@ class DiscoveryRepository:
             )
             return cursor.fetchone() is not None
 
-    def discovery_url_exists(self, store_id: int | None, source_url: str) -> bool:
+    def discovery_url_exists(self, store_id: int | None, source_url: str, *, completed_only: bool = False) -> bool:
         """Read whether this store has already recorded the discovered URL."""
         _, source_url = discovery_url_pair(source_url, source_url)
+        if completed_only:
+            with self.connection.cursor() as cursor:
+                cursor.execute("""
+                    select exists (
+                        select 1 from store_items
+                        where store_id is not distinct from %s
+                          and coalesce(source_url_origin, source_url) = %s
+                          and processed_at is not null and coalesce(processing_error, '') = ''
+                    )
+                """, (store_id, source_url))
+                return bool(cursor.fetchone()[0])
         if store_id is None:
             store_predicate = "store_id is null"
             params = (source_url, source_url)
@@ -2629,6 +2658,10 @@ class DiscoveryRepository:
         claimed = lease_token is not None
         params = (store_item_id, lease_token) if claimed else (store_item_id,)
         fields = _store_item_refresh_fields(include_title=include_title)
+        if data["price_source"] == ML_AFFILIATE and data["source_url_origin"]:
+            # Keep current buyer URLs without treating tracking churn as a price
+            # change or storing one tracking token per check in the change log.
+            fields += ("source_url", "source_listing_url")
         try:
             cursor.execute(
                 _update_item_candidate_price_availability_sql(fields, claimed=claimed),

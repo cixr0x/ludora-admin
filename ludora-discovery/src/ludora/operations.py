@@ -466,8 +466,9 @@ class _StoreItemDiscoveryTrackingRepository:
         self.unconfirmed_boardgames = 0
         self.unconfirmed_non_boardgames = 0
 
-    def discovery_url_exists(self, store_id: int | None, source_url: str) -> bool:
-        exists = self.repository.discovery_url_exists(store_id, source_url)
+    def discovery_url_exists(self, store_id: int | None, source_url: str, *, completed_only: bool = False) -> bool:
+        options = {"completed_only": True} if completed_only else {}
+        exists = self.repository.discovery_url_exists(store_id, source_url, **options)
         if self.on_discovery_url_checked is not None:
             self.on_discovery_url_checked()
         return exists

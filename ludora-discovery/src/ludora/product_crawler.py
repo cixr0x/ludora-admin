@@ -19,6 +19,7 @@ from ludora.hidralistico_discovery import (
 )
 from ludora.item_classification import apply_item_classification
 from ludora.listing_extraction import extract_listing_candidates
+from ludora import ml_affiliate
 from ludora.models import DiscoveryItemCandidateRecord
 from ludora.nalua_discovery import NALUA_CATALOG_PATH, discover_nalua_product_urls, is_nalua_store_url
 from ludora.revilo_discovery import REVILO_CATALOG_PATH, discover_revilo_product_urls, is_revilo_store_url
@@ -116,7 +117,7 @@ class ItemCandidateRepository(Protocol):
     ) -> tuple[list[DiscoveryItemCandidateRecord], DiscoveryItemCandidateRecord | None]:
         ...
 
-    def discovery_url_exists(self, store_id: int | None, source_url: str) -> bool:
+    def discovery_url_exists(self, store_id: int | None, source_url: str, *, completed_only: bool = False) -> bool:
         ...
 
     def upsert_item_candidate(self, record: DiscoveryItemCandidateRecord) -> object | None:
@@ -456,6 +457,18 @@ def crawl_store_product_details(
         store_id=store_id,
         store_url=store_url,
     )
+    if normalized_platform == ml_affiliate.PLATFORM:
+        if limit is not None and limit <= 0:
+            return []
+        cards = ml_affiliate.load_list(
+            store_url, store_id, trace_logger=trace, before_request=before_product_request,
+            cancellation_token=cancellation_token,
+        )
+        return crawl_listing_candidates(
+            list(cards.values())[:limit], repository, source_listing_url=store_url,
+            item_classifier=item_classifier, item_processor=item_processor, platform=normalized_platform,
+            trace_logger=trace, cancellation_token=cancellation_token,
+        )
     if normalized_platform == "shopify" and is_yellow_rabbit_store_url(store_url):
         products = discover_yellow_rabbit_product_urls(
             fetcher=lambda url: fetch_html(url, include_http_error_status=True),
@@ -693,6 +706,7 @@ def crawl_listing_candidates(
     records: list[DiscoveryItemCandidateRecord] = []
     sku_urls: dict[int, dict[str, bool]] = {}
     visited: set[tuple[int | None, str]] = set()
+    is_affiliate_list = platform.strip().casefold() == ml_affiliate.PLATFORM
     for listing_candidate in listing_candidates:
         raise_if_cancelled(cancellation_token)
         store_id = listing_candidate.store_id
@@ -707,7 +721,11 @@ def crawl_listing_candidates(
                                    if row.store_id == store_id}
                 sku_urls[store_id] = repository.sku_discovery_urls(store_id, discovered_urls)
         known_skus = sku_urls.get(store_id, {}) if check_skus else {}
-        if repository.discovery_url_exists(store_id, listing_candidate.source_url) and source_url not in known_skus:
+        exists = (
+            repository.discovery_url_exists(store_id, listing_candidate.source_url_origin, completed_only=True)
+            if is_affiliate_list else repository.discovery_url_exists(store_id, listing_candidate.source_url)
+        )
+        if exists and source_url not in known_skus:
             trace.log(
                 "inventory.candidate.skipped_existing",
                 source_url=listing_candidate.source_url,
@@ -717,13 +735,15 @@ def crawl_listing_candidates(
             )
             continue
         trace.log(
-            "inventory.candidate.detail_fetch.start",
+            "inventory.candidate.list_card.start" if is_affiliate_list else "inventory.candidate.detail_fetch.start",
             source_url=listing_candidate.source_url,
             store_id=listing_candidate.store_id,
             title=listing_candidate.title,
         )
         try:
-            if platform.strip().casefold() == "shopify":
+            if is_affiliate_list:
+                detail_candidate = listing_candidate
+            elif platform.strip().casefold() == "shopify":
                 detail_candidate = _fetch_shopify_discovery_candidate(
                     listing_candidate,
                     source_listing_url=listing_candidate.source_listing_url or source_listing_url,
@@ -798,15 +818,21 @@ def crawl_listing_candidates(
         if item_candidate_enricher is not None:
             detail_candidate = item_candidate_enricher(detail_candidate, listing_candidate)
         trace.log(
-            "inventory.candidate.detail_fetch.completed",
+            "inventory.candidate.list_card.completed" if is_affiliate_list else "inventory.candidate.detail_fetch.completed",
             source_url=detail_candidate.source_url,
             store_id=detail_candidate.store_id,
             title=detail_candidate.title,
         )
         raise_if_cancelled(cancellation_token)
-        upsert_result = prepare_discovery_candidate(
-            detail_candidate, repository, item_classifier=item_classifier,
-            item_processor=item_processor, trace_logger=trace, cancellation_token=cancellation_token)
+        try:
+            upsert_result = prepare_discovery_candidate(
+                detail_candidate, repository, item_classifier=item_classifier,
+                item_processor=item_processor, trace_logger=trace, cancellation_token=cancellation_token)
+        except VariantReconciliationDeferred as exc:
+            if not is_affiliate_list:
+                raise
+            trace.log("inventory.candidate.listing_deferred", source_url=source_url, store_id=store_id, error=str(exc))
+            continue
         candidate_id = getattr(upsert_result, "candidate_id", None)
         if candidate_id is not None:
             repository.complete_discovery_pair(
@@ -996,9 +1022,15 @@ def update_confirmed_store_item_details(
     trace = trace_logger or NullTraceLogger()
     verified_store_ids = sitemap_checker.verified_store_ids if sitemap_checker is not None else ()
     store_sources = repository.list_store_item_discovery_sources(store_ids=store_ids)
-    if not store_ids and verified_store_ids:
+    recovery_options = {"verified_sitemap_store_ids": verified_store_ids} if verified_store_ids else {}
+    update_candidates = list(repository.list_confirmed_boardgame_item_candidates(
+        limit=limit, store_ids=store_ids, **recovery_options,
+    ))
+    # An update-enabled store can be excluded from the default discovery query.
+    if not store_ids:
         loaded_store_ids = {source.store_id for source in store_sources}
-        missing_store_ids = [store_id for store_id in verified_store_ids if store_id not in loaded_store_ids]
+        target_store_ids = {row.store_id for row in update_candidates if row.store_id is not None}
+        missing_store_ids = sorted(target_store_ids - loaded_store_ids)
         if missing_store_ids:
             store_sources = [*store_sources, *repository.list_store_item_discovery_sources(store_ids=missing_store_ids)]
     store_platforms = {
@@ -1012,14 +1044,17 @@ def update_confirmed_store_item_details(
     store_urls = {
         source.store_id: getattr(source, "website_url", "")
         for source in store_sources
-    } if sitemap_checker is not None else {}
+    }
+    affiliate_lists = ml_affiliate.AffiliateListRefresher()
     resolved_request_throttle = request_throttle or PerHostRequestThrottle(
         minimum_interval_seconds=STORE_UPDATE_MIN_INTERVAL_SECONDS,
         jitter_seconds=STORE_UPDATE_JITTER_SECONDS,
         fallback_cooldown_seconds=STORE_UPDATE_FALLBACK_COOLDOWN_SECONDS,
     )
     browser_session = None
-    if browser_fetch_enabled and browser_fetcher is None:
+    if browser_fetch_enabled and browser_fetcher is None and any(
+        store_platforms.get(row.store_id) != ml_affiliate.PLATFORM for row in update_candidates
+    ):
         from ludora.browser_fetch import BrowserTextFetcher
 
         browser_session = BrowserTextFetcher(trace_logger=trace)
@@ -1027,10 +1062,6 @@ def update_confirmed_store_item_details(
 
     try:
         records = StoreItemUpdateRecords()
-        recovery_options = {"verified_sitemap_store_ids": verified_store_ids} if verified_store_ids else {}
-        update_candidates = list(repository.list_confirmed_boardgame_item_candidates(
-            limit=limit, store_ids=store_ids, **recovery_options,
-        ))
         # Continuous claims are URL-scoped by the repository. Manual jobs may
         # receive all siblings, including an unavailable one before a live one.
         by_url: dict[tuple[int | None, str], DiscoveryItemCandidateRecord] = {}
@@ -1071,6 +1102,8 @@ def update_confirmed_store_item_details(
 
         cooldown_candidates: list[DiscoveryItemCandidateRecord] = []
         retry_candidates: list[DiscoveryItemCandidateRecord] = []
+        failed_lists: set[int | None] = set()
+        update_store_ids = {row.store_id for row in update_candidates}
         reconciled_targets: set[tuple[int | None, str]] = set()
         # Later pool entries reference lists populated during the earlier passes.
         candidate_pools = (
@@ -1087,9 +1120,12 @@ def update_confirmed_store_item_details(
             )
             for item_index, existing_record in enumerate(candidate_pool, start=1):
                 raise_if_cancelled(cancellation_token)
+                if existing_record.store_id in failed_lists:
+                    continue
                 if (existing_record.store_id, urldefrag(existing_record.source_url).url) in reconciled_targets:
                     continue
                 platform = store_platforms.get(existing_record.store_id, "").strip().casefold()
+                is_affiliate_list = platform == ml_affiliate.PLATFORM
                 item_trace_fields = _store_item_trace_fields(
                     existing_record,
                     platform=platform,
@@ -1119,7 +1155,7 @@ def update_confirmed_store_item_details(
                     store_url=store_urls.get(existing_record.store_id, ""),
                     platform=platform,
                     cancellation_token=cancellation_token,
-                ) if sitemap_checker is not None else None
+                ) if sitemap_checker is not None and not is_affiliate_list else None
                 if sitemap_membership is False:
                     raise_if_cancelled(cancellation_token)
                     try:
@@ -1138,7 +1174,7 @@ def update_confirmed_store_item_details(
                         scanned_items=len(records), updated_items=records.updated_items,
                     )
                     continue
-                if existing_record.availability == "unavailable" and sitemap_membership is None:
+                if existing_record.availability == "unavailable" and sitemap_membership is None and not is_affiliate_list:
                     records.append(existing_record)
                     _persist_store_item_update_progress(repository, job_id, records)
                     trace.log(
@@ -1159,8 +1195,9 @@ def update_confirmed_store_item_details(
                     "item_update.item.fetch.started",
                     **item_trace_fields,
                     message=(
-                        f"Fetching product {existing_record.title or existing_record.source_url} "
-                        f"from {item_trace_fields['store_name']}"
+                        f"Checking affiliate list for {existing_record.store_sku}" if is_affiliate_list
+                        else f"Fetching product {existing_record.title or existing_record.source_url} "
+                             f"from {item_trace_fields['store_name']}"
                     ),
                 )
                 try:
@@ -1168,17 +1205,23 @@ def update_confirmed_store_item_details(
                         request_headers_provider if platform == "shopify" else None
                     )
                     try:
-                        refreshed_record = _fetch_detail_candidate(
-                            listing_candidate=existing_record,
-                            source_listing_url=existing_record.source_listing_url or existing_record.source_url,
-                            platform=platform,
-                            browser_fetcher=browser_fetcher if browser_fetch_enabled else None,
-                            detect_removed=True,
-                            trace_logger=trace,
-                            cancellation_token=cancellation_token,
-                            before_request=request_waiter,
-                            request_headers_provider=item_request_headers_provider,
-                        )
+                        if is_affiliate_list:
+                            refreshed_record = affiliate_lists.refresh(
+                                existing_record, store_urls.get(existing_record.store_id) or existing_record.source_listing_url,
+                                trace_logger=trace, before_request=request_waiter, cancellation_token=cancellation_token,
+                            )
+                        else:
+                            refreshed_record = _fetch_detail_candidate(
+                                listing_candidate=existing_record,
+                                source_listing_url=existing_record.source_listing_url or existing_record.source_url,
+                                platform=platform,
+                                browser_fetcher=browser_fetcher if browser_fetch_enabled else None,
+                                detect_removed=True,
+                                trace_logger=trace,
+                                cancellation_token=cancellation_token,
+                                before_request=request_waiter,
+                                request_headers_provider=item_request_headers_provider,
+                            )
                     except ProductDetailRedirect as redirect:
                         refreshed_record = redirect.fetched
                     reconciled = isinstance(refreshed_record, (FetchResult, SkuPage))
@@ -1203,6 +1246,18 @@ def update_confirmed_store_item_details(
                         records.append(existing_record)
                         _persist_store_item_update_progress(repository, job_id, records)
                         continue
+                except ml_affiliate.ListLoadError as exc:
+                    failed_lists.add(existing_record.store_id)
+                    trace.log("item_update.store.list_failed", **item_trace_fields, error=str(exc),
+                              message="Cannot read affiliate list, skipping this store for this run")
+                    if failed_lists == update_store_ids:
+                        raise
+                    continue
+                except ml_affiliate.MissingListCard as exc:
+                    trace.log("item_update.item.skipped", **item_trace_fields, reason="missing_list_card", error=str(exc))
+                    records.append(existing_record)
+                    _persist_store_item_update_progress(repository, job_id, records)
+                    continue
                 except VariantReconciliationDeferred as exc:
                     trace.log("item_update.item.sku_deferred", **item_trace_fields, error=str(exc))
                     records.append(existing_record)
@@ -1296,7 +1351,7 @@ def update_confirmed_store_item_details(
                     raise
                 raise_if_cancelled(cancellation_token)
                 try:
-                    if not reconciled:
+                    if not reconciled and not is_affiliate_list:
                         _prepare_refreshed_titles(
                             existing_record,
                             refreshed_record,
@@ -1396,6 +1451,11 @@ def refresh_confirmed_store_item_candidate(
     """
 
     normalized_platform = platform.strip().casefold()
+    if normalized_platform == ml_affiliate.PLATFORM:
+        return ml_affiliate.AffiliateListRefresher().refresh(
+            existing_record, existing_record.source_listing_url, trace_logger=trace_logger,
+            before_request=before_request, cancellation_token=cancellation_token,
+        )
     if normalized_platform == "shopify":
         refreshed_record = _fetch_confirmed_shopify_storefront_candidate(
             existing_record,

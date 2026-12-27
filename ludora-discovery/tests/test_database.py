@@ -133,6 +133,50 @@ def confirmed_store_item_row(*, store_item_id: int = 501, store_id: int = 12) ->
 
 
 class DatabaseRepositoryTests(unittest.TestCase):
+    def test_affiliate_retry_uses_locked_listing_identity_after_tracking_parameters_change(self):
+        record = replace(
+            confirmed_store_item_record(), source_url="https://articulo.mercadolibre.com.mx/MLM-123-test#source=lists",
+            store_sku="MLM123", source_url_origin="https://articulo.mercadolibre.com.mx/MLM-123",
+            price_source="ml_affiliate",
+        )
+        for error, expected_process in (("matcher error", True), ("", False)):
+            with self.subTest(error=error):
+                connection = FakeConnection(fetchone_rows=[
+                    (False,), (501, "PENDING", None, "", "2026-12-26", error, None, False),
+                ])
+                repository = DiscoveryRepository(connection)
+                self.assertFalse(repository.discovery_url_exists(12, record.source_url_origin, completed_only=True))
+                result = repository.prepare_discovery_pair(record)
+                sql, params = connection.cursor_instance.executions[0]
+                self.assertIn("processed_at is not null", sql)
+                self.assertIn("processing_error", sql)
+                self.assertEqual(params, (12, record.source_url_origin))
+                self.assertIn("pg_advisory_xact_lock", connection.cursor_instance.executions[1][0])
+                sql, params = connection.cursor_instance.executions[2]
+                self.assertIn("for update", sql)
+                self.assertEqual(params, (12, record.source_url_origin, record.store_sku))
+                self.assertEqual(result.candidate_id, 501)
+                self.assertEqual(result.should_process, expected_process)
+                self.assertEqual(len(connection.cursor_instance.executions), 4 if expected_process else 3)
+
+    def test_tracking_only_refresh_replaces_buyer_url_without_change_log_churn(self):
+        connection = FakeConnection(fetchone_rows=[(501,)])
+        existing = replace(confirmed_store_item_record(), price_source="ml_affiliate",
+                           source_url_origin="https://articulo.mercadolibre.com.mx/MLM-123", store_sku="MLM123")
+        refreshed = replace(existing, source_listing_url="https://meli.la/test",
+                            source_url="https://articulo.mercadolibre.com.mx/MLM-123-test?token=abc#source=lists")
+        result = DiscoveryRepository(connection).complete_claimed_store_item_update(
+            existing, refreshed, attempt_id=91, job_id=17, lease_token="lease", run_id="continuous:test",
+            worker_id="worker-1", worker_name="continuous",
+        )
+        sql, params = connection.cursor_instance.executions[0]
+        self.assertIn("source_url = %s", sql)
+        self.assertIn("source_listing_url = %s", sql)
+        self.assertIn("update_lease_token = %s", sql)
+        self.assertIn(refreshed.source_url, params)
+        self.assertIn(refreshed.source_listing_url, params)
+        self.assertFalse(result.changed)
+
     def test_update_batch_eligibility_uses_update_switch_even_for_hidden_stores(self):
         item = replace(confirmed_store_item_record(), store_id=17)
         for visible, updates_enabled in [(False, True), (True, False)]:
