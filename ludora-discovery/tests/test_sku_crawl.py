@@ -219,6 +219,26 @@ class SkuCrawlTests(unittest.TestCase):
         self.assertFalse(repo.written or self.classified)
         self.assertEqual(repo.failed[-1]["error"], "busy")
 
+    def test_manual_and_continuous_removal_defer_without_stopping_the_worker(self):
+        for manual in (True, False):
+            repo = Repository(item(RETAIL["sku"]))
+            removal = Mock(side_effect=VariantReconciliationDeferred("busy"))
+            repo.mark_item_candidate_inactive = removal
+            repo.deactivate_claimed_store_item_update = removal
+            self.update(repo, "<h1>Producto no encontrado</h1>", manual=manual)
+            removal.assert_called_once()
+            self.assertEqual(repo.rows[50].availability, "available")
+            if not manual:
+                self.assertEqual(repo.failed[0]["error"], "busy")
+
+    def test_manual_sitemap_removal_defers_without_mutation(self):
+        repo = Repository(item(RETAIL["sku"]))
+        repo.mark_item_candidate_sitemap_missing = Mock(side_effect=VariantReconciliationDeferred("busy"))
+        checker = SimpleNamespace(verified_store_ids=(24,), contains=lambda *_args, **_kwargs: False)
+        result = update_confirmed_store_item_details(repo, sitemap_checker=checker)
+        self.assertEqual(result.updated_items, 0)
+        self.assertEqual(repo.rows[50].availability, "available")
+
     def test_concurrent_upsert_defers_only_the_affected_sku(self):
         repo = Repository()
         prepare = repo.prepare_discovery_pair

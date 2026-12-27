@@ -175,6 +175,10 @@ class DiscoveryItemCandidateRecord:
     processing_error: str = ""
     store_item_id: int | None = None
     source_url_origin: str | None = None
+    identity_sku: str | None = None
+    # Transient result. The complete SKU snapshot was already persisted under
+    # the URL lock, before running any classifier or matcher.
+    sku_snapshot_changed: bool | None = field(default=None, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         if not self.original_title.strip():
@@ -210,6 +214,7 @@ class DiscoveryItemCandidateRecord:
             "availability_source": self.availability_source,
             "store_active": self.store_active,
             "store_sku": self.store_sku,
+            "identity_sku": self.identity_sku,
             "raw_payload": self.raw_payload,
             "is_boardgame": self.is_boardgame,
             "is_boardgame_confirmed": self.is_boardgame_confirmed,

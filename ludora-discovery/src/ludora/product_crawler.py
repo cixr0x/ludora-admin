@@ -1122,9 +1122,13 @@ def update_confirmed_store_item_details(
                 ) if sitemap_checker is not None else None
                 if sitemap_membership is False:
                     raise_if_cancelled(cancellation_token)
-                    changed = repository.mark_item_candidate_sitemap_missing(
-                        existing_record, job_id=job_id, run_id=run_id,
-                    )
+                    try:
+                        changed = repository.mark_item_candidate_sitemap_missing(
+                            existing_record, job_id=job_id, run_id=run_id,
+                        )
+                    except VariantReconciliationDeferred as exc:
+                        trace.log("item_update.item.sku_deferred", **item_trace_fields, error=str(exc))
+                        changed = None
                     records.updated_items += int(bool(changed))
                     records.append(existing_record)
                     _persist_store_item_update_progress(repository, job_id, records)
@@ -1255,11 +1259,17 @@ def update_confirmed_store_item_details(
                         message=f"Product page was removed; marking the store item unavailable: {exc}",
                         reason=str(exc),
                     )
-                    update_result = repository.mark_item_candidate_inactive(
-                        existing_record,
-                        job_id=job_id,
-                        run_id=run_id,
-                    )
+                    try:
+                        update_result = repository.mark_item_candidate_inactive(
+                            existing_record,
+                            job_id=job_id,
+                            run_id=run_id,
+                        )
+                    except VariantReconciliationDeferred as deferred:
+                        trace.log("item_update.item.sku_deferred", **item_trace_fields, error=str(deferred))
+                        records.append(existing_record)
+                        _persist_store_item_update_progress(repository, job_id, records)
+                        continue
                     if getattr(update_result, "changed", False):
                         records.updated_items += 1
                     existing_record.availability = "unavailable"

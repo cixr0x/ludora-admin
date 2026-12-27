@@ -1122,7 +1122,7 @@ class DatabaseRepositoryTests(unittest.TestCase):
                 self.assertIn("where price is not null and price is distinct from previous_price", sql)
                 self.assertEqual(refresh_params[0], 501)
                 if method == "complete_claimed_store_item_update":
-                    self.assertIn("and update_lease_token = %s::uuid for no key update", sql)
+                    self.assertIn("and update_lease_token = %s::uuid and update_lease_expires_at > clock_timestamp() for no key update", sql)
                     self.assertEqual(refresh_params[1], lease_token)
                     self.assertIn("update_lease_token = null", sql)
                     self.assertIn("last_update_attempt_at = clock_timestamp()", sql)
@@ -1504,7 +1504,7 @@ class DatabaseRepositoryTests(unittest.TestCase):
         self.assertIn("from store_items", normalized_sql)
         self.assertIn("store_id is not distinct from %s", normalized_sql)
         self.assertIn("source_url = %s", normalized_sql)
-        self.assertEqual(params, (12, "https://example.mx/products/catan", None))
+        self.assertEqual(params, (12, "https://example.mx/products/catan", None, None))
         self.assertEqual(connection.commits, 0)
 
     def test_discovery_url_exists_returns_the_selected_boolean(self):

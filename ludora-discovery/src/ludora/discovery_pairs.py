@@ -24,6 +24,7 @@ class DiscoveryPairState:
     availability: str = "unknown"
     processed_at: str | None = None
     processing_error: str = ""
+    identity_sku: str | None = None
 
     @property
     def discovered_url(self) -> str:
@@ -44,6 +45,8 @@ def reconcile_discovery_pairs(rows: list[DiscoveryPairState], current_id: int, *
     activation only when preparation observed a new, unfinished, or failed pair.
     """
     current = next(row for row in rows if row.id == current_id)
+    # Redirect history and target visibility compete only within one edition.
+    rows = [row for row in rows if row.identity_sku == current.identity_sku]
     states = {row.id: row for row in rows}
     if current.processed_at is None or current.processing_error:
         return []

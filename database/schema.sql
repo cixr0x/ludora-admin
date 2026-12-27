@@ -1336,12 +1336,20 @@ alter table store_items drop constraint if exists discovery_item_candidates_stor
 alter table store_items drop constraint if exists discovery_item_candidates_store_id_source_url_key;
 alter table store_items drop constraint if exists store_items_store_id_source_url_key;
 
+alter table store_items add column identity_sku text,
+    add constraint store_items_identity_sku_check check (
+        identity_sku is null or (
+            btrim(identity_sku) <> '' and identity_sku = btrim(identity_sku)
+            and identity_sku = store_sku
+        )
+    );
+
 -- Nullable store IDs retain their existing NULL-distinct uniqueness semantics.
 -- Empty token represents direct URLs without indexing the target twice.
 create unique index store_items_discovery_url_pair_uidx
-    on store_items (store_id, coalesce(source_url_origin, ''), source_url);
+    on store_items (store_id, coalesce(source_url_origin, ''), source_url, coalesce(identity_sku, ''));
 create unique index store_items_active_target_uidx
-    on store_items (store_id, source_url)
+    on store_items (store_id, source_url, coalesce(identity_sku, ''))
     where store_id is not null and store_active = true and listing_status <> 'REJECTED';
 create index store_items_target_url_idx on store_items (store_id, source_url, id);
 create index store_items_discovered_url_idx on store_items (store_id, coalesce(source_url_origin, source_url));

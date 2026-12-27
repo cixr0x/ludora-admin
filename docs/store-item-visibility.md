@@ -8,6 +8,22 @@ With only one new column, a manually hidden row that has `processed_at=NULL` or 
 
 Removed pages and updater-rejected redirects set availability to `unavailable` while preserving `store_active`. An active unavailable offer can recover through manual or scheduled updates when its store has updates enabled and an enrolled, verified sitemap confirms the offer is still listed. A repeated removed-page response during a continuous update consumes the current slot and leaves the offer eligible for the next daily schedule. A confirmed miss in a verified sitemap sets `store_active=false` and ends regular item updates. The internal `deactivated` attempt status describes the outcome of an attempt.
 
+## Shared product URLs
+
+The optional `identity_sku` distinguishes independently purchasable products that share a store URL. `store_sku` continues to hold the raw store identifier. A populated raw SKU by itself never opts a listing into shared-URL handling. Redirect history and the choice of active representative are scoped to the same identity SKU, including the ordinary NULL case.
+
+El Duende is the first supported extractor. Discovery and the manual and continuous updaters each consume all verified variants from a single product response. Both scheduling modes choose a single listed representative per store and URL, preferring an available or sold-out row over an unavailable row. A live lease excludes competing updates to the group. The attempt belongs to the URL representative. Price history and recorded field changes belong to the individual items.
+
+- On first seeing multiple SKUs, the system preserves a matching legacy row in place. Exact text matches take priority. Leading-zero differences can identify a legacy barcode only when the longer code has a valid checksum and the match is unique.
+- A confirmed replacement can leave two historical SKUs at one URL. The previous SKU becomes unavailable. The new offer goes through classification, matching and listing independently. An ambiguous row without any usable SKU is hidden. Manual hides and rejections are preserved.
+- One variant with zero stock is sold out. An absent SKU on a complete response is unavailable. It can return with the same ID. An incomplete response defers the refresh and preserves prior commercial data.
+- Discovery revisits known shared URLs, previously captured multiple offers and SKU mismatches. It also rotates through URLs outside normal update eligibility over a week. Processing failures can retry independently. A recently started hidden SKU has a ten-minute window to finish matching before another run takes it over.
+- The Admin detail and review dialogs display the identity SKU. Store, URL and SKU on keyed rows are protected from normal metadata edits.
+
+### Release order
+
+Apply only the approved [incremental identity patch](../database/patches/20261227_001_store_item_identity_sku.sql) before deploying the new service, discovery workers and Admin UI. Verify the column, check constraint and both indexes. Keep old workers from processing split URLs during the cutover. The ordinary jobs repair rows as they visit each URL. There is no separate backfill. Once multiple records share a URL, retain the SKU-aware writer and indexes during recovery.
+
 ## Historical coordinated rollout
 
 1. Pause discovery, continuous updates, and automatic scheduling. Do not run old workers after the backfill: they still treat visibility as availability.

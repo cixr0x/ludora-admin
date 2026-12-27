@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from enum import Enum, auto
@@ -12,6 +12,7 @@ from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 from ludora.models import DiscoveryItemCandidateRecord, StoreRecord
 from ludora.discovery_pairs import DiscoveryPairState, discovery_url_pair, reconcile_discovery_pairs
 from ludora.update_sitemap import SITEMAP_MISSING
+from ludora.sku_identity import VariantReconciliationDeferred, reconcile_snapshot, resolve_legacy_key
 
 
 def connect_database(database_url: str, *, statement_timeout_ms: int = 30_000):
@@ -127,6 +128,22 @@ STORE_ITEM_PRICE_AVAILABILITY_REFRESH_FIELDS = (
 STORE_ITEM_UPDATE_RATE_LIMITED_PLATFORMS = {"shopify", "woocommerce"}
 STORE_ITEM_UPDATE_COORDINATOR_KEY = "ludora:store-item-update-coordinator"
 PER_STORE_CURSOR_ADVANCE_LIMIT = 8
+
+# Match the Admin schedule. One stable representative per URL, preferring
+# recoverable stock over unavailable rows. A leased sibling always wins.
+URL_UPDATE_LEADER = """
+(store_items.identity_sku is null or not exists (
+    select 1 from store_items sibling
+    where sibling.store_id = store_items.store_id
+      and sibling.source_url = store_items.source_url
+      and sibling.id <> store_items.id
+      and sibling.store_active and sibling.listing_status = 'LISTED'
+      and sibling.is_boardgame and sibling.is_boardgame_confirmed and sibling.item_id is not null
+      and ((sibling.update_lease_token is not null and sibling.update_lease_expires_at > now())
+           or (sibling.availability = 'unavailable', sibling.id)
+              < (store_items.availability = 'unavailable', store_items.id))
+))
+"""
 
 
 class DiscoveryRepository:
@@ -657,7 +674,7 @@ class DiscoveryRepository:
               and store_items.source_url <> ''
               and store_items.listing_status = 'LISTED'
               and store_items.store_active = true
-              and {availability}
+              and {availability} and {leader}
               and store_items.store_id <> all(%s::bigint[])
               and store_items.next_update_at <= now()
               and (
@@ -674,7 +691,7 @@ class DiscoveryRepository:
             order by store_items.next_update_at, store_items.id
             limit 256
         """
-        due_window = due_items.format(availability="store_items.availability <> 'unavailable'")
+        due_window = due_items.format(leader=URL_UPDATE_LEADER, availability="store_items.availability <> 'unavailable'")
         window_params = (list(excluded_store_ids), worker_name)
         due_params: tuple[object, ...] = window_params
         scheduled_columns = ""
@@ -683,6 +700,7 @@ class DiscoveryRepository:
         target_params: tuple[object, ...] = ()
         if verified_sitemap_store_ids:
             recovery_window = due_items.format(
+                leader=URL_UPDATE_LEADER,
                 availability="store_items.availability = 'unavailable' and store_items.store_id = any(%s::bigint[])",
             )
             due_window = f"""
@@ -762,6 +780,7 @@ class DiscoveryRepository:
                           and store_items.listing_status = 'LISTED'
                           and store_items.store_active = true
                           and store_items.availability <> 'unavailable'
+                          and {URL_UPDATE_LEADER}
                           and (
                             store_items.consecutive_update_failures = 0
                             or store_items.next_update_at is null
@@ -925,8 +944,9 @@ class DiscoveryRepository:
     ) -> tuple[int] | None:
         available = "store_items.availability <> 'unavailable'"
         unavailable = "store_items.availability = 'unavailable'"
-        eligible = """
+        eligible = f"""
             store_items.store_id = %s
+            and {URL_UPDATE_LEADER}
             and store_items.is_boardgame = true
             and store_items.is_boardgame_confirmed = true
             and store_items.item_id is not null
@@ -1157,12 +1177,29 @@ class DiscoveryRepository:
             raise ValueError("store item id is required to complete a claimed update")
         refreshed_record.store_item_id = store_item_id
         data = refreshed_record.to_db_dict()
-        changes = _item_update_changes(existing_record, refreshed_record)
+        snapshot_changed = refreshed_record.sku_snapshot_changed
+        changes = _item_update_changes(existing_record, refreshed_record) if snapshot_changed is None else []
+        changed = bool(changes) if snapshot_changed is None else snapshot_changed
 
         with self.connection.cursor() as cursor:
-            if lease_token is None or not self._persist_store_item_refresh(
-                cursor, data, store_item_id=store_item_id, lease_token=lease_token,
-            ):
+            if snapshot_changed is not None:
+                # AI work can outlive the lease. Only release the original claim,
+                # never write a possibly stale copy of the URL snapshot again.
+                cursor.execute("""
+                    update store_items set update_lease_token = null, update_lease_expires_at = null,
+                        last_update_attempt_at = clock_timestamp()
+                    where id = %s and update_lease_token = %s::uuid
+                      and update_lease_expires_at > clock_timestamp()
+                      and store_id = %s and source_url = %s and identity_sku is not distinct from %s
+                    returning id
+                """, (store_item_id, lease_token, refreshed_record.store_id,
+                      refreshed_record.source_url, refreshed_record.identity_sku))
+                applied = cursor.fetchone() is not None
+            else:
+                applied = lease_token is not None and self._persist_store_item_refresh(
+                    cursor, data, store_item_id=store_item_id, lease_token=lease_token,
+                )
+            if not applied:
                 self._mark_attempt_lease_lost(cursor, attempt_id, worker_name, worker_id)
                 self.connection.commit()
                 raise RuntimeError(f"Store item {store_item_id} update lease was lost")
@@ -1192,7 +1229,7 @@ class DiscoveryRepository:
                     duration_ms = greatest(0, round(extract(epoch from (now() - started_at)) * 1000)::int)
                 where id = %s
                 """,
-                (bool(changes), attempt_id),
+                (changed, attempt_id),
             )
             cursor.execute(
                 """
@@ -1224,7 +1261,7 @@ class DiscoveryRepository:
                     updated_at = now()
                 where id = %s
                 """,
-                (1 if changes else 0, job_id),
+                (1 if changed else 0, job_id),
             )
         self.connection.commit()
         return ItemCandidateUpsertResult(
@@ -1232,8 +1269,42 @@ class DiscoveryRepository:
             listing_status=refreshed_record.listing_status,
             item_id=refreshed_record.item_id,
             should_process=False,
-            changed=bool(changes),
+            changed=changed,
         )
+
+    @staticmethod
+    def _mark_siblings_unavailable(cursor, record, job_id, run_id, *, sitemap_missing=False):
+        if not record.identity_sku:
+            return
+        cursor.execute("""
+            with previous as materialized (
+                select id, availability, store_active from store_items
+                where store_id = %s and source_url = %s and id <> %s
+                  and identity_sku is not null and store_active
+                  and (update_lease_token is null or update_lease_expires_at <= now())
+                order by id for update
+            )
+            update store_items si set availability = 'unavailable', availability_source = %s,
+                store_active = %s, last_update_attempt_at = clock_timestamp(),
+                refreshed_date = now(), next_update_at = null, consecutive_update_failures = 0,
+                last_update_error = ''
+            from previous where si.id = previous.id
+            returning si.id, previous.availability
+        """, (record.store_id, record.source_url, record.store_item_id,
+              SITEMAP_MISSING if sitemap_missing else "product_page_unavailable", not sitemap_missing))
+        for row_id, previous in cursor.fetchall():
+            if job_id is None or run_id is None:
+                continue
+            fields = [("availability", previous, "unavailable")]
+            if sitemap_missing:
+                fields.append(("store_active", True, False))
+            for name, old, new in fields:
+                if old != new:
+                    cursor.execute("""
+                        insert into store_item_update_change_log (
+                            job_id, run_id, store_item_id, field_name, old_value, new_value
+                        ) values (%s, %s, %s, %s, %s::jsonb, %s::jsonb)
+                    """, (job_id, run_id, row_id, name, _jsonb_log_value(old), _jsonb_log_value(new)))
 
     def deactivate_claimed_store_item_update(
         self,
@@ -1252,6 +1323,7 @@ class DiscoveryRepository:
             raise ValueError("store item id is required to deactivate a claimed update")
         schedule_update = "next_update_at = null," if clear_schedule else ""
         with self.connection.cursor() as cursor:
+            self._lock_sku_removal(cursor, existing_record, lease_token)
             cursor.execute(
                 f"""
                 with previous as (
@@ -1279,6 +1351,7 @@ class DiscoveryRepository:
                 self._mark_attempt_lease_lost(cursor, attempt_id, worker_name, worker_id)
                 self.connection.commit()
                 raise RuntimeError(f"Store item {store_item_id} update lease was lost")
+            self._mark_siblings_unavailable(cursor, existing_record, job_id, run_id)
             changed = previous[0] != "unavailable"
             if changed:
                 cursor.execute(
@@ -1459,6 +1532,169 @@ class DiscoveryRepository:
             (worker_name, worker_id),
         )
 
+    def sku_discovery_urls(self, store_id: int, discovered_urls: set[str] | None = None) -> dict[str, bool]:
+        """El Duende only. Revisit known shared pages and rotate through unscheduled pages weekly."""
+        with self.connection.cursor() as cursor:
+            # Redirect probes can use the same predicates without scanning the store.
+            scope = ""
+            params = (store_id,)
+            if discovered_urls is not None and len(discovered_urls) == 1:
+                target, = discovered_urls
+                scope = "and (source_url = %s or source_url_origin = %s)"
+                params = (store_id, target, target)
+            cursor.execute("""
+                select source_url, bool_or(identity_sku is not null),
+                       array_agg(distinct source_url_origin) filter (where source_url_origin is not null)
+                from store_items
+                where store_id = %s and source_url <> ''
+                  """ + scope + """
+                group by source_url
+                having bool_or(identity_sku is not null
+                    or last_update_error like '%%store_sku_mismatch%%'
+                    or raw_payload #>> '{json_ld,offers,offerCount}' ~ '^([2-9]|[1-9][0-9]+)$')
+                  or (not bool_or(store_active and listing_status = 'LISTED' and item_id is not null
+                                  and is_boardgame and is_boardgame_confirmed and availability <> 'unavailable')
+                      and mod(abs(hashtext(source_url)::bigint) + (current_date - date '2026-01-01'), 7) = 0)
+            """, params)
+            urls = {}
+            for target, keyed, origins in cursor.fetchall():
+                if discovered_urls is None or target in discovered_urls:
+                    urls[target] = keyed
+                else:
+                    for origin in origins or ():
+                        if origin in discovered_urls:
+                            urls[origin] = keyed
+                            break
+        self.connection.commit()
+        return urls
+
+    def _lock_sku_url(self, cursor, store_id, target, requested, existing_record, lease_token):
+        primary_id = existing_record.store_item_id if existing_record else None
+        self._lock_discovery_pairs(cursor, store_id)
+        cursor.execute(f"""
+            select {_item_candidate_select_columns()},
+                   case when update_lease_expires_at > clock_timestamp()
+                        then update_lease_token::text end
+            from store_items
+            where store_id = %s and source_url in (%s, %s)
+            order by id for update
+        """, (store_id, target, requested))
+        records = []
+        source = None
+        for row in cursor.fetchall():
+            old = _item_candidate_from_row(row)
+            if old.store_item_id == primary_id:
+                source = old
+                if (row[-1] != lease_token or not old.store_active
+                        or old.source_url != requested or old.source_url_origin != existing_record.source_url_origin
+                        or old.identity_sku != existing_record.identity_sku
+                        or old.store_sku != existing_record.store_sku):
+                    raise VariantReconciliationDeferred("Claim or SKU changed before URL refresh")
+            elif row[-1] is not None:
+                raise VariantReconciliationDeferred("Another worker owns this URL")
+            records.append(old)
+        if existing_record and source is None:
+            raise VariantReconciliationDeferred("Claimed SKU no longer exists")
+
+        return records, source
+
+    def _lock_sku_removal(self, cursor, record, lease_token=None):
+        if not record.identity_sku:
+            return
+        try:
+            self._lock_sku_url(cursor, record.store_id, record.source_url, record.source_url, record, lease_token)
+        except Exception:
+            self.connection.rollback()
+            raise
+
+    def reconcile_url_skus(
+        self, variants: list[DiscoveryItemCandidateRecord], *,
+        existing_record: DiscoveryItemCandidateRecord | None = None,
+        lease_token: str | None = None, job_id: int | None = None, run_id: str = "",
+    ) -> tuple[list[DiscoveryItemCandidateRecord], DiscoveryItemCandidateRecord | None]:
+        """Apply one verified snapshot. Return pipeline work and the normal attempt's primary refresh.
+
+        Never hold database locks over a request or classifier call. A claimed
+        row keeps its lease until normal attempt/redirect finalization.
+        """
+        if not variants or variants[0].store_id is None:
+            raise VariantReconciliationDeferred("Missing store or SKU response")
+        first = variants[0]
+        store_id, target = first.store_id, first.source_url
+        requested = existing_record.source_url if existing_record else (first.source_url_origin or target)
+        primary_id = existing_record.store_item_id if existing_record else None
+        redirect = requested != target
+        if (not target or (existing_record and (not primary_id or existing_record.store_id != store_id))
+                or (redirect and first.source_url_origin != requested)):
+            raise VariantReconciliationDeferred("URL or store changed during SKU refresh")
+        primary = None
+        try:
+            with self.connection.cursor() as cursor:
+                records, source = self._lock_sku_url(cursor, store_id, target, requested, existing_record, lease_token)
+                snapshot = reconcile_snapshot(variants, [r for r in records if r.source_url == target])
+                if redirect:
+                    # The origin is historical. Its siblings must not continue to
+                    # advertise the old URL if a particular edition disappeared.
+                    destinations = {v.store_sku: v.identity_sku for v in variants}
+                    for old in records:
+                        if old.source_url != requested or not old.store_active:
+                            continue
+                        key = old.identity_sku or resolve_legacy_key(old.store_sku, set(destinations))
+                        if old is source and key in destinations:
+                            existing_record.identity_sku = destinations[key]
+                            continue
+                        # The source now points elsewhere. Hide its prior offers,
+                        # including legacy generic ones without a matching SKU.
+                        snapshot.refreshes.append((old, replace(
+                            old, store_active=False, availability="unavailable", availability_source="variant_redirect")))
+
+                changed = bool(snapshot.pending)
+                for old, new in snapshot.refreshes:
+                    changed |= old.identity_sku != new.identity_sku or bool(_item_update_changes(old, new))
+                    if not old.store_active or old.listing_status == "REJECTED":
+                        cursor.execute("""
+                            update store_items set identity_sku = %s, store_sku = %s, store_active = %s where id = %s
+                        """, (new.identity_sku, new.store_sku, new.store_active, old.store_item_id))
+                        continue
+                    # Move legacy rows in place. A hidden/ambiguous generic row
+                    # must not become a second public offer beside real variants.
+                    cursor.execute("""
+                        update store_items
+                        set identity_sku = %s, store_sku = %s, store_active = %s,
+                            language = %s, language_source = %s, language_evidence = %s,
+                            raw_payload = %s::jsonb,
+                            last_update_attempt_at = case when %s then clock_timestamp() else last_update_attempt_at end
+                        where id = %s
+                    """, (new.identity_sku, new.store_sku, new.store_active, new.language,
+                          new.language_source, new.language_evidence, _jsonb_dumps(new.raw_payload),
+                          existing_record is not None, old.store_item_id))
+                    if old is source:
+                        primary = new
+                        existing_record.identity_sku = new.identity_sku
+                        existing_record.store_sku = new.store_sku
+                    if not self._persist_store_item_refresh(cursor, new.to_db_dict(), store_item_id=old.store_item_id):
+                        raise VariantReconciliationDeferred("URL sibling changed before refresh")
+                    if job_id is not None and run_id:
+                        self._log_sku_changes(cursor, job_id, run_id, old, new)
+                if primary is not None:
+                    primary.sku_snapshot_changed = changed
+                if source and not redirect and primary is None:
+                    raise VariantReconciliationDeferred("Requested SKU is being reprocessed")
+            self.connection.commit()
+        except Exception:
+            self.connection.rollback()
+            raise
+        return snapshot.pending, primary
+
+    @staticmethod
+    def _log_sku_changes(cursor, job_id, run_id, old, new):
+        for name, previous, current in _item_update_changes(old, new):
+            cursor.execute("""
+                insert into store_item_update_change_log (
+                    job_id, run_id, store_item_id, field_name, old_value, new_value
+                ) values (%s, %s, %s, %s, %s::jsonb, %s::jsonb)
+            """, (job_id, run_id, old.store_item_id, name, _jsonb_log_value(previous), _jsonb_log_value(current)))
+
     def upsert_item_candidate(self, record: DiscoveryItemCandidateRecord) -> ItemCandidateUpsertResult:
         return self._upsert_item_candidate(record, pending_discovery=False)
 
@@ -1471,7 +1707,18 @@ class DiscoveryRepository:
             self._lock_discovery_pairs(cursor, record.store_id)
             existing = self._find_item_candidate(cursor, record)
             if existing:
+                if len(existing) > 6 and existing[6] != record.identity_sku:
+                    self.connection.rollback()
+                    raise VariantReconciliationDeferred("Mixed generic and keyed offers for this URL")
                 item_id = _optional_int(existing[2])
+                if pending_discovery and record.identity_sku and len(existing) > 7 and existing[7]:
+                    self.connection.rollback()
+                    raise VariantReconciliationDeferred("SKU matching already in progress")
+                if pending_discovery and record.identity_sku and existing[4] and not existing[5]:
+                    # A concurrent run may have finished after snapshot selection.
+                    self.connection.commit()
+                    record.store_item_id = int(existing[0])
+                    return ItemCandidateUpsertResult(int(existing[0]), str(existing[1]), item_id, False)
                 data["listing_status"] = str(existing[1])
                 data["item_id"] = item_id
                 cursor.execute(
@@ -1492,7 +1739,9 @@ class DiscoveryRepository:
             else:
                 if pending_discovery:
                     data["store_active"] = False
-                cursor.execute(_insert_item_candidate_sql(), (*self._item_candidate_write_params(data), data["store_active"]))
+                cursor.execute(_insert_item_candidate_sql(), (
+                    *self._item_candidate_write_params(data), data["store_active"], record.identity_sku is not None,
+                ))
                 row = cursor.fetchone()
                 result = ItemCandidateUpsertResult(
                     candidate_id=int(row[0]) if row else 0,
@@ -1503,7 +1752,8 @@ class DiscoveryRepository:
                     activate_if_ready=pending_discovery,
                 )
             record.store_item_id = result.candidate_id
-            record.processed_at = str(existing[4]) if existing and existing[4] is not None else None
+            record.processed_at = (str(existing[4]) if existing and existing[4] is not None
+                                   and not record.identity_sku else None)
         self.connection.commit()
         return result
 
@@ -1511,7 +1761,7 @@ class DiscoveryRepository:
     def _lock_discovery_pairs(cursor: Any, store_id: int | None) -> None:
         cursor.execute("select pg_advisory_xact_lock(hashtext(%s))", (f"ludora:discovery-pairs:{store_id}",))
 
-    def observe_discovery_pair(self, store_id: int | None, discovered_url: str, target_url: str) -> bool:
+    def observe_discovery_pair(self, store_id: int | None, discovered_url: str, target_url: str, identity_sku: str | None = None) -> bool:
         origin, target = discovery_url_pair(discovered_url, target_url)
         with self.connection.cursor() as cursor:
             self._lock_discovery_pairs(cursor, store_id)
@@ -1520,9 +1770,9 @@ class DiscoveryRepository:
                 from store_items
                 where store_id is not distinct from %s
                   and source_url_origin is not distinct from %s
-                  and source_url = %s
+                  and source_url = %s and identity_sku is not distinct from %s
                 for update
-            """, (store_id, origin, target))
+            """, (store_id, origin, target, identity_sku))
             row = cursor.fetchone()
             if row is None or row[1] is None or row[2]:
                 self.connection.commit()
@@ -1532,7 +1782,7 @@ class DiscoveryRepository:
         self.connection.commit()
         return True
 
-    def get_completed_discovery_pair_id(self, store_id: int | None, discovered_url: str, target_url: str) -> int | None:
+    def get_completed_discovery_pair_id(self, store_id: int | None, discovered_url: str, target_url: str, identity_sku: str | None = None) -> int | None:
         """Read pair identity without reconciling visibility during a claimed fetch."""
         origin, target = discovery_url_pair(discovered_url, target_url)
         with self.connection.cursor() as cursor:
@@ -1540,8 +1790,9 @@ class DiscoveryRepository:
                 select id from store_items
                 where store_id is not distinct from %s
                   and source_url_origin is not distinct from %s and source_url = %s
+                  and identity_sku is not distinct from %s
                   and processed_at is not null and coalesce(processing_error, '') = ''
-            """, (store_id, origin, target))
+            """, (store_id, origin, target, identity_sku))
             row = cursor.fetchone()
         self.connection.commit()
         return int(row[0]) if row is not None else None
@@ -1600,8 +1851,9 @@ class DiscoveryRepository:
                 cursor.execute("""
                     select source_url_origin, source_url, processing_error, processed_at, is_boardgame,
                            listing_status, item_id
-                    from store_items where id = %s and store_id is not distinct from %s for update
-                """, (candidate_id, existing_record.store_id))
+                    from store_items where id = %s and store_id is not distinct from %s
+                      and identity_sku is not distinct from %s for update
+                """, (candidate_id, existing_record.store_id, existing_record.identity_sku))
                 row = cursor.fetchone()
                 if row is None or (row[0], row[1]) != (origin, target):
                     raise RuntimeError("Redirect target pair changed before persistence")
@@ -1700,7 +1952,7 @@ class DiscoveryRepository:
         cursor.execute("""
             select id, source_url, source_url_origin, store_active, listing_status,
                    item_id, is_boardgame_confirmed, is_boardgame, availability,
-                   processed_at, processing_error
+                   processed_at, processing_error, identity_sku
             from store_items
             where store_id is not distinct from %s
               and source_url in (
@@ -1712,6 +1964,12 @@ class DiscoveryRepository:
             order by id for update
         """, (store_id, store_id, discovered_url, target_url))
         rows = [DiscoveryPairState(*row) for row in cursor.fetchall()]
+        if allow_activation:
+            candidate = next(row for row in rows if row.id == candidate_id)
+            if any(row.source_url == target_url and row.store_active and row.listing_status != "REJECTED"
+                   and (row.identity_sku is None) != (candidate.identity_sku is None) for row in rows):
+                self.connection.rollback()
+                raise VariantReconciliationDeferred("URL changed between discovery and listing")
         changes = reconcile_discovery_pairs(rows, candidate_id, allow_activation=allow_activation)
         # The partial unique active-target index also protects manual writes.
         # Release old representatives before activating their replacements.
@@ -1732,6 +1990,10 @@ class DiscoveryRepository:
         if store_item_id is None:
             raise ValueError("store item id is required to log update changes")
 
+        if refreshed_record.sku_snapshot_changed is not None:
+            return ItemCandidateUpsertResult(store_item_id, refreshed_record.listing_status,
+                                             refreshed_record.item_id, False,
+                                             changed=refreshed_record.sku_snapshot_changed)
         refreshed_record.store_item_id = store_item_id
         data = refreshed_record.to_db_dict()
         changes = _item_update_changes(existing_record, refreshed_record, include_title=include_title)
@@ -1781,6 +2043,10 @@ class DiscoveryRepository:
         if store_item_id is None:
             raise ValueError("store item id is required to update price and availability")
 
+        if refreshed_record.sku_snapshot_changed is not None:
+            return ItemCandidateUpsertResult(store_item_id, refreshed_record.listing_status,
+                                             refreshed_record.item_id, False,
+                                             changed=refreshed_record.sku_snapshot_changed)
         refreshed_record.store_item_id = store_item_id
         data = refreshed_record.to_db_dict()
         changes = _item_update_changes(existing_record, refreshed_record, include_title=include_title)
@@ -1841,6 +2107,7 @@ class DiscoveryRepository:
 
         try:
             with self.connection.cursor() as cursor:
+                self._lock_sku_removal(cursor, existing_record, claim.lease_token if claim else None)
                 cursor.execute(
                     f"""
                     with previous as materialized (
@@ -1876,6 +2143,7 @@ class DiscoveryRepository:
                     self.connection.commit()
                     return None
 
+                self._mark_siblings_unavailable(cursor, existing_record, job_id, run_id, sitemap_missing=True)
                 changes = [
                     (field_name, old_value, new_value)
                     for (field_name, new_value), old_value in zip(
@@ -1974,6 +2242,7 @@ class DiscoveryRepository:
             raise ValueError("job id is required to log update changes")
 
         with self.connection.cursor() as cursor:
+            self._lock_sku_removal(cursor, existing_record)
             cursor.execute(
                 """
                 with previous as (
@@ -1990,6 +2259,8 @@ class DiscoveryRepository:
                 (store_item_id,),
             )
             previous = cursor.fetchone()
+            if previous is not None:
+                self._mark_siblings_unavailable(cursor, existing_record, job_id, run_id)
             changed = previous is not None and previous[0] != "unavailable"
             if changed and run_id is not None:
                 cursor.execute(
@@ -2028,18 +2299,24 @@ class DiscoveryRepository:
     def _find_item_candidate(self, cursor: Any, record: DiscoveryItemCandidateRecord):
         cursor.execute(
             """
-            select id, listing_status, item_id, match_source, processed_at, processing_error
+            select id, listing_status, item_id, match_source, processed_at, processing_error, identity_sku,
+                   (not store_active and processed_at is null and processing_error = ''
+                    and last_updated > clock_timestamp() - interval '10 minutes') as recently_started
             from store_items
             where store_id is not distinct from %s
               and source_url = %s
-              and source_url_origin is not distinct from %s
-            for update
+              and ((source_url_origin is not distinct from %s and identity_sku is not distinct from %s)
+                or (store_active and listing_status <> 'REJECTED'
+                    and (identity_sku is null) <> %s))
+            order by (identity_sku is distinct from %s) desc
+            limit 1 for update
             """,
-            (record.store_id, record.source_url, record.source_url_origin),
+            (record.store_id, record.source_url, record.source_url_origin, record.identity_sku,
+             record.identity_sku is None, record.identity_sku),
         )
         return cursor.fetchone()
 
-    def item_candidate_exists(self, store_id: int | None, source_url: str, source_url_origin: str | None = None) -> bool:
+    def item_candidate_exists(self, store_id: int | None, source_url: str, source_url_origin: str | None = None, identity_sku: str | None = None) -> bool:
         with self.connection.cursor() as cursor:
             cursor.execute(
                 """
@@ -2048,9 +2325,10 @@ class DiscoveryRepository:
                 where store_id is not distinct from %s
                   and source_url = %s
                   and source_url_origin is not distinct from %s
+                  and identity_sku is not distinct from %s
                 limit 1
                 """,
-                (store_id, source_url, source_url_origin),
+                (store_id, source_url, source_url_origin, identity_sku),
             )
             return cursor.fetchone() is not None
 
@@ -2170,6 +2448,7 @@ class DiscoveryRepository:
               and store_items.listing_status = 'LISTED'
               and store_items.store_active = true
               and {availability}
+              and {URL_UPDATE_LEADER}
               and (
                 store_items.update_lease_token is null
                 or store_items.update_lease_expires_at <= now()
@@ -2334,6 +2613,7 @@ class DiscoveryRepository:
             data["is_boardgame_confirmed"],
             data["category_confidence"],
             _jsonb_dumps(data["classification_reasons"]),
+            data["identity_sku"],
             data["source_url_origin"],
         )
 
@@ -2449,13 +2729,15 @@ def _insert_item_candidate_sql() -> str:
         is_boardgame_confirmed,
         category_confidence,
         classification_reasons,
+        identity_sku,
         source_url_origin,
         store_active,
         last_seen_at,
         last_updated,
-        refreshed_date
+        refreshed_date,
+        last_update_attempt_at
     )
-    values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s::jsonb, %s, %s, now(), now(), now())
+    values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s::jsonb, %s, %s, %s, now(), now(), now(), case when %s then clock_timestamp() end)
     returning id, listing_status, item_id
     """
 
@@ -2505,6 +2787,9 @@ def _update_item_candidate_sql(*, refresh_from_source: bool = False) -> str:
         is_boardgame_confirmed = %s,
         category_confidence = %s,
         classification_reasons = %s::jsonb,
+        processing_error = case when identity_sku is not null then '' else processing_error end,
+        processed_at = case when identity_sku is not null then null else processed_at end,
+        identity_sku = %s,
         source_url_origin = %s,
         {timestamp_sql.strip()}
     where id = %s
@@ -2513,7 +2798,7 @@ def _update_item_candidate_sql(*, refresh_from_source: bool = False) -> str:
 
 def _update_item_candidate_price_availability_sql(fields: tuple[str, ...], *, claimed: bool) -> str:
     assignments = ",\n            ".join(f"{field_name} = %s" for field_name in fields)
-    lease_filter = " and update_lease_token = %s::uuid" if claimed else ""
+    lease_filter = " and update_lease_token = %s::uuid and update_lease_expires_at > clock_timestamp()" if claimed else ""
     lease_assignments = (
         """,
             last_update_attempt_at = clock_timestamp(),
@@ -2591,7 +2876,8 @@ def _item_candidate_select_columns() -> str:
         processed_at,
         processing_error,
         id,
-        source_url_origin
+        source_url_origin,
+        identity_sku
     """
 
 
@@ -2645,6 +2931,7 @@ def _item_candidate_from_row(row: Any) -> DiscoveryItemCandidateRecord:
         processing_error=_text(row[40]),
         store_item_id=_optional_int(row[41]),
         source_url_origin=_text(row[42]) or None,
+        identity_sku=_text(row[43]) or None if len(row) > 43 else None,
     )
 
 

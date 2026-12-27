@@ -37,6 +37,7 @@ from ludora.product_crawler import (
     TransientProductFetchError,
     refresh_confirmed_store_item_candidate,
 )
+from ludora.sku_identity import VariantReconciliationDeferred
 from ludora.trace import TraceLogger, create_item_update_trace_logger
 from ludora.update_sitemap import LOAD_BUDGET_SECONDS, SITEMAP_MISSING, UpdateSitemapChecker
 from ludora.webfetch import FetchResult, PerHostRequestThrottle
@@ -524,7 +525,7 @@ def _process_claim(
                 worker_name=WORKER_NAME,
                 clear_schedule=sitemap_checker is not None and claim.record.store_id in sitemap_checker.verified_store_ids,
             )
-        except QueryCanceled as cancelled:
+        except (QueryCanceled, VariantReconciliationDeferred) as cancelled:
             record_failure(cancelled)
             return
         _log(

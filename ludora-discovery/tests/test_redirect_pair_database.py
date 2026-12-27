@@ -21,7 +21,7 @@ class DiscoveryPairPersistenceTests(unittest.TestCase):
         repository = DiscoveryRepository(connection)
         self.assertEqual(repository.get_completed_discovery_pair_id(12, A + "#old", B + "#buy"), 7)
         sql, params = connection.cursor_instance.executions[0]
-        self.assertEqual(params, (12, A, B))
+        self.assertEqual(params, (12, A, B, None))
         self.assertIn("processed_at is not null", sql)
         self.assertFalse(any("update " in query.lower() for query, _ in connection.cursor_instance.executions))
 
@@ -82,7 +82,7 @@ class DiscoveryPairPersistenceTests(unittest.TestCase):
         self.assertTrue(result.activate_if_ready)
         insert_sql, insert_params = connection.cursor_instance.executions[2]
         self.assertIn("insert into store_items", insert_sql)
-        self.assertEqual(insert_params[-2:], (A, False))
+        self.assertEqual(insert_params[-3:], (A, False, False))
         self.assertEqual(record.store_item_id, 7)
         self.assertEqual(connection.commits, 1)
 
