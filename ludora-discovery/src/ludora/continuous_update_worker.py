@@ -29,15 +29,17 @@ from ludora.config import (
 )
 from ludora.database import ClaimedStoreItemUpdate, DiscoveryRepository, connect_database
 from ludora.product_crawler import (
+    PreparedItemUpdateRedirect,
     ProductPageRemovedError,
     ProductDetailRedirect,
+    SkuPage,
     finalize_item_update_redirect,
     TransientProductFetchError,
     refresh_confirmed_store_item_candidate,
 )
 from ludora.trace import TraceLogger, create_item_update_trace_logger
 from ludora.update_sitemap import LOAD_BUDGET_SECONDS, SITEMAP_MISSING, UpdateSitemapChecker
-from ludora.webfetch import PerHostRequestThrottle
+from ludora.webfetch import FetchResult, PerHostRequestThrottle
 from ludora.woocommerce_batch_refresh import ChocitaBatchRefresher
 
 
@@ -207,6 +209,7 @@ def _run_worker_session(
                             platform=claim.platform,
                             store_id=claim.record.store_id,
                             store_item_id=claim.record.store_item_id,
+                            identity_sku=claim.record.identity_sku,
                             update_attempt_id=claim.attempt_id,
                         )
                         if browser_fetch_enabled:
@@ -475,17 +478,21 @@ def _process_claim(
                     trace_logger=trace_logger,
                 )
         except ProductDetailRedirect as redirect:
+            refreshed_record = redirect.fetched
+        if isinstance(refreshed_record, (FetchResult, SkuPage)):
             if redirect_handler is None:
                 from ludora.operations import create_item_update_redirect_handler
 
                 redirect_handler = create_item_update_redirect_handler(repository)
             with api_error_job_context(run_id=run_id, job_id=job_id, store_item_id=store_item_id):
-                pair = redirect_handler(
-                    claim.record, redirect.fetched, platform=claim.platform,
+                refreshed_record = redirect_handler(
+                    claim.record, refreshed_record, platform=claim.platform,
                     browser_fetcher=browser_fetcher, item_title_extractor=item_title_extractor,
-                    before_request=lambda url: throttle.wait_before_request(url), trace_logger=trace_logger)
+                    before_request=lambda url: throttle.wait_before_request(url), trace_logger=trace_logger,
+                    job_id=job_id, run_id=run_id, lease_token=claim.lease_token)
+        if isinstance(refreshed_record, PreparedItemUpdateRedirect):
             result = finalize_item_update_redirect(
-                repository, claim.record, pair, trace_logger=trace_logger,
+                repository, claim.record, refreshed_record, trace_logger=trace_logger,
                 attempt_id=claim.attempt_id, job_id=job_id, lease_token=claim.lease_token,
                 run_id=run_id, worker_id=worker_id, worker_name=WORKER_NAME)
         else:

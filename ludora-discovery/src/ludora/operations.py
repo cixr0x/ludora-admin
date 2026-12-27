@@ -778,23 +778,33 @@ def _resolve_item_classifier(
 
 
 def create_item_update_redirect_handler(repository, *, current_env=None, env_file=".env"):
-    """Resolve discovery AI only when an update actually encounters a redirect."""
+    """Reuse discovery for redirects and new SKUs found by either updater."""
     classifier = None
+    env = current_env if current_env is not None else os.environ
 
-    def handle(existing_record, fetched, *, trace_logger=None, **kwargs):
+    def classify(record):
         nonlocal classifier
-        from ludora.product_crawler import prepare_item_update_redirect
-
-        env = current_env if current_env is not None else os.environ
         if classifier is None:
             classifier = _resolve_item_classifier(env, env_file, for_update_redirect=True)
+        return classifier(record)
+
+    def handle(existing_record, fetched, *, trace_logger=None, cancellation_token=None, lease_token=None,
+               job_id=None, run_id="", **redirect_options):
+        from ludora.product_crawler import SkuPage, prepare_item_update_redirect, prepare_sku_update
+
         processor = AdminItemMatcher(
             resolve_admin_api_url(env=env, dotenv_path=env_file), repository,
             internal_api_token=resolve_internal_api_token(env=env, dotenv_path=env_file),
-            trace_logger=trace_logger)
-        return prepare_item_update_redirect(
-            existing_record, fetched, repository, item_classifier=classifier,
-            item_processor=processor, trace_logger=trace_logger, **kwargs)
+            trace_logger=trace_logger, cancellation_token=cancellation_token)
+        if isinstance(fetched, SkuPage):
+            prepare = prepare_sku_update
+            redirect_options = {}
+        else:
+            prepare = prepare_item_update_redirect
+        return prepare(
+            existing_record, fetched, repository, item_classifier=classify,
+            item_processor=processor, trace_logger=trace_logger, cancellation_token=cancellation_token,
+            lease_token=lease_token, job_id=job_id, run_id=run_id, **redirect_options)
 
     return handle
 

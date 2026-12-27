@@ -31,11 +31,12 @@ def page(*variants, slug=URL.split("/")[-1], count=None, nuxt=True, broken_ref=F
         return len(table) - 1
 
     encode(dict(slug="related", variants=[BIG_BOX]))
-    product = table[encode(dict(slug=slug, name="Lying Pirates", variants=list(variants)))]
+    product = table[encode(dict(slug=slug, name="Lying Pirates", variants=list(variants),
+                                descriptionHtml="<p>Juego de dados</p>"))]
     if broken_ref:
         table[product["variants"]][-1] = -1
-    payload = dict(name="Lying Pirates", sku=BIG_BOX["sku"],
-                   offers={"@type": "AggregateOffer", "lowPrice": 990, "highPrice": 2180,
+    payload = dict(name="Lying Pirates", sku=BIG_BOX["sku"], description="Desde $990 en existencia",
+                   offers={"@type": "AggregateOffer", "lowPrice": 990, "highPrice": 2180 if len(variants) > 1 else 990,
                            "offerCount": count if count is not None else len(variants),
                            "availability": "https://schema.org/InStock"})
     payload["@type"] = "Product"
@@ -68,12 +69,23 @@ class ElDuendeVariantTests(unittest.TestCase):
             for row in rows:
                 self.assertEqual(row.identity_sku, row.store_sku)
                 self.assertEqual((row.language, row.currency), ("es", "MXN"))
+                self.assertEqual(row.description, "Juego de dados")
                 self.assertNotIn(next(r.store_sku for r in rows if r != row), json.dumps(row.raw_payload))
                 self.assertEqual((row.item_id, row.listing_status, row.is_boardgame_confirmed), (None, "PENDING", False))
 
     def test_single_valid_entry_retains_opaque_sku(self):
         row, = extract(page(dict(RETAIL, sku=" 001-a.B ")))
         self.assertEqual(row.identity_sku, "001-a.B")
+
+    def test_case_sensitive_skus_and_independent_images_pricing_and_languages(self):
+        a, b = extract(page(dict(RETAIL, sku="AbC", image=None, campaignPrice=dict(amount="450", currency="MXN")),
+                            dict(BIG_BOX, sku="abc", language="en")))
+        self.assertEqual((a.identity_sku, a.price, a.image_url), ("AbC", "450", ""))
+        self.assertEqual((b.identity_sku, b.price, b.language), ("abc", "2180.00", "en"))
+
+    def test_range_without_variant_table_is_not_an_offer(self):
+        with self.assertRaises(InvalidVariantData):
+            extract(page(BIG_BOX, RETAIL, nuxt=False).replace('"offerCount": 2, ', ''))
 
     def test_other_stores_and_ordinary_pages_do_not_split(self):
         self.assertEqual(extract(page(RETAIL, BIG_BOX), URL.replace("www.elduende.com.mx", "example.test")), [])

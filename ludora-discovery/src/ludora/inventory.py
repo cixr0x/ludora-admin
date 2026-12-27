@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Protocol
 
 from ludora.amukiri_discovery import crawl_amukiri_inventory, is_amukiri_store_url
 from ludora.cancellation import CancellationToken
@@ -11,6 +10,7 @@ from ludora.dia_d_discovery import crawl_dia_d_inventory, is_dia_d_store_url
 from ludora.models import DiscoveryItemCandidateRecord
 from ludora.amazon_discovery import crawl_amazon_brand_inventory, crawl_amazon_store_inventory
 from ludora.product_crawler import (
+    ItemCandidateRepository,
     ItemCandidateProcessor,
     ItemClassifier,
     BeforeProductRequest,
@@ -26,44 +26,6 @@ from ludora.update_sitemap import UpdateSitemapChecker
 BROWSER_FETCH_REQUIRED_PLATFORMS = {
     "godaddy_website_builder",
 }
-
-
-class ItemCandidateRepository(Protocol):
-    def item_candidate_exists(self, store_id: int | None, source_url: str) -> bool:
-        ...
-
-    def discovery_url_exists(self, store_id: int | None, source_url: str) -> bool:
-        ...
-
-    def upsert_item_candidate(self, record: DiscoveryItemCandidateRecord) -> object | None:
-        ...
-
-    def observe_discovery_pair(self, store_id: int | None, discovered_url: str, target_url: str) -> bool:
-        ...
-
-    def prepare_discovery_pair(self, record: DiscoveryItemCandidateRecord) -> object | None:
-        ...
-
-    def complete_discovery_pair(self, candidate_id: int, *, activate_if_ready: bool = False, non_boardgame_success: bool = False) -> bool:
-        ...
-
-    def list_confirmed_boardgame_item_candidates(
-        self,
-        limit: int | None = None,
-        store_ids: list[int] | None = None,
-    ) -> list[DiscoveryItemCandidateRecord]:
-        ...
-
-    def update_item_candidate_with_change_log(
-        self,
-        existing_record: DiscoveryItemCandidateRecord,
-        refreshed_record: DiscoveryItemCandidateRecord,
-        *,
-        job_id: int,
-        run_id: str,
-        include_title: bool = True,
-    ) -> object | None:
-        ...
 
 
 def collect_store_inventory(

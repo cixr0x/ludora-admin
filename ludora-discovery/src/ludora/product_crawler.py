@@ -10,7 +10,8 @@ from typing import Protocol
 from urllib.parse import urldefrag, urljoin, urlparse
 
 from ludora.browser_fetch import fetch_product_detail_with_browser
-from ludora.cancellation import CancellationToken, raise_if_cancelled
+from ludora.cancellation import CancellationToken, OperationCancelled, raise_if_cancelled
+from ludora.el_duende_variants import InvalidVariantData, extract_el_duende_variants, is_el_duende_url
 from ludora.hidralistico_discovery import (
     HidralisticoStoreApiFallback,
     discover_hidralistico_listing_candidates,
@@ -21,7 +22,7 @@ from ludora.listing_extraction import extract_listing_candidates
 from ludora.models import DiscoveryItemCandidateRecord
 from ludora.nalua_discovery import NALUA_CATALOG_PATH, discover_nalua_product_urls, is_nalua_store_url
 from ludora.revilo_discovery import REVILO_CATALOG_PATH, discover_revilo_product_urls, is_revilo_store_url
-from ludora.moonlight_discovery import MoonlightDiscoveryProfile, is_moonlight_store_url
+from ludora.moonlight_discovery import MoonlightDiscoveryProfile, StoreDiscoveryAccessStopped, is_moonlight_store_url
 from ludora.odoo_stock import LEGACY_ODOO_COMBINATION_PATH, inspect_odoo_stock_page
 from ludora.discovery_pairs import discovery_url_pair
 from ludora.product_detail_extraction import extract_product_detail_candidate, is_godaddy_product_url
@@ -38,7 +39,8 @@ from ludora.shopify_storefront import (
     shopify_product_handle,
     shopify_storefront_endpoint,
 )
-from ludora.sitemap_discovery import _looks_like_site_protection_challenge, discover_product_urls_from_sitemaps
+from ludora.sitemap_discovery import SiteProtectionBlocked, _looks_like_site_protection_challenge, discover_product_urls_from_sitemaps
+from ludora.sku_identity import VariantReconciliationDeferred
 from ludora.supervised_browser import BrowserFetchFailed
 from ludora.trace import NullTraceLogger, TraceLogger
 from ludora.update_sitemap import SITEMAP_MISSING, UpdateSitemapChecker
@@ -100,7 +102,18 @@ class StoreItemSource(Protocol):
 
 
 class ItemCandidateRepository(Protocol):
-    def item_candidate_exists(self, store_id: int | None, source_url: str) -> bool:
+    def item_candidate_exists(self, store_id: int | None, source_url: str, source_url_origin: str | None = None,
+                              identity_sku: str | None = None) -> bool:
+        ...
+
+    def sku_discovery_urls(self, store_id: int, discovered_urls: set[str] | None = None) -> dict[str, bool]:
+        ...
+
+    def reconcile_url_skus(
+        self, variants: list[DiscoveryItemCandidateRecord], *,
+        existing_record: DiscoveryItemCandidateRecord | None = None, lease_token: str | None = None,
+        job_id: int | None = None, run_id: str = "",
+    ) -> tuple[list[DiscoveryItemCandidateRecord], DiscoveryItemCandidateRecord | None]:
         ...
 
     def discovery_url_exists(self, store_id: int | None, source_url: str) -> bool:
@@ -109,7 +122,8 @@ class ItemCandidateRepository(Protocol):
     def upsert_item_candidate(self, record: DiscoveryItemCandidateRecord) -> object | None:
         ...
 
-    def observe_discovery_pair(self, store_id: int | None, discovered_url: str, target_url: str) -> bool:
+    def observe_discovery_pair(self, store_id: int | None, discovered_url: str, target_url: str,
+                               identity_sku: str | None = None) -> bool:
         ...
 
     def prepare_discovery_pair(self, record: DiscoveryItemCandidateRecord) -> object | None:
@@ -118,7 +132,8 @@ class ItemCandidateRepository(Protocol):
     def complete_discovery_pair(self, candidate_id: int, *, activate_if_ready: bool = False, non_boardgame_success: bool = False) -> bool:
         ...
 
-    def get_completed_discovery_pair_id(self, store_id: int | None, discovered_url: str, target_url: str) -> int | None:
+    def get_completed_discovery_pair_id(self, store_id: int | None, discovered_url: str, target_url: str,
+                                       identity_sku: str | None = None) -> int | None:
         ...
 
     def complete_item_update_redirect(self, existing_record: DiscoveryItemCandidateRecord, candidate_id: int, **kwargs: object) -> object:
@@ -253,6 +268,12 @@ def _check_item_update_redirect(existing: DiscoveryItemCandidateRecord, fetched:
 
 
 @dataclass(frozen=True)
+class SkuPage:
+    """All offers from one verified response. No aggregate candidate can be saved."""
+    variants: list[DiscoveryItemCandidateRecord]
+
+
+@dataclass(frozen=True)
 class PreparedItemUpdateRedirect:
     candidate_id: int
     target_url: str
@@ -273,7 +294,10 @@ def prepare_item_update_redirect(
     before_request: BeforeProductRequest | None = None,
     trace_logger: TraceLogger | None = None,
     cancellation_token: CancellationToken | None = None,
-) -> PreparedItemUpdateRedirect:
+    lease_token: str | None = None,
+    job_id: int | None = None,
+    run_id: str = "",
+) -> PreparedItemUpdateRedirect | DiscoveryItemCandidateRecord:
     """Use discovery extraction and processing, leaving visibility for finalization."""
     trace = trace_logger or NullTraceLogger()
     requested_url = urldefrag(existing_record.source_url).url
@@ -300,13 +324,34 @@ def prepare_item_update_redirect(
             if candidate_id is not None:
                 raise ExistingDiscoveryPair(candidate_id=int(candidate_id), target_url=target)
 
+        sku_target = is_el_duende_url(requested_url) and is_el_duende_url(fetched.url)
+        if existing_record.identity_sku and not sku_target:
+            raise ProductDetailRejectedError("Cannot verify the tracked SKU on an unsupported redirect target")
+        keyed_targets = {}
+        if sku_target and existing_record.store_id is not None and not existing_record.identity_sku:
+            # A URL-only redirect to a known split page can have just one
+            # remaining edition. Unkeyed destinations retain normal redirects.
+            keyed_targets = {url: True for url, keyed in repository.sku_discovery_urls(
+                existing_record.store_id).items() if keyed}
         try:
             candidate = _fetch_detail_candidate(
                 listing_candidate=neutral,
                 source_listing_url=neutral.source_listing_url or requested_url,
                 platform=platform, browser_fetcher=browser_fetcher, initial_fetch=fetched,
                 trace_logger=trace, cancellation_token=cancellation_token,
-                before_request=before_request, on_resolved_discovery_response=observe)
+                before_request=before_request, on_resolved_discovery_response=observe,
+                known_sku_urls=keyed_targets if sku_target else None,
+                require_skus=bool(existing_record.identity_sku))
+            if isinstance(candidate, SkuPage):
+                for row in candidate.variants:
+                    row.source_url_origin, row.source_url = discovery_url_pair(requested_url, row.source_url)
+                    if row.source_url_origin is None:
+                        raise ProductDetailRejectedError("Redirect target returned to the tracked source URL")
+                    row.store_active = False
+                return prepare_sku_update(
+                    existing_record, candidate, repository, item_classifier=item_classifier,
+                    item_processor=item_processor, trace_logger=trace, cancellation_token=cancellation_token,
+                    lease_token=lease_token, job_id=job_id, run_id=run_id)
         except ExistingDiscoveryPair as pair:
             return PreparedItemUpdateRedirect(pair.candidate_id, pair.target_url)
         if not candidate.title or candidate is neutral:
@@ -642,9 +687,23 @@ def crawl_listing_candidates(
 ) -> list[DiscoveryItemCandidateRecord]:
     trace = trace_logger or NullTraceLogger()
     records: list[DiscoveryItemCandidateRecord] = []
+    sku_urls: dict[int, dict[str, bool]] = {}
+    visited: set[tuple[int | None, str]] = set()
     for listing_candidate in listing_candidates:
         raise_if_cancelled(cancellation_token)
-        if repository.discovery_url_exists(listing_candidate.store_id, listing_candidate.source_url):
+        store_id = listing_candidate.store_id
+        source_url = urldefrag(listing_candidate.source_url).url
+        check_skus = is_el_duende_url(source_url)
+        if check_skus:
+            if (store_id, source_url) in visited:
+                continue
+            visited.add((store_id, source_url))
+            if store_id is not None and store_id not in sku_urls:
+                discovered_urls = {urldefrag(row.source_url).url for row in listing_candidates
+                                   if row.store_id == store_id}
+                sku_urls[store_id] = repository.sku_discovery_urls(store_id, discovered_urls)
+        known_skus = sku_urls.get(store_id, {}) if check_skus else {}
+        if repository.discovery_url_exists(store_id, listing_candidate.source_url) and source_url not in known_skus:
             trace.log(
                 "inventory.candidate.skipped_existing",
                 source_url=listing_candidate.source_url,
@@ -683,9 +742,29 @@ def crawl_listing_candidates(
                     trace_logger=trace,
                     cancellation_token=cancellation_token,
                     before_request=before_product_request,
-                    on_resolved_discovery_response=lambda fetched: _observe_resolved_discovery_pair(repository, listing_candidate, fetched.url, trace),
+                    on_resolved_discovery_response=lambda fetched: _observe_resolved_discovery_pair(
+                        repository, listing_candidate, fetched.url, trace),
                     access_profile=access_profile,
+                    known_sku_urls=known_skus,
                 )
+                if isinstance(detail_candidate, SkuPage):
+                    raise_if_cancelled(cancellation_token)
+                    variants = detail_candidate.variants
+                    visited.add((store_id, variants[0].source_url))
+                    pending, _ = repository.reconcile_url_skus(variants)
+                    completed = {
+                        row.store_sku for row in variants
+                        if repository.observe_discovery_pair(store_id, source_url, row.source_url, row.identity_sku)
+                    }
+                    processed, _ = _process_sku_candidates(
+                        [row for row in pending if row.store_sku not in completed], repository,
+                        item_classifier=item_classifier, item_processor=item_processor, trace=trace,
+                        cancellation_token=cancellation_token)
+                    records.extend(processed)
+                    continue
+        except VariantReconciliationDeferred as exc:
+            trace.log("inventory.candidate.sku_deferred", source_url=source_url, store_id=store_id, error=str(exc))
+            continue
         except ExistingDiscoveryPair:
             continue
         except TransientProductFetchError as exc:
@@ -735,6 +814,11 @@ def crawl_listing_candidates(
     return records
 
 
+def _is_sku_processing_error(exc: Exception) -> bool:
+    return isinstance(exc, (ValueError, RuntimeError, OSError)) and not isinstance(
+        exc, (OperationCancelled, SiteProtectionBlocked, StoreDiscoveryAccessStopped, VariantReconciliationDeferred))
+
+
 def prepare_discovery_candidate(
     detail_candidate: DiscoveryItemCandidateRecord,
     repository: ItemCandidateRepository,
@@ -743,13 +827,24 @@ def prepare_discovery_candidate(
     item_processor: ItemCandidateProcessor | None,
     trace_logger: TraceLogger | None = None,
     cancellation_token: CancellationToken | None = None,
+    isolate_sku_errors: bool = False,
 ) -> object | None:
     """Classify, persist a hidden discovery pair, and independently match it."""
     trace = trace_logger or NullTraceLogger()
     raise_if_cancelled(cancellation_token)
-    item_classifier(detail_candidate)
+    try:
+        item_classifier(detail_candidate)
+    except Exception as exc:
+        if not isolate_sku_errors or not _is_sku_processing_error(exc):
+            raise
+        trace.log("inventory.candidate.classification.failed", source_url=detail_candidate.source_url,
+                  identity_sku=detail_candidate.identity_sku, candidate_id=detail_candidate.store_item_id,
+                  error=str(exc))
+        return None
+    raise_if_cancelled(cancellation_token)
     trace.log(
         "inventory.candidate.classified",
+        identity_sku=detail_candidate.identity_sku,
         category_confidence=detail_candidate.category_confidence,
         is_boardgame=detail_candidate.is_boardgame,
         source_url=detail_candidate.source_url,
@@ -760,6 +855,7 @@ def prepare_discovery_candidate(
     candidate_id = getattr(upsert_result, "candidate_id", None)
     trace.log(
         "inventory.candidate.upsert.completed",
+        identity_sku=detail_candidate.identity_sku,
         candidate_id=candidate_id,
         created=getattr(upsert_result, "created", None),
         should_process=getattr(upsert_result, "should_process", None),
@@ -770,6 +866,7 @@ def prepare_discovery_candidate(
     if item_processor is not None and getattr(upsert_result, "should_process", False):
         trace.log(
             "inventory.candidate.process.start",
+            identity_sku=detail_candidate.identity_sku,
             candidate_id=candidate_id,
             source_url=detail_candidate.source_url,
             store_id=detail_candidate.store_id,
@@ -780,21 +877,88 @@ def prepare_discovery_candidate(
         except Exception as exc:
             trace.log(
                 "inventory.candidate.process.failed",
+                identity_sku=detail_candidate.identity_sku,
                 candidate_id=candidate_id,
                 error=str(exc),
                 source_url=detail_candidate.source_url,
                 store_id=detail_candidate.store_id,
                 title=detail_candidate.title,
             )
+            if isolate_sku_errors and _is_sku_processing_error(exc):
+                return None
             raise
         trace.log(
             "inventory.candidate.process.completed",
+            identity_sku=detail_candidate.identity_sku,
             candidate_id=candidate_id,
             source_url=detail_candidate.source_url,
             store_id=detail_candidate.store_id,
             title=detail_candidate.title,
         )
     return upsert_result
+
+
+def _process_sku_candidates(
+    pending: list[DiscoveryItemCandidateRecord], repository: ItemCandidateRepository, *,
+    item_classifier: ItemClassifier, item_processor: ItemCandidateProcessor | None,
+    trace: TraceLogger, cancellation_token: CancellationToken | None,
+    redirect_sku: str | None = None,
+) -> tuple[list[DiscoveryItemCandidateRecord], PreparedItemUpdateRedirect | None]:
+    """Run normal discovery per ID. Only the claimed redirect waits for finalization."""
+    processed = []
+    redirect = None
+    if redirect_sku is not None:
+        # Keep the interval between preparing the claimed pair and finalizing
+        # its lease short, even if another edition takes a long time to match.
+        pending = sorted(pending, key=lambda row: row.identity_sku == redirect_sku)
+    for row in pending:
+        result = prepare_discovery_candidate(
+            row, repository, item_classifier=item_classifier, item_processor=item_processor, trace_logger=trace,
+            cancellation_token=cancellation_token, isolate_sku_errors=True)
+        if result is None:
+            continue
+        raise_if_cancelled(cancellation_token)
+        candidate_id = int(getattr(result, "candidate_id"))
+        activate = bool(getattr(result, "activate_if_ready", False))
+        if redirect_sku is not None and row.identity_sku == redirect_sku:
+            redirect = PreparedItemUpdateRedirect(candidate_id, row.source_url, activate, not row.is_boardgame)
+        else:
+            repository.complete_discovery_pair(candidate_id, activate_if_ready=activate,
+                                               non_boardgame_success=not row.is_boardgame)
+        processed.append(row)
+    return processed, redirect
+
+
+def prepare_sku_update(
+    existing_record: DiscoveryItemCandidateRecord, page: SkuPage, repository: ItemCandidateRepository, *,
+    item_classifier: ItemClassifier, item_processor: ItemCandidateProcessor,
+    trace_logger: TraceLogger | None = None, cancellation_token: CancellationToken | None = None,
+    lease_token: str | None = None, job_id: int | None = None, run_id: str = "",
+) -> DiscoveryItemCandidateRecord | PreparedItemUpdateRedirect:
+    trace = trace_logger or NullTraceLogger()
+    raise_if_cancelled(cancellation_token)
+    pending, refreshed = repository.reconcile_url_skus(
+        page.variants, existing_record=existing_record, lease_token=lease_token, job_id=job_id, run_id=run_id)
+    target = page.variants[0].source_url
+    redirected = _is_redirected_product_url(existing_record.source_url, target)
+    processed, pair = _process_sku_candidates(
+        pending, repository, item_classifier=item_classifier, item_processor=item_processor,
+        trace=trace, cancellation_token=cancellation_token,
+        redirect_sku=existing_record.identity_sku if redirected and refreshed is None else None)
+    trace.log("item_update.sku_page", source_url=target, store_item_id=existing_record.store_item_id,
+              identity_sku=existing_record.identity_sku, offers=len(page.variants), processed=len(processed))
+    if refreshed is not None:
+        # Reconciliation has re-read and preserved the current review state
+        # and may have explicitly hidden an unidentifiable legacy record.
+        return refreshed
+    if pair is not None:
+        return pair
+    if redirected:
+        completed = repository.get_completed_discovery_pair_id(
+            existing_record.store_id, existing_record.source_url, target, existing_record.identity_sku)
+        if completed is not None:
+            return PreparedItemUpdateRedirect(completed, target)
+    raise VariantReconciliationDeferred(f"Could not complete SKU refresh for {existing_record.store_item_id}")
 
 
 def update_confirmed_store_item_details(
@@ -810,7 +974,7 @@ def update_confirmed_store_item_details(
     trace_logger: TraceLogger | None = None,
     request_throttle: PerHostRequestThrottle | None = None,
     request_headers_provider: RequestHeadersProvider | None = None,
-    redirect_handler: Callable[..., PreparedItemUpdateRedirect] | None = None,
+    redirect_handler: Callable[..., PreparedItemUpdateRedirect | DiscoveryItemCandidateRecord] | None = None,
     sitemap_checker: UpdateSitemapChecker | None = None,
 ) -> StoreItemUpdateRecords:
     raise_if_cancelled(cancellation_token)
@@ -852,6 +1016,18 @@ def update_confirmed_store_item_details(
         update_candidates = list(repository.list_confirmed_boardgame_item_candidates(
             limit=limit, store_ids=store_ids, **recovery_options,
         ))
+        # Continuous claims are URL-scoped by the repository. Manual jobs may
+        # receive all siblings, including an unavailable one before a live one.
+        by_url: dict[tuple[int | None, str], DiscoveryItemCandidateRecord] = {}
+        for row in update_candidates:
+            if row.identity_sku:
+                key = (row.store_id, row.source_url)
+                previous = by_url.get(key)
+                if previous is None or (previous.availability == "unavailable" and row.availability != "unavailable"):
+                    by_url[key] = row
+        if by_url:
+            update_candidates = [row for row in update_candidates if not row.identity_sku
+                                 or by_url[(row.store_id, row.source_url)] is row]
         trace.log(
             "item_update.candidates.loaded",
             browser_fetch_enabled=browser_fetch_enabled,
@@ -982,23 +1158,33 @@ def update_confirmed_store_item_details(
                             request_headers_provider=item_request_headers_provider,
                         )
                     except ProductDetailRedirect as redirect:
+                        refreshed_record = redirect.fetched
+                    reconciled = isinstance(refreshed_record, (FetchResult, SkuPage))
+                    if reconciled:
                         if redirect_handler is None:
                             from ludora.operations import create_item_update_redirect_handler
 
                             redirect_handler = create_item_update_redirect_handler(repository)
-                        pair = redirect_handler(
-                            existing_record, redirect.fetched, platform=platform,
+                        refreshed_record = redirect_handler(
+                            existing_record, refreshed_record, platform=platform,
                             browser_fetcher=browser_fetcher if browser_fetch_enabled else None,
                             before_request=request_waiter, trace_logger=trace,
-                            item_title_extractor=item_title_extractor, cancellation_token=cancellation_token)
+                            item_title_extractor=item_title_extractor, cancellation_token=cancellation_token,
+                            job_id=job_id, run_id=run_id or "")
+                    if isinstance(refreshed_record, PreparedItemUpdateRedirect):
                         update_result = finalize_item_update_redirect(
-                            repository, existing_record, pair, job_id=job_id, run_id=run_id,
+                            repository, existing_record, refreshed_record, job_id=job_id, run_id=run_id,
                             trace_logger=trace, cancellation_token=cancellation_token)
                         if getattr(update_result, "changed", False):
                             records.updated_items += 1
                         records.append(existing_record)
                         _persist_store_item_update_progress(repository, job_id, records)
                         continue
+                except VariantReconciliationDeferred as exc:
+                    trace.log("item_update.item.sku_deferred", **item_trace_fields, error=str(exc))
+                    records.append(existing_record)
+                    _persist_store_item_update_progress(repository, job_id, records)
+                    continue
                 except TransientProductFetchError as exc:
                     if exc.status_code == 429:
                         cooldown_seconds = resolved_request_throttle.start_cooldown(
@@ -1081,13 +1267,14 @@ def update_confirmed_store_item_details(
                     raise
                 raise_if_cancelled(cancellation_token)
                 try:
-                    _prepare_refreshed_titles(
-                        existing_record,
-                        refreshed_record,
-                        platform=platform,
-                        item_title_extractor=item_title_extractor,
-                    )
-                    _preserve_confirmed_item_state(refreshed_record, existing_record)
+                    if not reconciled:
+                        _prepare_refreshed_titles(
+                            existing_record,
+                            refreshed_record,
+                            platform=platform,
+                            item_title_extractor=item_title_extractor,
+                        )
+                        _preserve_confirmed_item_state(refreshed_record, existing_record)
                     if run_id:
                         if job_id is None:
                             raise ValueError("job id is required to log update changes")
@@ -1172,8 +1359,8 @@ def refresh_confirmed_store_item_candidate(
     before_request: Callable[[str], None] | None = None,
     request_headers_provider: RequestHeadersProvider | None = None,
     on_successful_page_fetch: Callable[[str], None] | None = None,
-) -> DiscoveryItemCandidateRecord:
-    """Fetch and normalize one confirmed store item without persisting it.
+) -> DiscoveryItemCandidateRecord | SkuPage:
+    """Fetch one product URL without persisting it. Verified shared pages stay grouped.
 
     ``on_successful_page_fetch`` observes redirect-resolved HTML page fetches only.
     Shopify Storefront GraphQL refreshes do not invoke it.
@@ -1209,6 +1396,8 @@ def refresh_confirmed_store_item_candidate(
             amazon_browser_fetch_max_attempts=AMAZON_UPDATE_BROWSER_FETCH_ATTEMPTS,
         )
     raise_if_cancelled(cancellation_token)
+    if isinstance(refreshed_record, SkuPage):
+        return refreshed_record
     _prepare_refreshed_titles(
         existing_record,
         refreshed_record,
@@ -1843,7 +2032,9 @@ def _fetch_detail_candidate(
     on_resolved_discovery_response: Callable[[FetchResult], None] | None = None,
     initial_fetch: FetchResult | None = None,
     access_profile: MoonlightDiscoveryProfile | None = None,
-) -> DiscoveryItemCandidateRecord:
+    known_sku_urls: Mapping[str, bool] | None = None,
+    require_skus: bool = False,
+) -> DiscoveryItemCandidateRecord | SkuPage:
     trace = trace_logger or NullTraceLogger()
     amazon_detail_request = platform.strip().casefold() in AMAZON_STORE_PLATFORMS
     store_item_update_request = detect_removed
@@ -1909,26 +2100,41 @@ def _fetch_detail_candidate(
 
     invalid_redirect_target = False
     resolved_discovery_response = None
+    # El Duende identity is not known until the final page has been decoded.
+    # Its ordinary single-product responses still reach the final observer.
+    observe_early = on_resolved_discovery_response if not is_el_duende_url(listing_candidate.source_url) else None
     if not detect_removed and fetched_detail is not None:
         invalid_redirect_target = not _valid_discovery_response(fetched_detail, listing_candidate.source_url, amazon_detail_request=amazon_detail_request)
         if invalid_redirect_target:
             fetched_detail = None
             static_fetch_failed = True
-        elif on_resolved_discovery_response is not None and (_has_product_page_evidence(fetched_detail.text) or amazon_detail_request):
-            on_resolved_discovery_response(fetched_detail)
+        elif observe_early is not None and (_has_product_page_evidence(fetched_detail.text) or amazon_detail_request):
+            observe_early(fetched_detail)
             resolved_discovery_response = fetched_detail
 
-    detail_candidate = (
-        _extract_fetched_detail_candidate(
-            fetched_detail=fetched_detail,
-            listing_candidate=listing_candidate,
-            source_listing_url=source_listing_url,
-            platform=platform,
-            item_detail_extractor=item_detail_extractor,
-        )
-        if fetched_detail is not None
-        else None
-    )
+    invalid_variants = None
+
+    def extract(response: FetchResult) -> DiscoveryItemCandidateRecord | SkuPage | None:
+        # Static and browser responses follow exactly the same validation. A
+        # partial table may retry in the browser, never via a listing fallback.
+        nonlocal invalid_variants
+        try:
+            return _extract_fetched_detail_candidate(
+                fetched_detail=response, listing_candidate=listing_candidate,
+                source_listing_url=source_listing_url, platform=platform,
+                item_detail_extractor=item_detail_extractor, known_sku_urls=known_sku_urls,
+                require_skus=require_skus, updating=detect_removed,
+                allow_variants=initial_fetch is None or known_sku_urls is not None,
+            )
+        except InvalidVariantData as exc:
+            invalid_variants = exc
+            trace.log("inventory.candidate.invalid_variants", source_url=response.url, error=str(exc),
+                      store_id=listing_candidate.store_id, store_item_id=listing_candidate.store_item_id)
+            return None
+
+    detail_candidate = extract(fetched_detail) if fetched_detail is not None else None
+    if isinstance(detail_candidate, SkuPage):
+        return detail_candidate
 
     detail_page = fetched_detail
 
@@ -2024,8 +2230,8 @@ def _fetch_detail_candidate(
             invalid_redirect_target = not _valid_discovery_response(fetched_detail, listing_candidate.source_url, amazon_detail_request=amazon_detail_request)
             if invalid_redirect_target:
                 fetched_detail = None
-            elif on_resolved_discovery_response is not None and (_has_product_page_evidence(fetched_detail.text) or amazon_detail_request):
-                on_resolved_discovery_response(fetched_detail)
+            elif observe_early is not None and (_has_product_page_evidence(fetched_detail.text) or amazon_detail_request):
+                observe_early(fetched_detail)
                 resolved_discovery_response = fetched_detail
         if fetched_detail is not None:
             trace.log(
@@ -2039,13 +2245,9 @@ def _fetch_detail_candidate(
                 store_id=listing_candidate.store_id,
                 store_item_id=listing_candidate.store_item_id,
             )
-            browser_detail_candidate = _extract_fetched_detail_candidate(
-                fetched_detail=fetched_detail,
-                listing_candidate=listing_candidate,
-                source_listing_url=source_listing_url,
-                platform=platform,
-                item_detail_extractor=item_detail_extractor,
-            )
+            browser_detail_candidate = extract(fetched_detail)
+            if isinstance(browser_detail_candidate, SkuPage):
+                return browser_detail_candidate
             if browser_detail_candidate is not None:
                 detail_candidate = browser_detail_candidate
                 detail_page = fetched_detail
@@ -2096,6 +2298,11 @@ def _fetch_detail_candidate(
             f"{status_suffix}{amazon_browser_failure_suffix}{browser_failure_suffix}"
         )
 
+    if invalid_variants is not None:
+        raise TransientProductFetchError(
+            f"Could not verify SKU offers for {listing_candidate.source_url}: {invalid_variants}",
+            status_code=last_failure_status_code, retry_after_seconds=last_failure_retry_after_seconds,
+        )
     if detail_candidate is None:
         if odoo_update and detail_page is not None and inspect_odoo_stock_page(detail_page.text).advertises_stock:
             raise TransientProductFetchError(f"No Odoo product details were extracted: {listing_candidate.source_url}")
@@ -2396,20 +2603,49 @@ def _extract_fetched_detail_candidate(
     source_listing_url: str,
     platform: str,
     item_detail_extractor: ItemDetailExtractor | None,
-) -> DiscoveryItemCandidateRecord | None:
+    known_sku_urls: Mapping[str, bool] | None = None,
+    require_skus: bool = False,
+    updating: bool = False,
+    allow_variants: bool = True,
+) -> DiscoveryItemCandidateRecord | SkuPage | None:
     if item_detail_extractor is not None:
-        return item_detail_extractor(
+        detail = item_detail_extractor(
             fetched_detail.text,
             fetched_detail.url,
             listing_candidate.store_id,
             source_listing_url,
         )
-    return _extract_refresh_detail_candidate(
-        fetched_detail=fetched_detail,
-        listing_candidate=listing_candidate,
-        source_listing_url=source_listing_url,
-        platform=platform,
-    )
+    else:
+        detail = _extract_refresh_detail_candidate(
+            fetched_detail=fetched_detail,
+            listing_candidate=listing_candidate,
+            source_listing_url=source_listing_url,
+            platform=platform,
+        )
+    if not allow_variants or not is_el_duende_url(listing_candidate.source_url):
+        return detail
+    origin, target = discovery_url_pair(listing_candidate.source_url, fetched_detail.url)
+    known = known_sku_urls or {}
+    keyed = bool(require_skus or listing_candidate.identity_sku or known.get(target) or known.get(origin or target))
+    base = detail or DiscoveryItemCandidateRecord(listing_candidate.store_id, target, "",
+                                                  source_listing_url=source_listing_url)
+    variants = extract_el_duende_variants(fetched_detail.text, base)
+    if not variants:
+        if keyed:
+            raise InvalidVariantData("Missing verified offers for a SKU-based URL")
+        return detail
+    if len(variants) == 1 and not keyed:
+        # Ordinary URLs remain URL-only. A verified raw SKU change needs a
+        # comparison with historical SKUs before applying the new price.
+        old_sku = listing_candidate.store_sku.strip()
+        if target not in known and origin not in known and not (updating and old_sku and variants[0].store_sku != old_sku):
+            return detail
+        variants[0].identity_sku = None
+        variants[0].title = variants[0].original_title = base.title or variants[0].title
+    for row in variants:
+        row.source_url = target
+        row.source_url_origin = origin
+    return SkuPage(variants)
 
 
 def _fetch_static_product_detail(

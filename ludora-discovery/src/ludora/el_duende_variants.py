@@ -5,9 +5,11 @@ import json
 import re
 from collections import Counter
 from decimal import Decimal
+from html import unescape
 from urllib.parse import unquote, urljoin, urlparse
 
 from ludora.models import DiscoveryItemCandidateRecord
+from ludora.product_detail_extraction import ProductDetailParser, _extract_json_ld_product
 
 
 class InvalidVariantData(ValueError):
@@ -15,7 +17,10 @@ class InvalidVariantData(ValueError):
 
 
 def is_el_duende_url(url: str) -> bool:
-    return urlparse(url).hostname in {"www.elduende.com.mx", "elduende.com.mx"}
+    try:
+        return urlparse(url).hostname in {"www.elduende.com.mx", "elduende.com.mx"}
+    except ValueError:
+        return False
 
 
 _NUXT = re.compile(r"""<script\b[^>]*\bid\s*=\s*['"]__NUXT_DATA__['"][^>]*>(.*?)</script\s*>""", re.I | re.S)
@@ -28,6 +33,10 @@ def extract_el_duende_variants(
     if not is_el_duende_url(base.source_url):
         return []
     product = base.raw_payload.get("json_ld")
+    if not product and "application/ld+json" in html:
+        parser = ProductDetailParser(base.source_url)
+        parser.feed(html)
+        product = _extract_json_ld_product(parser.json_ld_scripts, product_url=base.source_url)
     offers = product.get("offers") if isinstance(product, dict) else None
     count = offers.get("offerCount") if isinstance(offers, dict) else None
     if isinstance(offers, list):
@@ -35,9 +44,12 @@ def extract_el_duende_variants(
     if count is not None and not re.fullmatch(r"\d{1,6}", str(count)):
         raise InvalidVariantData("Invalid advertised offer count")
     advertised = int(count) if count is not None else None
+    price_range = isinstance(offers, dict) and offers.get("lowPrice") is not None and (
+        offers.get("highPrice") is not None and offers["highPrice"] != offers["lowPrice"])
+    expects_multiple = (advertised or 0) > 1 or price_range
     script = _NUXT.search(html)
     if script is None:
-        if (advertised or 0) > 1 or "__NUXT_DATA__" in html:
+        if expects_multiple or "__NUXT_DATA__" in html:
             raise InvalidVariantData("Missing El Duende variants")
         return []
     try:
@@ -59,18 +71,23 @@ def extract_el_duende_variants(
 
     slug = unquote(urlparse(base.source_url).path.rstrip("/").rsplit("/", 1)[-1])
     products = [entry for entry in table if isinstance(entry, dict) and "variants" in entry]
-    if not products and not (advertised or 0) > 1:
+    if not products and not expects_multiple:
         return []
     matches = [entry for entry in products if field(entry, "slug") == slug]
     if len(matches) != 1:
         raise InvalidVariantData("Expected exactly one product matching the fetched slug")
     current = matches[0]
     refs = field(current, "variants")
-    if not isinstance(refs, list) or not refs or (advertised is not None and advertised != len(refs)):
+    if (not isinstance(refs, list) or not refs or (advertised is not None and advertised != len(refs))
+            or (expects_multiple and len(refs) < 2)):
         raise InvalidVariantData("Incomplete El Duende variant list")
     name = _text(field(current, "name")) or base.title
     if not name:
         raise InvalidVariantData("Missing product name")
+    # The JSON-LD summary often includes the cheapest price and page-wide stock.
+    # Prefer the shared product description without that commercial summary.
+    description = _text(field(current, "descriptionHtml"))
+    description = " ".join(unescape(re.sub(r"<[^>]+>", " ", description)).split()) or base.description
 
     records = []
     seen: set[str] = set()
@@ -88,7 +105,9 @@ def extract_el_duende_variants(
         in_stock = field(entry, "inStock")
         if type(stock) is not int or stock < 0 or (in_stock is not None and in_stock is not (stock > 0)):
             raise InvalidVariantData(f"Missing or inconsistent stock for {sku}")
-        price = field(entry, "campaignPrice") or field(entry, "price")
+        price = field(entry, "campaignPrice")
+        if price is None:
+            price = field(entry, "price")
         if not isinstance(price, dict):
             raise InvalidVariantData(f"Missing price for {sku}")
         amount = str(field(price, "amount")).strip()
@@ -112,7 +131,7 @@ def extract_el_duende_variants(
         records.append(DiscoveryItemCandidateRecord(
             store_id=base.store_id, source_url=base.source_url, source_listing_url=base.source_listing_url,
             source_url_origin=base.source_url_origin, title=title, item_type=base.item_type,
-            description=base.description, publisher=_text(evidence["brandName"]) or base.publisher,
+            description=description, publisher=_text(evidence["brandName"]) or base.publisher,
             min_players=base.min_players, max_players=base.max_players, min_minutes=base.min_minutes,
             max_minutes=base.max_minutes, min_age=base.min_age,
             language=language, language_evidence=language, language_source="el_duende_variant" if language else "",
