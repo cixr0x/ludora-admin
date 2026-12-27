@@ -54,8 +54,9 @@ class Repository:
         return self.get_completed_discovery_pair_id(store_id, source_url, target_url, identity_sku) is not None
 
     def get_completed_discovery_pair_id(self, store_id, source_url, target_url, identity_sku=None):
+        origin = source_url if source_url != target_url else None
         return next((i for i, r in self.rows.items() if r.source_url == target_url and r.identity_sku == identity_sku
-                     and r.processed_at and not r.processing_error), None)
+                     and r.source_url_origin == origin and r.processed_at and not r.processing_error), None)
 
     def reconcile_url_skus(self, variants, *, existing_record=None, **kwargs):
         self.groups.append((variants, existing_record, kwargs))
@@ -66,14 +67,17 @@ class Repository:
             self.rows[previous.store_item_id] = current
             if previous is existing_record:
                 refreshed = current
-        if existing_record and existing_record.source_url != target and not any(
-                row.identity_sku == existing_record.identity_sku for row in variants):
-            refreshed = replace(existing_record, availability="unavailable")
+        if existing_record and existing_record.source_url != target:
+            match = next((row for row in variants if row.store_sku == existing_record.store_sku), None)
+            if match:
+                existing_record.identity_sku = match.identity_sku
+            else:
+                refreshed = replace(existing_record, availability="unavailable")
         return snapshot.pending, refreshed
 
     def prepare_discovery_pair(self, row):
         previous = next((r for r in self.rows.values() if r.source_url == row.source_url
-                         and r.identity_sku == row.identity_sku), None)
+                         and r.source_url_origin == row.source_url_origin and r.identity_sku == row.identity_sku), None)
         candidate_id = previous.store_item_id if previous else max(self.rows, default=0) + 1
         row.store_item_id = candidate_id
         self.rows[candidate_id] = row
@@ -271,6 +275,67 @@ class SkuCrawlTests(unittest.TestCase):
                          (RETAIL["sku"], "unavailable"))
         self.assertEqual(self.matched, [BIG_BOX["sku"]])
         self.assertEqual(repo.rows[51].price, "2180.00")
+
+    def test_corrected_upc_stays_unkeyed_on_later_refreshes_despite_truncated_json_ld(self):
+        html = page(dict(RETAIL, sku="035756007003")).replace(BIG_BOX["sku"], "35756007003")
+        repo = Repository(replace(item(), store_sku="35756007003"))
+        for _ in range(2):
+            self.update(repo, html)
+            self.assertFalse(repo.failed)
+            self.assertEqual((repo.rows[50].store_sku, repo.rows[50].identity_sku), ("035756007003", None))
+        self.assertFalse(self.classified)
+        self.assertEqual(len(repo.written), 2)
+
+    def test_manual_redirect_skips_already_reconciled_destination_in_queue(self):
+        for destination in ((RETAIL, BIG_BOX), (BIG_BOX,), (RETAIL,)):
+            with self.subTest(destination=destination):
+                repo = Repository(item(RETAIL["sku"], OLD),
+                                  replace(item(destination[0]["sku"]), store_item_id=51))
+                self.update(repo, page(*destination), manual=True)
+                self.assertEqual(len(repo.groups), 1)
+                self.assertEqual(repo.rows[51].price, destination[0]["price"]["amount"])
+                if RETAIL in destination:
+                    self.assertEqual(repo.redirects[0][1].store_sku, RETAIL["sku"])
+                    self.assertEqual(repo.redirects[0][1].source_url_origin, OLD)
+                else:
+                    self.assertFalse(repo.redirects)
+
+    def test_redirect_lookup_checks_only_the_destination(self):
+        repo = Repository(item(None, OLD), replace(item(RETAIL["sku"]), store_item_id=51))
+        repo.sku_discovery_urls = Mock(wraps=repo.sku_discovery_urls)
+        self.update(repo, page(RETAIL))
+        repo.sku_discovery_urls.assert_called_once_with(24, {URL})
+        self.assertEqual(repo.redirects[0][1].identity_sku, RETAIL["sku"])
+
+    def test_manual_redirect_that_could_not_reconcile_does_not_skip_destination(self):
+        repo = Repository(item(RETAIL["sku"], OLD), replace(item(RETAIL["sku"]), store_item_id=51))
+        reconcile = repo.reconcile_url_skus
+
+        def defer_origin(variants, *, existing_record, **kwargs):
+            if existing_record.source_url == OLD:
+                raise VariantReconciliationDeferred("busy")
+            return reconcile(variants, existing_record=existing_record, **kwargs)
+
+        repo.reconcile_url_skus = defer_origin
+        with patch("ludora.product_crawler.fetch_html", return_value=FetchResult(URL, page(RETAIL))) as fetch:
+            update_confirmed_store_item_details(
+                repo, request_throttle=Mock(cooldown_remaining=Mock(return_value=0.0)))
+        self.assertEqual([call.args[0] for call in fetch.call_args_list], [OLD, URL])
+        self.assertEqual(repo.written[0].store_item_id, 51)
+
+    def test_reconciled_single_target_with_url_identity_waits_for_redirect_finalization(self):
+        repo = Repository(item(RETAIL["sku"], OLD))
+
+        def keep_single_unkeyed(variants, *, existing_record, **kwargs):
+            variants[0].identity_sku = existing_record.identity_sku = None
+            return variants, None
+
+        repo.reconcile_url_skus = keep_single_unkeyed
+        repo.complete_discovery_pair = Mock(wraps=repo.complete_discovery_pair)
+        self.update(repo, page(RETAIL), manual=True)
+        repo.complete_discovery_pair.assert_not_called()
+        self.assertEqual(repo.redirects[0][1].store_sku, RETAIL["sku"])
+        self.assertTrue(repo.redirects[0][2]["activate_if_ready"])
 
     def test_unidentifiable_generic_row_stays_hidden_in_both_update_paths(self):
         for manual in (True, False):

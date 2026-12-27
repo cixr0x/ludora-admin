@@ -292,6 +292,7 @@ def prepare_item_update_redirect(
     browser_fetcher: Callable[[str], FetchResult | None] | None = None,
     item_title_extractor: ItemTitleExtractor | None = None,
     before_request: BeforeProductRequest | None = None,
+    on_reconciled_target: Callable[[str], None] | None = None,
     trace_logger: TraceLogger | None = None,
     cancellation_token: CancellationToken | None = None,
     lease_token: str | None = None,
@@ -332,7 +333,7 @@ def prepare_item_update_redirect(
             # A URL-only redirect to a known split page can have just one
             # remaining edition. Unkeyed destinations retain normal redirects.
             keyed_targets = {url: True for url, keyed in repository.sku_discovery_urls(
-                existing_record.store_id).items() if keyed}
+                existing_record.store_id, {neutral.source_url}).items() if keyed}
         try:
             candidate = _fetch_detail_candidate(
                 listing_candidate=neutral,
@@ -348,10 +349,13 @@ def prepare_item_update_redirect(
                     if row.source_url_origin is None:
                         raise ProductDetailRejectedError("Redirect target returned to the tracked source URL")
                     row.store_active = False
-                return prepare_sku_update(
+                prepared = prepare_sku_update(
                     existing_record, candidate, repository, item_classifier=item_classifier,
                     item_processor=item_processor, trace_logger=trace, cancellation_token=cancellation_token,
                     lease_token=lease_token, job_id=job_id, run_id=run_id)
+                if on_reconciled_target is not None:
+                    on_reconciled_target(candidate.variants[0].source_url)
+                return prepared
         except ExistingDiscoveryPair as pair:
             return PreparedItemUpdateRedirect(pair.candidate_id, pair.target_url)
         if not candidate.title or candidate is neutral:
@@ -910,7 +914,7 @@ def _process_sku_candidates(
     if redirect_sku is not None:
         # Keep the interval between preparing the claimed pair and finalizing
         # its lease short, even if another edition takes a long time to match.
-        pending = sorted(pending, key=lambda row: row.identity_sku == redirect_sku)
+        pending = sorted(pending, key=lambda row: row.store_sku == redirect_sku)
     for row in pending:
         result = prepare_discovery_candidate(
             row, repository, item_classifier=item_classifier, item_processor=item_processor, trace_logger=trace,
@@ -920,7 +924,7 @@ def _process_sku_candidates(
         raise_if_cancelled(cancellation_token)
         candidate_id = int(getattr(result, "candidate_id"))
         activate = bool(getattr(result, "activate_if_ready", False))
-        if redirect_sku is not None and row.identity_sku == redirect_sku:
+        if redirect_sku is not None and row.store_sku == redirect_sku:
             redirect = PreparedItemUpdateRedirect(candidate_id, row.source_url, activate, not row.is_boardgame)
         else:
             repository.complete_discovery_pair(candidate_id, activate_if_ready=activate,
@@ -941,10 +945,16 @@ def prepare_sku_update(
         page.variants, existing_record=existing_record, lease_token=lease_token, job_id=job_id, run_id=run_id)
     target = page.variants[0].source_url
     redirected = _is_redirected_product_url(existing_record.source_url, target)
+    redirect_sku = None
+    if redirected and refreshed is None:
+        # The destination can retain URL-only identity for a single proven
+        # offer. Defer that exact offer until the original lease is finalized.
+        redirect_sku = existing_record.identity_sku
+        if redirect_sku is None and len(page.variants) == 1:
+            redirect_sku = page.variants[0].store_sku
     processed, pair = _process_sku_candidates(
         pending, repository, item_classifier=item_classifier, item_processor=item_processor,
-        trace=trace, cancellation_token=cancellation_token,
-        redirect_sku=existing_record.identity_sku if redirected and refreshed is None else None)
+        trace=trace, cancellation_token=cancellation_token, redirect_sku=redirect_sku)
     trace.log("item_update.sku_page", source_url=target, store_item_id=existing_record.store_item_id,
               identity_sku=existing_record.identity_sku, offers=len(page.variants), processed=len(processed))
     if refreshed is not None:
@@ -1056,6 +1066,7 @@ def update_confirmed_store_item_details(
 
         cooldown_candidates: list[DiscoveryItemCandidateRecord] = []
         retry_candidates: list[DiscoveryItemCandidateRecord] = []
+        reconciled_targets: set[tuple[int | None, str]] = set()
         # Later pool entries reference lists populated during the earlier passes.
         candidate_pools = (
             ("normal", update_candidates, True),
@@ -1071,6 +1082,8 @@ def update_confirmed_store_item_details(
             )
             for item_index, existing_record in enumerate(candidate_pool, start=1):
                 raise_if_cancelled(cancellation_token)
+                if (existing_record.store_id, urldefrag(existing_record.source_url).url) in reconciled_targets:
+                    continue
                 platform = store_platforms.get(existing_record.store_id, "").strip().casefold()
                 item_trace_fields = _store_item_trace_fields(
                     existing_record,
@@ -1170,6 +1183,7 @@ def update_confirmed_store_item_details(
                             browser_fetcher=browser_fetcher if browser_fetch_enabled else None,
                             before_request=request_waiter, trace_logger=trace,
                             item_title_extractor=item_title_extractor, cancellation_token=cancellation_token,
+                            on_reconciled_target=lambda url: reconciled_targets.add((existing_record.store_id, url)),
                             job_id=job_id, run_id=run_id or "")
                     if isinstance(refreshed_record, PreparedItemUpdateRedirect):
                         update_result = finalize_item_update_redirect(
@@ -2638,7 +2652,9 @@ def _extract_fetched_detail_candidate(
         # Ordinary URLs remain URL-only. A verified raw SKU change needs a
         # comparison with historical SKUs before applying the new price.
         old_sku = listing_candidate.store_sku.strip()
-        if target not in known and origin not in known and not (updating and old_sku and variants[0].store_sku != old_sku):
+        verified_sku = variants[0].store_sku
+        mismatch = updating and old_sku and (verified_sku != old_sku or verified_sku != base.store_sku.strip())
+        if target not in known and origin not in known and not mismatch:
             return detail
         variants[0].identity_sku = None
         variants[0].title = variants[0].original_title = base.title or variants[0].title
