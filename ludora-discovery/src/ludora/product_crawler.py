@@ -916,9 +916,14 @@ def _process_sku_candidates(
         # its lease short, even if another edition takes a long time to match.
         pending = sorted(pending, key=lambda row: row.store_sku == redirect_sku)
     for row in pending:
-        result = prepare_discovery_candidate(
-            row, repository, item_classifier=item_classifier, item_processor=item_processor, trace_logger=trace,
-            cancellation_token=cancellation_token, isolate_sku_errors=True)
+        try:
+            result = prepare_discovery_candidate(
+                row, repository, item_classifier=item_classifier, item_processor=item_processor, trace_logger=trace,
+                cancellation_token=cancellation_token, isolate_sku_errors=True)
+        except VariantReconciliationDeferred as exc:
+            trace.log("inventory.candidate.sku_deferred", source_url=row.source_url, store_id=row.store_id,
+                      identity_sku=row.identity_sku, candidate_id=row.store_item_id, error=str(exc))
+            continue
         if result is None:
             continue
         raise_if_cancelled(cancellation_token)

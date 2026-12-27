@@ -219,6 +219,20 @@ class SkuCrawlTests(unittest.TestCase):
         self.assertFalse(repo.written or self.classified)
         self.assertEqual(repo.failed[-1]["error"], "busy")
 
+    def test_concurrent_upsert_defers_only_the_affected_sku(self):
+        repo = Repository()
+        prepare = repo.prepare_discovery_pair
+
+        def overlap(row):
+            if row.identity_sku == BIG_BOX["sku"]:
+                raise VariantReconciliationDeferred("another worker acquired this SKU")
+            return prepare(row)
+
+        repo.prepare_discovery_pair = overlap
+        rows = self.discover(repo, page(BIG_BOX, RETAIL))
+        self.assertEqual(self.matched, [RETAIL["sku"]])
+        self.assertEqual([row.identity_sku for row in rows], [RETAIL["sku"]])
+
     def test_discovered_redirect_and_destination_share_one_fetch(self):
         repo = Repository()
         with patch("ludora.product_crawler.fetch_html", return_value=FetchResult(URL, page(RETAIL, BIG_BOX))) as fetch:
