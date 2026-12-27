@@ -180,9 +180,9 @@ const jsonErrorHandler: ErrorRequestHandler = (error, _request, response, _next)
   }
 
   const databaseError = error as { code?: string; constraint?: string };
-  if (databaseError.code === '23505' && databaseError.constraint === 'store_items_active_target_uidx') {
+  if (databaseError.code === '23505' && ['store_items_active_target_uidx', 'store_items_discovery_url_pair_uidx'].includes(databaseError.constraint ?? '')) {
     response.locals.apiFailureCode = 'active_store_item_conflict';
-    response.status(409).json({ error: { message: 'Another active record already represents this target URL in this store. Disable it before activating this record.' } });
+    response.status(409).json({ error: { message: 'Another record already represents this store URL and SKU. Check the existing listing.' } });
     return;
   }
   if (isDatabaseUnavailable(error)) {

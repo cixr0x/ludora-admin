@@ -619,6 +619,7 @@ describe('ListingCandidatesPage', () => {
               store_active: false,
               store_id: 42,
               store_sku: 'KR-EN',
+              identity_sku: 'KR-EN',
               title: 'Kitchen Rush'
             }
           ],
@@ -644,7 +645,10 @@ describe('ListingCandidatesPage', () => {
     expect(screen.getByDisplayValue('https://store.mx/collections/boardgames')).toBeInTheDocument();
     expect(screen.getByDisplayValue('https://store.mx/kitchen-rush.jpg')).toBeInTheDocument();
     expect(screen.getByDisplayValue('A cooperative real-time kitchen game.')).toBeInTheDocument();
-    expect(screen.getByDisplayValue('KR-EN')).toBeInTheDocument();
+    expect(screen.getByLabelText('Store SKU')).toHaveAttribute('readonly');
+    expect(screen.getByLabelText('Source URL')).toHaveAttribute('readonly');
+    expect(screen.getByLabelText('Identity SKU')).toHaveValue('KR-EN');
+    expect(screen.getByLabelText('Identity SKU')).toHaveAttribute('readonly');
     expect(screen.queryByLabelText('Match Item ID')).not.toBeInTheDocument();
     expect(screen.queryByLabelText('Candidate Category')).not.toBeInTheDocument();
     expect(screen.getByRole('checkbox', { name: 'Is Boardgame' })).toBeChecked();
@@ -1379,6 +1383,8 @@ describe('ListingCandidatesPage', () => {
     const user = userEvent.setup();
     const reloadPage = vi.fn();
     let candidate: Record<string, unknown> = {
+      identity_sku: 'EN-920',
+      store_sku: 'EN-920',
       auto_list_result: {
         auto_list_eligible: false,
         checks: {
@@ -1523,6 +1529,7 @@ describe('ListingCandidatesPage', () => {
     const storeItemSection = screen.getByRole('heading', { name: 'Store Item Review Details' }).closest('section');
     expect(storeItemSection).not.toBeNull();
     expect(within(storeItemSection!).getByText('Item visibility: Visible')).toBeInTheDocument();
+    expect(within(storeItemSection!).getByLabelText('Identity SKU')).toHaveValue('EN-920');
     expect(within(storeItemSection!).getByLabelText('Title')).toHaveValue('Cafe Barista');
     expect(within(storeItemSection!).getByLabelText('Description')).toHaveValue(
       'Run a coffee shop before the customers lose patience.'

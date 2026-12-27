@@ -520,6 +520,7 @@ const itemCandidateDetailFields: ItemCandidateDetailField[] = [
   { key: 'source_url_origin', label: 'Redirect origin URL', readOnly: true },
   { key: 'availability_source', label: 'Availability Source' },
   { key: 'store_sku', label: 'Store SKU' },
+  { key: 'identity_sku', label: 'Identity SKU', readOnly: true },
   { fieldType: 'boolean', key: 'is_boardgame', label: 'Is Boardgame' },
   { fieldType: 'boolean', key: 'is_boardgame_confirmed', label: 'Is Boardgame Confirmed' },
   { key: 'category_confidence', label: 'Category Confidence' },
@@ -541,7 +542,7 @@ const itemCandidateDetailFields: ItemCandidateDetailField[] = [
 ];
 
 const storeItemReviewDetailFields = itemCandidateDetailFields.filter((detailField) =>
-  ['title', 'description'].includes(detailField.key)
+  ['title', 'description', 'identity_sku'].includes(detailField.key)
 );
 
 function buildItemCandidateColumns(
@@ -1684,7 +1685,9 @@ function ItemCandidateForm({
   const listingStatus = field(candidate, ['listing_status'], '').toUpperCase();
   const matchedBggId = field(candidate, ['matched_bgg_id'], '');
   const sourceUrl = field(candidate, ['source_url'], '');
-  const detailFields = detailMode === 'review' ? storeItemReviewDetailFields : itemCandidateDetailFields;
+  const hasIdentitySku = Boolean(field(candidate, ['identity_sku'], ''));
+  const detailFields = (detailMode === 'review' ? storeItemReviewDetailFields : itemCandidateDetailFields)
+    .filter(field => hasIdentitySku || field.key !== 'identity_sku');
   const formKey = detailFields.map((detailField) => detailValue(candidate, detailField.key)).join('\u001f');
   const [bggDialogBggId, setBggDialogBggId] = useState(matchedBggId);
   const [isBggDialogOpen, setIsBggDialogOpen] = useState(false);
@@ -2094,7 +2097,8 @@ function ItemCandidateForm({
               <TextField
                 defaultValue={detailValue(candidate, detailField.key)}
                 fullWidth
-                InputProps={{ readOnly: detailField.readOnly }}
+                InputProps={{ readOnly: detailField.readOnly ||
+                  (hasIdentitySku && ['source_url', 'store_id', 'store_sku'].includes(detailField.key)) }}
                 key={detailField.key}
                 label={detailField.label}
                 minRows={detailField.multiline ? 3 : undefined}

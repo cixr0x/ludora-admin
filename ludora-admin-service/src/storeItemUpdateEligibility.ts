@@ -81,3 +81,16 @@ export function storeItemUpdateAvailabilitySql(verifiedStoreIdsParameter?: numbe
     ? available
     : `(${available} or store_items.store_id = any($${verifiedStoreIdsParameter}::bigint[]))`;
 }
+
+// Mirror discovery's URL_UPDATE_LEADER. One URL consumes one scheduling slot.
+export const storeItemUrlLeaderSql = `(store_items.identity_sku is null or not exists (
+    select 1 from store_items sibling
+    where sibling.store_id = store_items.store_id
+      and sibling.source_url = store_items.source_url
+      and sibling.id <> store_items.id
+      and sibling.store_active and sibling.listing_status = 'LISTED'
+      and sibling.is_boardgame and sibling.is_boardgame_confirmed and sibling.item_id is not null
+      and ((sibling.update_lease_token is not null and sibling.update_lease_expires_at > now())
+           or (sibling.availability = 'unavailable', sibling.id)
+              < (store_items.availability = 'unavailable', store_items.id))
+))`;

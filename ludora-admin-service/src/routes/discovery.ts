@@ -3,7 +3,7 @@ import { Router } from 'express';
 import type { BggItemImporter } from '../bgg/bggItemImporter.js';
 import { parseBggThingResponse } from '../bgg/bggParser.js';
 import { BGG_CACHE_REQUEST_TYPES } from '../bgg/bggTypes.js';
-import type { Database } from '../db.js';
+import type { Database, SessionDatabase } from '../db.js';
 import {
   INVALID_SHORT_DESCRIPTION_CHARACTERS,
   MAX_GENERATED_SHORT_DESCRIPTION_LENGTH,
@@ -166,6 +166,26 @@ const storeCandidateSelect = `
   source_queries, evidence, first_seen_at, last_seen_at
 `;
 
+// Serialize target changes with discovery's per-store check for mixed identity modes.
+async function withDiscoveryLock<T>(
+  database: Database, storeId: number | null, write: (db: Database) => Promise<T>
+): Promise<T> {
+  const pool = database as Partial<SessionDatabase>;
+  if (!pool.withSession || storeId === null) return write(database);
+  return pool.withSession(async session => {
+    await session.query('begin');
+    try {
+      await session.query('select pg_advisory_xact_lock(hashtext($1))', [`ludora:discovery-pairs:${storeId}`]);
+      const result = await write(session);
+      await session.query('commit');
+      return result;
+    } catch (error) {
+      try { await session.query('rollback'); } catch { await session.close?.(); }
+      throw error;
+    }
+  });
+}
+
 const itemCandidateSelect = `
   id, store_id, source_url, source_listing_url, title, original_title, publisher, description,
   item_id, item_type, min_players, max_players, min_minutes, max_minutes,
@@ -175,7 +195,7 @@ const itemCandidateSelect = `
   classification_reasons, match_source,
   matched_bgg_id, matched_name, match_score, match_reasons, match_payload,
   auto_list_result, matched_at, processed_at, processing_error, last_seen_at, last_updated, refreshed_date,
-  source_url_origin, store_active,
+  source_url_origin, store_active, identity_sku,
   (select s.name from stores s where s.id = store_id) as store_name
 `;
 
@@ -739,6 +759,7 @@ const itemCandidatesTableConfig: TableQueryConfig = {
     listing_status: columnSql('listing_status', 'choice'),
     store: columnSql('store_id', 'integer'),
     store_sku: columnSql('store_sku'),
+    identity_sku: columnSql('identity_sku'),
     title: columnSql('title')
   },
   defaultSortColumnId: 'title',
@@ -2480,12 +2501,20 @@ export function createDiscoveryRouter(
         set listing_status = $1,
             last_updated = now()
         where id = $2
+          and ($1 = 'REJECTED' or not store_active or not exists (
+            select 1 from store_items sibling
+            where sibling.store_id = store_items.store_id and sibling.source_url = store_items.source_url
+              and sibling.store_active and sibling.listing_status <> 'REJECTED'
+              and (sibling.identity_sku is null) <> (store_items.identity_sku is null)
+          ))
         returning ${itemCandidateSelect}
         `,
         [listingStatus, request.params.id]
       );
 
       if (!result.rows[0]) {
+        const prior = await database.query('select id from store_items where id = $1', [request.params.id]);
+        if (prior.rows.length) throw httpError(409, 'This URL already uses a different SKU identity. Refresh it through discovery.');
         throw httpError(404, 'Item candidate not found');
       }
 
@@ -2498,7 +2527,7 @@ export function createDiscoveryRouter(
   router.patch('/discovery/listings/:id', async (request, response, next) => {
     try {
       const input = parseItemCandidateInput(request.body);
-      const result = await database.query(
+      const result = await withDiscoveryLock(database, input.store_id, session => session.query(
         `
         with updated_candidate as (
           update store_items
@@ -2549,6 +2578,14 @@ export function createDiscoveryRouter(
               processing_error = $38,
               last_updated = now()
           where id = $39
+            and (identity_sku is null or
+                 (identity_sku = $26 and store_id is not distinct from $1 and source_url = $2))
+            and (identity_sku is not null or (not store_active and store_id is not distinct from $1 and source_url = $2 and store_sku = $26)
+                 or not exists (
+              select 1 from store_items sibling
+              where sibling.store_id = $1 and sibling.source_url = $2
+                and sibling.identity_sku is not null and sibling.id <> $39
+            ))
             and ((source_url_origin is null and store_active = true)
                  or (store_id is not distinct from $1 and source_url = $2))
           returning ${itemCandidateSelect}
@@ -2563,11 +2600,11 @@ export function createDiscoveryRouter(
         from updated_candidate
         `,
         [...itemCandidateParams(input), request.params.id]
-      );
+      ));
 
       if (!result.rows[0]) {
         const existing = await database.query(
-          'select source_url_origin, store_id, source_url, store_active from store_items where id = $1',
+          'select source_url_origin, store_id, source_url, store_active, identity_sku from store_items where id = $1',
           [request.params.id]
         );
         const existingRow = existing.rows[0] as { source_url_origin: string | null; store_id: number | null; source_url: string; store_active: boolean } | undefined;
@@ -2575,6 +2612,7 @@ export function createDiscoveryRouter(
             (existingRow.store_id !== input.store_id || existingRow.source_url !== input.source_url)) {
           throw httpError(409, 'Discovery URL-pair identity cannot be edited; discover the new source/target pair instead.');
         }
+        if (existingRow) throw httpError(409, 'A shared product URL requires its original store and SKU. Refresh it through discovery.');
         throw httpError(404, 'Item candidate not found');
       }
 

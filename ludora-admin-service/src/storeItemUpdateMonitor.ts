@@ -1,6 +1,6 @@
 import type { ContinuousItemUpdateWorkerControlStatus } from './continuousItemUpdateWorkerManager.js';
 import type { Database } from './db.js';
-import { storeItemUpdateAvailabilitySql } from './storeItemUpdateEligibility.js';
+import { storeItemUpdateAvailabilitySql, storeItemUrlLeaderSql } from './storeItemUpdateEligibility.js';
 import {
   PER_STORE_RUN_PREDICATE,
   STORE_ITEM_UPDATE_SCHEDULE_WINDOW_HOURS
@@ -224,6 +224,7 @@ async function loadReport(
        and store_items.listing_status = 'LISTED'
        and store_items.store_active = true
        and ${storeItemUpdateAvailabilitySql(includeRecovery ? 2 : undefined)}
+       and ${storeItemUrlLeaderSql}
      where stores.update_active = true
      group by stores.id, stores.name, stores.platform, staleness_hour
      order by stores.name asc`,

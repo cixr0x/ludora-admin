@@ -1,5 +1,5 @@
 import type { Database, QueryResult, SessionDatabase } from './db.js';
-import { storeItemUpdateAvailabilitySql } from './storeItemUpdateEligibility.js';
+import { storeItemUpdateAvailabilitySql, storeItemUrlLeaderSql } from './storeItemUpdateEligibility.js';
 
 export type StoreItemUpdateScheduleTrigger = 'AUTOMATIC' | 'MANUAL';
 export type StoreItemUpdateScheduleStatus = 'RUNNING' | 'COMPLETED' | 'FAILED';
@@ -70,6 +70,7 @@ with eligible as materialized (
   where stores.update_active = true
     and store_items.store_active = true
     and ${storeItemUpdateAvailabilitySql(includeRecovery ? 3 : undefined)}
+    and ${storeItemUrlLeaderSql}
     and store_items.is_boardgame = true
     and store_items.is_boardgame_confirmed = true
     and store_items.item_id is not null
@@ -249,6 +250,7 @@ async function seedPerStoreSchedules(
      where stores.update_active = true
        and store_items.store_active = true
        and ${storeItemUpdateAvailabilitySql(includeRecovery ? 1 : undefined)}
+       and ${storeItemUrlLeaderSql}
        and store_items.is_boardgame = true
        and store_items.is_boardgame_confirmed = true
        and store_items.item_id is not null

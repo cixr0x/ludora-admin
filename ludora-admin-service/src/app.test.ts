@@ -49,7 +49,7 @@ describe('ludora admin service', () => {
   });
 
   it.each([
-    ['23505', 'store_items_active_target_uidx', 'Another active record already represents this target URL in this store. Disable it before activating this record.'],
+    ['23505', 'store_items_active_target_uidx', 'Another record already represents this store URL and SKU. Check the existing listing.'],
   ])('reports discovery identity conflict %s %s clearly', async (code, constraint, message) => {
     const database: Database = {
       query: async () => { throw Object.assign(new Error('database conflict'), { code, constraint }); }
@@ -3175,6 +3175,26 @@ describe('ludora admin service', () => {
       '',
       '3365'
     ]);
+  });
+
+  it('protects SKU identity and prevents moving an ordinary listing over a split URL', async () => {
+    const target = 'https://store.mx/product/shared';
+    for (const identity_sku of ['A', null]) {
+      const sqls: string[] = [];
+      const database: Database = {
+        query: async (sql) => {
+          sqls.push(normalizeSql(sql));
+          if (sqls.length === 1) return { rows: [] };
+          return { rows: [{ store_id: 24, source_url: target, store_active: true, identity_sku }] };
+        }
+      };
+      const result = await request(createApp({ database })).patch('/discovery/listings/18').send({
+        store_id: 24, title: 'Other', source_url: target, store_sku: 'B', listing_status: 'LISTED'
+      });
+      expect(result.status).toBe(409);
+      expect(sqls[0]).toContain('identity_sku = $26');
+      expect(sqls[0]).toContain('sibling.identity_sku is not null');
+    }
   });
 
   it('rejects redirect-pair identity edits while allowing metadata edits', async () => {
