@@ -47,6 +47,11 @@ def _request_identity(url: str) -> tuple[str, str, str, str]:
     return parsed.scheme.lower(), parsed.netloc.lower(), parsed.path, parsed.query
 
 
+def _total_items(html: str) -> int | None:
+    match = re.search(r'"totalItems"\s*:\s*(\d+)', html)
+    return int(match[1]) if match else None
+
+
 def fetch_list_page(
     page, url: str, *, timeout_ms: int, before_navigation: Callable[[str], None] | None,
     cancellation_token: CancellationToken | None, trace_logger: TraceLogger | None,
@@ -118,7 +123,21 @@ def fetch_list_page(
         except PlaywrightTimeout:
             trace.log("ml_affiliate.cards.wait_timeout", source_url=url)
         raise_if_cancelled(cancellation_token)
-        return FetchResult(url=page.url, text=page.content(), status_code=response.status)
+        html = page.content()
+        total = _total_items(html)
+        # The affiliate pager hydrates after the priced cards, even on the
+        # final page. Small lists have no pager and need no additional wait.
+        if total and total > page.locator('.poly-card a.poly-component__title[href*="source=lists"]').count():
+            try:
+                page.wait_for_selector(
+                    ".aff-social-pagination__container .andes-pagination__button--next > a.andes-pagination__link",
+                    state="attached", timeout=min(timeout_ms, 3_000),
+                )
+            except PlaywrightTimeout:
+                trace.log("ml_affiliate.pagination.wait_timeout", source_url=url)
+            raise_if_cancelled(cancellation_token)
+            html = page.content()
+        return FetchResult(url=page.url, text=html, status_code=response.status)
     finally:
         context.unroute("**/*", block_other_pages)
 
@@ -183,15 +202,25 @@ class _ListParser(HTMLParser):
         super().__init__()
         self.cards: list[_Card] = []
         self.next_url = ""
+        self._pagination: list[tuple[str, list[str]]] = []
         self._card: _Card | None = None
         self._stack: list[tuple[str, str]] = []
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
         classes = (attrs.get("class") or "").split()
-        if tag in {"a", "link"} and ("next" in (attrs.get("rel") or "").split()
-                                      or "andes-pagination__link--next" in classes):
-            self.next_url = attrs.get("href") or ""
+        if tag in {"a", "link"} and attrs.get("href"):
+            # The rendered affiliate pager marks the parent button, not the link.
+            parent, buttons = self._pagination[-1] if self._pagination else ("", [])
+            disabled = ("andes-pagination__button--disabled" in buttons
+                        or attrs.get("aria-disabled") == "true" or "disabled" in attrs)
+            next_button = (parent == "li" and "andes-pagination__button--next" in buttons
+                           and tag == "a" and "andes-pagination__link" in classes)
+            if not disabled and (next_button or "next" in (attrs.get("rel") or "").split()
+                                 or "andes-pagination__link--next" in classes):
+                self.next_url = attrs["href"]
+        if tag not in _VOID and (self._pagination or "aff-social-pagination__container" in classes):
+            self._pagination.append((tag, classes))
         if "poly-card" in classes:
             self._card = _Card()
             self._stack.clear()
@@ -240,6 +269,8 @@ class _ListParser(HTMLParser):
             self._card.sold_out = True
 
     def handle_endtag(self, tag):
+        if self._pagination and self._pagination[-1][0] == tag:
+            self._pagination.pop()
         if not self._stack or self._stack[-1][0] != tag:
             return
         self._stack.pop()
@@ -293,14 +324,15 @@ def _load_pages(
 ) -> dict[str, DiscoveryItemCandidateRecord]:
     url = store_url
     path = _list_path(url)
-    visited: set[str] = set()
+    visited: set[tuple[str, str, str, str]] = set()
+    pages = 0
     records: dict[str, DiscoveryItemCandidateRecord] = {}
     total = None
     while url:
         raise_if_cancelled(cancellation_token)
-        if url in visited or len(visited) >= 100:
+        requested = _request_identity(url)
+        if requested in visited or pages >= 100:
             raise RuntimeError("Mercado Libre list pagination did not terminate")
-        visited.add(url)
         response = browser.fetch(url, before_navigation=before_request, cancellation_token=cancellation_token)
         raise_if_cancelled(cancellation_token)
         if response is None:
@@ -311,12 +343,16 @@ def _load_pages(
         path = path or _list_path(response.url)
         if not path or _list_path(response.url) != path:
             raise RuntimeError("Mercado Libre did not return the requested affiliate list")
+        resolved = _request_identity(response.url)
+        if resolved in visited:
+            raise RuntimeError("Mercado Libre list pagination did not terminate")
+        visited.update((requested, resolved))
+        pages += 1
         parser = _ListParser()
         parser.feed(response.text)
         parser.close()
         if total is None:
-            match = re.search(r'"totalItems"\s*:\s*(\d+)', response.text)
-            total = int(match[1]) if match else None
+            total = _total_items(response.text)
         for card in parser.cards:
             record = card.candidate(store_id, store_url)
             if record:
@@ -326,7 +362,7 @@ def _load_pages(
             raise RuntimeError("Mercado Libre pagination left the requested list")
     if not records:
         raise RuntimeError("Mercado Libre list contained no readable priced product cards")
-    trace.log("ml_affiliate.list.loaded", store_id=store_id, fetch_method="browser", pages=len(visited), products=len(records),
+    trace.log("ml_affiliate.list.loaded", store_id=store_id, fetch_method="browser", pages=pages, products=len(records),
               expected_products=total, partial=total is not None and total > len(records))
     return records
 

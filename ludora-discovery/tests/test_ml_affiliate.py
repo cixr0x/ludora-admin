@@ -55,6 +55,24 @@ def snapshot(html, total=2, url=LIST):
     return FetchResult(url, f'<script>window.page={{"totalItems":{total},"limit":16}}</script>{html}')
 
 
+def pager(href, *, disabled=False):
+    state = " andes-pagination__button--disabled" if disabled else ""
+    rel = ' rel="next"' if disabled else ""
+    return f"""
+    <div class="aff-social-pagination__container">
+      <ul class="andes-pagination andes-pagination--large">
+        <li class="andes-pagination__button andes-pagination__button--next{state}">
+          <a class="andes-pagination__link" href="{escape(href)}"{rel}>
+            <span class="andes-pagination__arrow-title">Siguiente</span>
+          </a>
+        </li>
+        <li class="andes-pagination__button"><a class="andes-pagination__link" href="?page=1">1</a></li>
+      </ul>
+    </div>
+    <li class="andes-pagination__button--next"><a class="andes-pagination__link" href="?other">Other</a></li>
+    """
+
+
 def offer(sku="MLM4206181256"):
     return DiscoveryItemCandidateRecord(
         store_id=7, store_item_id=71, source_url=MATCH.replace("example", "previous"), title="Match",
@@ -177,6 +195,21 @@ class AffiliateBrowserTests(unittest.TestCase):
                                           "Fetch.continueRequest", "Fetch.failRequest"])
                 self.assertEqual(result["MLM4206181256"].source_listing_url, configured)
 
+    def test_waits_for_late_pager_only_when_total_exceeds_rendered_cards(self):
+        self.page.goto.return_value = Mock(status=200)
+        self.page.locator.return_value.count.return_value = 1
+        delayed = snapshot(card() + pager("?page=2#tracking_id=b5")).text
+        self.page.content.side_effect = [snapshot(card()).text, delayed, snapshot(card(), total=1).text]
+        self.assertEqual(self.fetcher.fetch(LIST).text, delayed)
+        self.page.wait_for_selector.assert_called_with(
+            ".aff-social-pagination__container .andes-pagination__button--next > a.andes-pagination__link",
+            state="attached", timeout=3_000,
+        )
+        self.page.wait_for_selector.reset_mock()
+        self.fetcher.fetch(LIST)
+        self.page.wait_for_selector.assert_called_once()
+        self.assertIn("poly-price__current", self.page.wait_for_selector.call_args.args[0])
+
     def test_rate_limit_and_challenge_never_trigger_a_second_navigation(self):
         for status in (429, 403):
             with self.subTest(status=status):
@@ -280,6 +313,34 @@ class AffiliateTests(unittest.TestCase):
             with self.subTest(href=href), self.assertRaises(RuntimeError):
                 self.fetch.return_value = snapshot(card() + f'<a rel="next" href="{escape(href)}">Siguiente</a>')
                 ml.load_list(LIST, 7)
+
+    def test_rendered_pager_collects_four_pages_and_ignores_disabled_next_even_with_rel(self):
+        pages = []
+        urls = [SHARE]
+        for i in range(4):
+            products = "".join(card(MATCH.replace("4206181256", str(4206181256 + j)))
+                               for j in range(i * 16, min(50, (i + 1) * 16)))
+            href = f"?page={i + 2}#tracking_id=b{i + 5}"
+            pages.append(snapshot(products + pager(href, disabled=i == 3), total=50, url=LIST if not i else urls[i]))
+            if i < 3:
+                urls.append(LIST + href)
+        self.fetch.side_effect = pages
+        found = ml.load_list(SHARE, 7, trace_logger=self.trace)
+        self.assertEqual([c.args[0] for c in self.fetch.call_args_list], urls)
+        self.assertEqual(len(found), 50)
+        self.assertEqual(found["MLM4206181305"].source_listing_url, SHARE)
+        self.assertEqual(self.trace.log.call_args.kwargs["pages"], 4)
+        self.assertFalse(self.trace.log.call_args.kwargs["partial"])
+        self.factory.assert_called_once()
+
+    def test_rendered_pager_rejects_other_lists_and_fragment_only_loops_before_fetch(self):
+        for href in (LIST.replace("/example/", "/other/"), "#tracking_id=new", MATCH):
+            with self.subTest(href=href):
+                self.fetch.reset_mock()
+                self.fetch.return_value = snapshot(card() + pager(href))
+                with self.assertRaises(ml.ListLoadError):
+                    ml.load_list(SHARE, 7)
+                self.fetch.assert_called_once()
 
     def test_unrelated_recommendations_and_conflicting_merchant_ids_are_not_list_products(self):
         for url in (

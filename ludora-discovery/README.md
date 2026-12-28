@@ -150,10 +150,12 @@ worker reuses it for up to five minutes and keeps each item's normal schedule.
 Both match current MXN prices by listing ID without opening product pages.
 Missing or unreadable cards leave the previous price and stock untouched.
 
-The reader follows explicit next-page links for the same list. For a list
-that loads more cards only through JavaScript, coverage can be incomplete.
-Check `ml_affiliate.list.loaded` in the trace. When the page reports a
-`totalItems` count above the number of readable offers, `partial` is true.
+The reader waits for the list's pagination controls when the reported total
+exceeds the number of cards on the page. It follows enabled **Siguiente**
+links within the same list and stops at a disabled final link. Check
+`ml_affiliate.list.loaded` for the page and product counts. A `partial` value
+of `true` means the reported `totalItems` exceeds the number of distinct
+readable offers. This can happen even after reaching the last page.
 
 Mercado Libre documents commissions on purchases made through a
 [shared list](https://www.mercadolibre.com.mx/ayuda/porcentaje-pago-afiliados_27913).
