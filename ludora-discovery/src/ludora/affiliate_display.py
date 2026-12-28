@@ -11,6 +11,8 @@ import sys
 import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
+from io import BufferedReader
+from time import monotonic
 
 _START_SECONDS = 8
 _STOP_SECONDS = 2
@@ -40,6 +42,26 @@ def _stop_server(server: subprocess.Popen) -> None:
             raise RuntimeError("Affiliate browser Xvfb did not exit after being killed") from exc
 
 
+def _read_display_number(pipe: BufferedReader) -> int:
+    # Xvfb can write the number and newline separately. Keep the pipe open
+    # through the terminator, with one deadline for the entire announcement.
+    deadline = monotonic() + _START_SECONDS
+    announced = b""
+    while len(announced) < 6:
+        remaining = deadline - monotonic()
+        if remaining <= 0 or not select.select([pipe], [], [], remaining)[0]:
+            raise RuntimeError("Timed out waiting for affiliate browser Xvfb")
+        chunk = pipe.read1(32 - len(announced))
+        if not chunk:
+            break
+        announced += chunk
+        if not announced.isdigit():
+            break
+    if not re.fullmatch(rb"[0-9]{1,5}\n", announced):
+        raise RuntimeError("Affiliate browser Xvfb failed to announce a display")
+    return int(announced)
+
+
 @contextmanager
 def affiliate_display() -> Iterator[dict[str, str] | None]:
     """Yield browser-only launch environment, inheriting native displays outside Linux."""
@@ -66,14 +88,10 @@ def affiliate_display() -> Iterator[dict[str, str] | None]:
         try:
             assert server.stdout is not None
             with server.stdout as pipe:
-                ready, _, _ = select.select([pipe], [], [], _START_SECONDS)
-                if not ready:
-                    raise RuntimeError("Timed out waiting for affiliate browser Xvfb")
-                # -displayfd writes the chosen display number and newline atomically.
-                announced = pipe.read1(32)
-                if not re.fullmatch(rb"[0-9]{1,5}\n", announced) or server.poll() is not None:
+                number = _read_display_number(pipe)
+                if server.poll() is not None:
                     raise RuntimeError("Affiliate browser Xvfb failed to announce a display")
-            env = dict(os.environ, DISPLAY=f":{int(announced)}", XAUTHORITY=path)
+            env = dict(os.environ, DISPLAY=f":{number}", XAUTHORITY=path)
             env.pop("WAYLAND_DISPLAY", None)
             yield env
         finally:

@@ -5,7 +5,7 @@ import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, call, patch
+from unittest.mock import MagicMock, Mock, call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -72,9 +72,42 @@ class AffiliateDisplayTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Timed out"):
             with display.affiliate_display():
                 self.fail("Not ready")
-        self.assertEqual(self.select.call_args.args[3], display._START_SECONDS)
+        self.assertGreater(self.select.call_args.args[3], 0)
+        self.assertLessEqual(self.select.call_args.args[3], display._START_SECONDS)
         self.server.terminate.assert_called_once()
         self.assertTrue(self.authority.closed)
+
+    def test_display_number_and_newline_can_arrive_in_separate_writes(self):
+        self.server.stdout = MagicMock()
+        pipe = self.server.stdout.__enter__.return_value
+        pipe.read1.side_effect = [b"0", b"\n"]
+        self.select.return_value = ([pipe], [], [])
+        with display.affiliate_display() as env:
+            self.assertEqual(env["DISPLAY"], ":0")
+            self.assertEqual(pipe.read1.call_count, 2)
+            self.server.stdout.__exit__.assert_called_once()
+        self.server.terminate.assert_called_once()
+
+    def test_missing_newline_uses_only_remaining_readiness_time_and_cleans_up(self):
+        pipe = self.server.stdout = io.BufferedReader(io.BytesIO(b"42"))
+        self.select.side_effect = [([pipe], [], []), ([], [], [])]
+        with patch.object(display, "monotonic", side_effect=[100, 100, 103]):
+            with self.assertRaisesRegex(RuntimeError, "Timed out"):
+                with display.affiliate_display():
+                    self.fail("Missing newline")
+        self.assertEqual([request.args[3] for request in self.select.call_args_list],
+                         [display._START_SECONDS, display._START_SECONDS - 3])
+        self.server.terminate.assert_called_once()
+        self.assertTrue(pipe.closed)
+        self.assertTrue(self.authority.closed)
+
+    def test_eof_after_partial_announcement_fails_closed(self):
+        self.server.stdout = io.BufferedReader(io.BytesIO(b"42"))
+        with self.assertRaisesRegex(RuntimeError, "announce a display"):
+            with display.affiliate_display():
+                self.fail("Unexpected EOF")
+        self.server.terminate.assert_called_once()
+        self.assertTrue(self.server.stdout.closed)
 
     def test_bad_display_number_fails_closed(self):
         self.server.stdout = io.BufferedReader(io.BytesIO(b"invalid\n"))
