@@ -121,6 +121,15 @@ restrict automated data extraction. Confirm authorization before running the
 provider against a live list. Configuring a store and enabling its jobs are
 separate from installing the code.
 
+Discovery and price updates require Playwright and a local Chrome or Chromium
+executable, even when general browser fallback is off. Each uncached scan
+opens one isolated, signed-out browser session for all pages of the list.
+The reader waits for a rendered price and keeps the original card links.
+If Mercado Libre denies access or redirects to sign-in or verification, the
+scan fails without changing saved offers. Check `ml_affiliate.list.failed`
+in the trace for the error and any HTTP status. A browser session alone
+does not guarantee access.
+
 Discovery sends new cards through the existing classifier and matcher. The
 seller listing ID identifies an offer within a store. For catalog pages this is
 the `wid` value, which can differ from the product ID in the path. Each offer

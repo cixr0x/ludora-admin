@@ -50,12 +50,14 @@ class _ProcessBrowserWorker:
     def __init__(self, *, timeout_seconds: float, trace_logger: TraceLogger | None = None,
                  timeout_ms: int = 30_000, max_fetches: int | None = None,
                  max_age_seconds: float | None = None,
+                 affiliate_list_only: bool = False,
                  worker_command: list[str] | None = None) -> None:
         self.timeout_seconds = timeout_seconds
         self.trace_logger = trace_logger
         self.timeout_ms = timeout_ms
         self.max_fetches = max_fetches
         self.max_age_seconds = max_age_seconds
+        self.affiliate_list_only = affiliate_list_only
         self.worker_command = worker_command or [sys.executable, "-m", "ludora.browser_worker"]
         self.process: subprocess.Popen | None = None
         self.responses: queue.Queue[dict] = queue.Queue()
@@ -77,6 +79,7 @@ class _ProcessBrowserWorker:
         try:
             self.request("start", timeout_ms=self.timeout_ms, max_fetches=self.max_fetches,
                          max_age_seconds=self.max_age_seconds,
+                         affiliate_list_only=self.affiliate_list_only,
                          cancellation_token=cancellation_token)
         except BaseException:
             self.terminate_and_reap()
@@ -163,6 +166,7 @@ class SupervisedBrowserFetcher:
                  worker_factory: Callable[[], object] | None = None,
                  timeout_ms: int = 30_000, max_fetches: int | None = None,
                  max_age_seconds: float | None = None,
+                 affiliate_list_only: bool = False,
                  cancellation_token: CancellationToken | None = None) -> None:
         self.timeout_seconds = timeout_seconds
         self.trace_logger = trace_logger
@@ -170,6 +174,7 @@ class SupervisedBrowserFetcher:
         self.worker_factory = worker_factory or (lambda: _ProcessBrowserWorker(
             timeout_seconds=timeout_seconds, trace_logger=trace_logger, timeout_ms=timeout_ms,
             max_fetches=max_fetches, max_age_seconds=max_age_seconds,
+            affiliate_list_only=affiliate_list_only,
         ))
         self.worker = None
         self._cleanup_failure: Exception | None = None

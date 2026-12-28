@@ -55,12 +55,14 @@ class BrowserTextFetcher:
         max_fetches: int | None = None,
         max_age_seconds: float | None = None,
         start_on_fetch: bool = False,
+        affiliate_list_only: bool = False,
     ) -> None:
         self.timeout_ms = timeout_ms
         self.trace_logger = trace_logger
         self.max_fetches = max_fetches
         self.max_age_seconds = max_age_seconds
         self.start_on_fetch = start_on_fetch
+        self.affiliate_list_only = affiliate_list_only
         self._completed_fetches = 0
         self._driver_started_at: float | None = None
         self._playwright = None
@@ -96,7 +98,7 @@ class BrowserTextFetcher:
             browser = playwright.chromium.launch(
                 executable_path=chrome_path,
                 headless=True,
-                args=[
+                args=[] if self.affiliate_list_only else [
                     "--disable-blink-features=AutomationControlled",
                     "--disable-dev-shm-usage",
                     "--no-first-run",
@@ -132,6 +134,8 @@ class BrowserTextFetcher:
     def _create_context(self):
         if self._browser is None:
             raise BrowserFetchUnavailable("Browser fetcher has not been started.")
+        if self.affiliate_list_only:
+            return self._browser.new_context(locale="es-MX", service_workers="block")
         context = self._browser.new_context(
             locale="es-MX",
             user_agent=_browser_user_agent(self._chrome_path, browser_version=self._browser_version),
@@ -258,6 +262,13 @@ class BrowserTextFetcher:
             page = self._context.new_page() if self._context is not None else self._page
             if page is None:
                 raise BrowserFetchUnavailable("Browser fetcher has not been started.")
+            if self.affiliate_list_only:
+                from ludora.ml_affiliate import fetch_list_page
+
+                return fetch_list_page(
+                    page, url, timeout_ms=self.timeout_ms, before_navigation=before_navigation,
+                    cancellation_token=cancellation_token, trace_logger=self.trace_logger,
+                )
             amazon_resource_counts = _configure_lightweight_amazon_page(page, url)
             amazon_detail_request = _is_amazon_product_detail_url(url)
             response = _navigate_past_reload_challenge(
@@ -356,11 +367,13 @@ def fetch_text_with_browser(url: str, timeout_ms: int = 30_000) -> FetchResult |
 
 
 def create_discovery_browser_fetcher(*, trace_logger: TraceLogger | None = None,
+                                     affiliate_list_only: bool = False,
                                      cancellation_token: CancellationToken | None = None):
     from ludora.supervised_browser import SupervisedBrowserFetcher
 
     configured = os.environ.get("LUDORA_DISCOVERY_INNER_BROWSER_TIMEOUT_SECONDS", "100")
     return SupervisedBrowserFetcher(timeout_seconds=float(configured), trace_logger=trace_logger,
+                                    affiliate_list_only=affiliate_list_only,
                                     cancellation_token=cancellation_token)
 
 

@@ -32,6 +32,7 @@ def main() -> int:
                     trace_logger=_ForwardTrace(),
                     max_fetches=request.get("max_fetches"),
                     max_age_seconds=request.get("max_age_seconds"),
+                    affiliate_list_only=request.get("affiliate_list_only") is True,
                 )
                 session.__enter__()
                 _send({"kind": "result", "value": None})

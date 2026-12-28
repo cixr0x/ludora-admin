@@ -8,6 +8,7 @@ from unittest.mock import Mock, call, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from ludora import ml_affiliate as ml
+from ludora.browser_fetch import BrowserTextFetcher
 from ludora.cancellation import CancellationToken, OperationCancelled
 from ludora.continuous_update_worker import _process_claim
 from ludora.database import ClaimedStoreItemUpdate, ItemCandidateUpsertResult, StoreItemDiscoverySource
@@ -69,9 +70,103 @@ def claim(record):
     )
 
 
+class AffiliateBrowserTests(unittest.TestCase):
+    def setUp(self):
+        self.page = Mock(url=LIST)
+        self.page.content.return_value = card()
+        self.session = self.page.context.new_cdp_session.return_value
+        self.session.send.return_value = {"frameTree": {"frame": {"id": "main"}}}
+        self.trace = Mock()
+        self.fetcher = BrowserTextFetcher(affiliate_list_only=True, trace_logger=self.trace)
+        self.fetcher._context = self.page.context
+        self.fetcher._context.new_page.return_value = self.page
+
+    def request(self, url, frame="main", method="GET"):
+        paused = self.session.on.call_args.args[1]
+        paused({"requestId": "abc", "frameId": frame, "request": {"url": url, "method": method}})
+        return self.session.send.call_args.args[0]
+
+    def test_uses_clean_context_without_generic_launch_overrides(self):
+        with patch("playwright.sync_api.sync_playwright") as playwright:
+            launch = playwright.return_value.start.return_value.chromium.launch
+            with BrowserTextFetcher(affiliate_list_only=True):
+                self.assertEqual(launch.call_args.kwargs["args"], [])
+                create = launch.return_value.new_context
+                create.assert_called_once_with(locale="es-MX", service_workers="block")
+                create.return_value.add_init_script.assert_not_called()
+            launch.return_value.close.assert_called_once()
+
+    def test_redirects_are_checked_per_hop_and_popups_do_not_navigate(self):
+        checks = []
+        def navigate(*_args, **_kwargs):
+            checks.extend(self.request(target) for target in (
+                SHARE, LIST, LIST + "?page=2", LIST.replace("/example/", "/different/"),
+                MATCH, SHARE, "https://other.invalid/", "https://www.mercadolibre.com.mx/gz/account-verification",
+            ))
+            checks.append(self.request(LIST, frame="sub"))
+            checks.append(self.request(LIST, method="POST"))
+            return Mock(status=200)
+
+        self.page.goto.side_effect = navigate
+        before = Mock()
+        result = self.fetcher.fetch(SHARE, before_navigation=before)
+        self.assertEqual(checks, ["Fetch.continueRequest"] * 3 + ["Fetch.failRequest"] * 7)
+        self.assertEqual((result.url, result.status_code, result.text), (LIST, 200, card()))
+        before.assert_called_once_with(SHARE)
+        self.page.goto.assert_called_once_with(SHARE, wait_until="domcontentloaded", timeout=30_000)
+        self.assertIn("poly-price__current", self.page.wait_for_selector.call_args.args[0])
+        popup = Mock()
+        guard = self.page.context.route.call_args.args[1]
+        guard(popup)
+        popup.abort.assert_called_once()
+        self.page.context.unroute.assert_called_once_with("**/*", guard)
+        self.page.close.assert_called_once()
+
+    def test_short_link_request_excludes_fragment_but_stored_url_is_unchanged(self):
+        for configured, request in (
+            (SHARE + "#fragment", SHARE),
+            (SHARE.replace("https://meli.la", "HTTPS://MELI.LA") + "?key=AbC#fragment", SHARE + "?key=AbC"),
+        ):
+            checks = []
+
+            def navigate(*_args, **_kwargs):
+                checks.extend(self.request(target) for target in (
+                    request, request.replace("test123", "other"), SHARE + "?key=abc", LIST, request,
+                ))
+                return Mock(status=200)
+
+            self.page.goto.side_effect = navigate
+            with self.subTest(configured=configured), patch("ludora.browser_fetch.create_discovery_browser_fetcher") as factory:
+                factory.return_value.__enter__.return_value = self.fetcher
+                result = ml.load_list(configured, 7)
+                self.assertEqual(checks, ["Fetch.continueRequest", "Fetch.failRequest", "Fetch.failRequest",
+                                          "Fetch.continueRequest", "Fetch.failRequest"])
+                self.assertEqual(result["MLM4206181256"].source_listing_url, configured)
+
+    def test_rate_limit_and_challenge_never_trigger_a_second_navigation(self):
+        for status in (429, 403):
+            with self.subTest(status=status):
+                self.page.goto.reset_mock()
+                self.page.goto.return_value = Mock(status=status, headers={"retry-after": "150"})
+                result = self.fetcher.fetch(LIST)
+                self.assertEqual((result.status_code, result.retry_after_seconds), (status, 150))
+                self.page.goto.assert_called_once()
+                self.page.wait_for_selector.assert_not_called()
+                self.page.content.assert_not_called()
+
+    def test_foreign_navigation_is_rejected_before_goto(self):
+        self.assertIsNone(self.fetcher.fetch(MATCH))
+        self.page.goto.assert_not_called()
+        self.assertIn("list URL", self.fetcher.last_failure["error"])
+
+
 class AffiliateTests(unittest.TestCase):
     def setUp(self):
-        self.fetch = self.enter_patch("ludora.ml_affiliate.fetch_html")
+        self.factory = self.enter_patch("ludora.browser_fetch.create_discovery_browser_fetcher")
+        self.browser = self.factory.return_value.__enter__.return_value
+        self.browser.last_failure = None
+        self.fetch = self.browser.fetch
+        self.enter_patch("ludora.webfetch.urlopen").side_effect = AssertionError("no HTTP fallback")
         self.fetch.return_value = snapshot(
             card() + card(SHUFFLER, "Barajador Automático De Cartas Con Cable Usb Para 2 Mazos", "215", "12")
         )
@@ -100,8 +195,10 @@ class AffiliateTests(unittest.TestCase):
         )
         self.assertEqual(self.fetch.call_count, 1)
         self.assertEqual(self.fetch.call_args.args, (SHARE,))
-        self.assertFalse(self.fetch.call_args.kwargs["allow_redirect"](MATCH))
-        self.assertTrue(self.fetch.call_args.kwargs["allow_redirect"](LIST))
+        self.factory.assert_called_once_with(
+            trace_logger=self.trace, cancellation_token=None, affiliate_list_only=True,
+        )
+        self.factory.return_value.__exit__.assert_called_once()
         self.assertEqual((match.source_url, match.source_listing_url), (MATCH, SHARE))
         self.assertEqual((match.title, match.store_sku, match.price, match.image_url),
                          (TITLE, "MLM4206181256", "273.42", IMAGE))
@@ -143,6 +240,7 @@ class AffiliateTests(unittest.TestCase):
         ]
         self.assertEqual(len(ml.load_list(SHARE, 7)), 2)
         self.assertEqual([c.args[0] for c in self.fetch.call_args_list], [SHARE, second])
+        self.assertEqual(self.factory.call_count, 1)
         self.fetch.side_effect = None
         for href in (LIST, MATCH, LIST.replace("example", "other"), "https://evil.invalid/"):
             with self.subTest(href=href), self.assertRaises(RuntimeError):
@@ -164,12 +262,27 @@ class AffiliateTests(unittest.TestCase):
             with self.subTest(url=url), self.assertRaises(ValueError):
                 ml.load_list(url, 7)
         self.fetch.assert_not_called()
+        self.factory.assert_not_called()
         for response in (None, FetchResult(LIST, "", 403), snapshot("", total=0),
                          snapshot(card(), url="https://www.mercadolibre.com.mx/gz/account-verification")):
             with self.subTest(response=response), self.assertRaises(RuntimeError):
                 self.fetch.return_value = response
                 collect_store_inventory(SHARE, 7, self.repository, platform=ml.PLATFORM)
         self.repository.prepare_discovery_pair.assert_not_called()
+
+    def test_transport_error_and_cancelled_navigation_release_browser_without_fallback(self):
+        self.fetch.return_value = None
+        self.browser.last_failure = {"error": "net::ERR_FAILED"}
+        with self.assertRaisesRegex(ml.ListLoadError, "net::ERR_FAILED"):
+            ml.load_list(SHARE, 7, trace_logger=self.trace)
+        self.assertEqual(self.trace.log.call_args.args[0], "ml_affiliate.list.failed")
+        token = CancellationToken()
+        throttle = Mock()
+        self.fetch.side_effect = OperationCancelled("stop")
+        with self.assertRaises(OperationCancelled):
+            ml.load_list(LIST, 7, before_request=throttle, cancellation_token=token)
+        self.fetch.assert_called_with(LIST, before_navigation=throttle, cancellation_token=token)
+        self.assertEqual(self.factory.return_value.__exit__.call_count, 2)
 
     def test_cancelled_inventory_never_requests_list(self):
         token = CancellationToken()
@@ -191,6 +304,7 @@ class AffiliateTests(unittest.TestCase):
                 browser_fetch_enabled=True,
             )
         browser.assert_not_called()
+        self.assertTrue(self.factory.call_args.kwargs["affiliate_list_only"])
         self.assertEqual(self.fetch.call_count, 1)
         self.assertEqual(self.fetch.call_args.args, (SHARE,))
         self.assertEqual((len(rows), rows.updated_items), (3, 2))
@@ -231,6 +345,7 @@ class AffiliateTests(unittest.TestCase):
         self.assertEqual([r.store_id for r in rows], [8])
         self.assertEqual(self.fetch.call_count, 1)
         self.detail.assert_called_once()
+        self.assertIsNone(self.detail.call_args.kwargs["browser_fetcher"])
         self.assertTrue(any(c.args[0] == "item_update.store.list_failed" for c in self.trace.log.call_args_list))
 
     @patch("ludora.continuous_update_worker._log")
@@ -250,6 +365,7 @@ class AffiliateTests(unittest.TestCase):
             clock.return_value = 301
             self.process(cache, first.args[1])
         self.assertEqual(self.fetch.call_count, 2)
+        self.assertEqual(self.factory.call_count, 2)
         self.assertEqual(self.repository.complete_claimed_store_item_update.call_args.args[1].availability, "unknown")
         self.detail.assert_not_called()
 

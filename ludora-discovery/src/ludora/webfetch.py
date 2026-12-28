@@ -11,7 +11,7 @@ from threading import Lock
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
-from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
+from urllib.request import Request, urlopen
 
 from ludora.cancellation import CancellationToken, raise_if_cancelled
 from ludora.trace import NullTraceLogger, TraceLogger
@@ -119,23 +119,12 @@ class PerHostRequestThrottle:
             self._waiter(delay, cancellation_token)
 
 
-class _CheckedRedirect(HTTPRedirectHandler):
-    def __init__(self, allowed: Callable[[str], bool]):
-        self.allowed = allowed
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        if not self.allowed(newurl):
-            return None
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
-
-
 def fetch_html(
     url: str,
     timeout: int = 20,
     *,
     headers: Mapping[str, str] | None = None,
     include_http_error_status: bool = False,
-    allow_redirect: Callable[[str], bool] | None = None,
 ) -> FetchResult | None:
     request_headers = {
         "Accept": "text/html,application/xhtml+xml",
@@ -152,8 +141,7 @@ def fetch_html(
         method="GET",
     )
     try:
-        open_request = build_opener(_CheckedRedirect(allow_redirect)).open if allow_redirect else urlopen
-        with open_request(request, timeout=timeout) as response:
+        with urlopen(request, timeout=timeout) as response:
             content_type = response.headers.get("content-type", "")
             if "text/html" not in content_type and "application/xhtml+xml" not in content_type:
                 return None

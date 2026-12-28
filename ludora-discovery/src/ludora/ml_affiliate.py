@@ -12,7 +12,7 @@ from ludora.cancellation import CancellationToken, OperationCancelled, raise_if_
 from ludora.models import DiscoveryItemCandidateRecord
 from ludora.product_detail_extraction import _detect_item_language_detail
 from ludora.trace import NullTraceLogger, TraceLogger
-from ludora.webfetch import fetch_html
+from ludora.webfetch import FetchResult, retry_after_seconds_from_headers
 
 PLATFORM = "ml_affiliate"
 _LIST_HOSTS = {"www.mercadolibre.com.mx", "mercadolibre.com.mx"}
@@ -39,6 +39,88 @@ def _is_list_url(url: str) -> bool:
         parsed.scheme == "https" and parsed.netloc.lower() == "meli.la"
         and re.fullmatch(r"/[A-Za-z0-9_-]+/?", parsed.path)
     ))
+
+
+def _request_identity(url: str) -> tuple[str, str, str, str]:
+    # Chromium omits fragments from requests and normalizes the scheme and host.
+    parsed = urlsplit(url)
+    return parsed.scheme.lower(), parsed.netloc.lower(), parsed.path, parsed.query
+
+
+def fetch_list_page(
+    page, url: str, *, timeout_ms: int, before_navigation: Callable[[str], None] | None,
+    cancellation_token: CancellationToken | None, trace_logger: TraceLogger | None,
+) -> FetchResult:
+    """Navigate once in a dedicated Chromium context, including checks on every redirect."""
+    from playwright.sync_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeout
+
+    raise_if_cancelled(cancellation_token)
+    if not _is_list_url(url):
+        raise ValueError("Mercado Libre navigation requires a list URL")
+    trace = trace_logger or NullTraceLogger()
+    path = _list_path(url)
+    share = _request_identity(url) if not path else None
+    context = page.context
+    # Playwright routes only see the first request of an HTTP redirect chain.
+    # Chromium's Fetch domain pauses each hop before sending it to the server.
+    session = context.new_cdp_session(page)
+    frame_id = session.send("Page.getFrameTree")["frameTree"]["frame"]["id"]
+
+    def check_document(event):
+        nonlocal path
+        target = event["request"]["url"]
+        destination = _list_path(target)
+        allowed = (
+            event.get("frameId") == frame_id and event["request"]["method"] == "GET"
+            and ((destination and (not path or destination == path))
+                 or (not path and _request_identity(target) == share))
+        )
+        if allowed:
+            path = path or destination
+            session.send("Fetch.continueRequest", {"requestId": event["requestId"]})
+        else:
+            session.send("Fetch.failRequest", {"requestId": event["requestId"], "errorReason": "BlockedByClient"})
+            trace.log("ml_affiliate.navigation.blocked", host=urlsplit(target).hostname)
+
+    def block_other_pages(route):
+        # A popup can issue its first request before a CDP session can attach.
+        if route.request.is_navigation_request():
+            try:
+                main = route.request.frame == page.main_frame
+            except PlaywrightError:
+                main = False
+            if not main:
+                route.abort()
+                return
+        route.fallback()
+
+    session.on("Fetch.requestPaused", check_document)
+    session.send("Fetch.enable", {"patterns": [{"resourceType": "Document", "requestStage": "Request"}]})
+    context.route("**/*", block_other_pages)
+    try:
+        if before_navigation:
+            before_navigation(url)
+        raise_if_cancelled(cancellation_token)
+        response = page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+        if response is None:
+            raise ValueError("Mercado Libre list navigation returned no response")
+        if response.status != 200:
+            return FetchResult(url=page.url, text="", status_code=response.status,
+                               retry_after_seconds=retry_after_seconds_from_headers(response.headers))
+        if not path or _list_path(page.url) != path:
+            raise ValueError("Mercado Libre did not open the requested list")
+        try:
+            page.wait_for_selector(
+                '.poly-card:has(a.poly-component__title[href*="source=lists"]) '
+                ':is(.poly-price__current .andes-money-amount__fraction, [aria-label^="Ahora:"])',
+                state="attached", timeout=min(timeout_ms, 8_000),
+            )
+        except PlaywrightTimeout:
+            trace.log("ml_affiliate.cards.wait_timeout", source_url=url)
+        raise_if_cancelled(cancellation_token)
+        return FetchResult(url=page.url, text=page.content(), status_code=response.status)
+    finally:
+        context.unroute("**/*", block_other_pages)
 
 
 def _listing_id(href: str) -> str:
@@ -182,9 +264,33 @@ def load_list(
     before_request: Callable[[str], None] | None = None,
     cancellation_token: CancellationToken | None = None,
 ) -> dict[str, DiscoveryItemCandidateRecord]:
+    from ludora.browser_fetch import create_discovery_browser_fetcher
+
     trace = trace_logger or NullTraceLogger()
+    raise_if_cancelled(cancellation_token)
     if not _is_list_url(store_url):
         raise ValueError("ml_affiliate requires a Mercado Libre México list URL or meli.la share link")
+    # Keep all pages of one snapshot together. The isolated child never shares a
+    # Playwright driver, browser profile or launch options with other stores.
+    try:
+        with create_discovery_browser_fetcher(
+            trace_logger=trace, cancellation_token=cancellation_token, affiliate_list_only=True,
+        ) as browser:
+            return _load_pages(store_url, store_id, browser, trace, before_request, cancellation_token)
+    except OperationCancelled:
+        raise
+    except (ValueError, RuntimeError, OSError) as exc:
+        trace.log("ml_affiliate.list.failed", store_id=store_id, fetch_method="browser",
+                  error=str(exc), error_type=type(exc).__name__, status_code=getattr(exc, "status_code", None))
+        if isinstance(exc, ListLoadError):
+            raise
+        raise ListLoadError(str(exc)) from exc
+
+
+def _load_pages(
+    store_url: str, store_id: int | None, browser, trace: TraceLogger,
+    before_request: Callable[[str], None] | None, cancellation_token: CancellationToken | None,
+) -> dict[str, DiscoveryItemCandidateRecord]:
     url = store_url
     path = _list_path(url)
     visited: set[str] = set()
@@ -195,12 +301,13 @@ def load_list(
         if url in visited or len(visited) >= 100:
             raise RuntimeError("Mercado Libre list pagination did not terminate")
         visited.add(url)
-        if before_request:
-            before_request(url)
-        response = fetch_html(url, include_http_error_status=True, allow_redirect=_is_list_url)
+        response = browser.fetch(url, before_navigation=before_request, cancellation_token=cancellation_token)
         raise_if_cancelled(cancellation_token)
-        if not response or response.status_code != 200:
-            raise ListRequestError(response.status_code if response else 0, response.retry_after_seconds if response else None)
+        if response is None:
+            failure = browser.last_failure or {}
+            raise ListLoadError(f"Mercado Libre list browser failed: {failure.get('error', 'no response')}")
+        if response.status_code != 200:
+            raise ListRequestError(response.status_code, response.retry_after_seconds)
         path = path or _list_path(response.url)
         if not path or _list_path(response.url) != path:
             raise RuntimeError("Mercado Libre did not return the requested affiliate list")
@@ -219,7 +326,7 @@ def load_list(
             raise RuntimeError("Mercado Libre pagination left the requested list")
     if not records:
         raise RuntimeError("Mercado Libre list contained no readable priced product cards")
-    trace.log("ml_affiliate.list.loaded", store_id=store_id, pages=len(visited), products=len(records),
+    trace.log("ml_affiliate.list.loaded", store_id=store_id, fetch_method="browser", pages=len(visited), products=len(records),
               expected_products=total, partial=total is not None and total > len(records))
     return records
 
