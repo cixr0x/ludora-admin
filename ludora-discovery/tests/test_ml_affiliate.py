@@ -87,14 +87,48 @@ class AffiliateBrowserTests(unittest.TestCase):
         return self.session.send.call_args.args[0]
 
     def test_uses_clean_context_without_generic_launch_overrides(self):
-        with patch("playwright.sync_api.sync_playwright") as playwright:
+        env = {"DISPLAY": ":17", "XAUTHORITY": "/proc/123/fd/4"}
+        with (
+            patch("playwright.sync_api.sync_playwright") as playwright,
+            patch("ludora.browser_fetch.affiliate_display") as display,
+        ):
+            display.return_value.__enter__.return_value = env
             launch = playwright.return_value.start.return_value.chromium.launch
             with BrowserTextFetcher(affiliate_list_only=True):
                 self.assertEqual(launch.call_args.kwargs["args"], [])
+                self.assertFalse(launch.call_args.kwargs["headless"])
+                self.assertIs(launch.call_args.kwargs["env"], env)
+                self.assertEqual(launch.call_args.kwargs["timeout"], 30_000)
                 create = launch.return_value.new_context
                 create.assert_called_once_with(locale="es-MX", service_workers="block")
                 create.return_value.add_init_script.assert_not_called()
+                display.return_value.__exit__.assert_not_called()
             launch.return_value.close.assert_called_once()
+            display.return_value.__exit__.assert_called_once()
+
+    def test_affiliate_launch_failure_stops_driver_and_private_display(self):
+        with (
+            patch("playwright.sync_api.sync_playwright") as playwright,
+            patch("ludora.browser_fetch.affiliate_display") as display,
+        ):
+            driver = playwright.return_value.start.return_value
+            driver.chromium.launch.side_effect = RuntimeError("Chrome startup failed")
+            with self.assertRaisesRegex(RuntimeError, "Chrome startup failed"):
+                with BrowserTextFetcher(affiliate_list_only=True):
+                    self.fail("A failed launch must not start navigation")
+            driver.stop.assert_called_once()
+            display.return_value.__exit__.assert_called_once()
+
+    def test_other_stores_remain_headless_and_do_not_open_a_private_display(self):
+        with (
+            patch("playwright.sync_api.sync_playwright") as playwright,
+            patch("ludora.browser_fetch.affiliate_display") as display,
+        ):
+            launch = playwright.return_value.start.return_value.chromium.launch
+            with BrowserTextFetcher():
+                self.assertTrue(launch.call_args.kwargs["headless"])
+                self.assertNotIn("env", launch.call_args.kwargs)
+                display.assert_not_called()
 
     def test_redirects_are_checked_per_hop_and_popups_do_not_navigate(self):
         checks = []

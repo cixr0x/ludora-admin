@@ -173,6 +173,13 @@ session, database connection, coordinator lock, and current job. Review
 `browser_fetch.recycle.failed` entries in the item-update trace when validating
 the lifecycle in production.
 
+Mercado Libre affiliate lists (`ml_affiliate`) use a dedicated browser worker
+for each uncached scan in discovery, manual updates and scheduled updates.
+That worker runs headed Chrome on a private Xvfb display with TCP disabled.
+Install the full Playwright browser and ensure `Xvfb` is on the service
+account's path. The worker handles display selection and authentication.
+No shared `DISPLAY` or system-wide Xvfb service is required.
+
 The admin-service supervisor also applies a hard per-item watchdog outside
 Python and Playwright. `LUDORA_CONTINUOUS_ITEM_UPDATE_ITEM_TIMEOUT_SECONDS`
 defaults to 120, must be positive, and must remain shorter than
@@ -796,7 +803,7 @@ sudo apt-get update
 sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
   git ca-certificates curl build-essential \
   nodejs npm \
-  python3-venv python3-pip \
+  python3-venv python3-pip xvfb \
   nginx certbot python3-certbot-nginx
 ```
 

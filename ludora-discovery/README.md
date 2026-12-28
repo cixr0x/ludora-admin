@@ -121,9 +121,17 @@ restrict automated data extraction. Confirm authorization before running the
 provider against a live list. Configuring a store and enabling its jobs are
 separate from installing the code.
 
-Discovery and price updates require Playwright and a local Chrome or Chromium
-executable, even when general browser fallback is off. Each uncached scan
-opens one isolated, signed-out browser session for all pages of the list.
+Discovery and updates always run Playwright with headed Chrome or Chromium,
+even when general browser fallback is off. Each uncached scan opens one
+isolated, signed-out browser session for all pages of the list.
+
+On Linux, install the full browser with `python -m playwright install chromium`
+and install the distribution's `xvfb` package. The browser worker starts its
+own private Xvfb display and closes it after the scan. It needs neither
+`xauth` nor a shared desktop. On Windows, Chrome opens on the local desktop.
+If the display cannot start, the scan reports an error and leaves saved
+offers unchanged. Other store types keep their existing browser settings.
+
 The reader waits for a rendered price and keeps the original card links.
 If Mercado Libre denies access or redirects to sign-in or verification, the
 scan fails without changing saved offers. Check `ml_affiliate.list.failed`

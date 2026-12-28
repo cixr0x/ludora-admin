@@ -6,10 +6,12 @@ import re
 import time
 import unicodedata
 from collections.abc import Callable
+from contextlib import ExitStack
 from html import unescape
 from pathlib import Path
 from urllib.parse import urlparse
 
+from ludora.affiliate_display import affiliate_display
 from ludora.cancellation import CancellationToken, OperationCancelled, raise_if_cancelled
 from ludora.discovery_browser_lifecycle import browser_watchdog_scope
 from ludora.product_discovery_throttle import wait_for_discovery_delay
@@ -63,6 +65,7 @@ class BrowserTextFetcher:
         self.max_age_seconds = max_age_seconds
         self.start_on_fetch = start_on_fetch
         self.affiliate_list_only = affiliate_list_only
+        self._display = ExitStack()
         self._completed_fetches = 0
         self._driver_started_at: float | None = None
         self._playwright = None
@@ -91,42 +94,32 @@ class BrowserTextFetcher:
 
         self._playwright_error = PlaywrightError
         self._playwright_timeout_error = PlaywrightTimeoutError
-        playwright = sync_playwright().start()
-        browser = None
+        self._playwright = sync_playwright().start()
         try:
             chrome_path = _chrome_executable_path()
-            browser = playwright.chromium.launch(
+            launch_options = {}
+            if self.affiliate_list_only:
+                env = self._display.enter_context(affiliate_display())
+                if env is not None:
+                    launch_options["env"] = env
+                launch_options["timeout"] = self.timeout_ms
+            self._browser = self._playwright.chromium.launch(
                 executable_path=chrome_path,
-                headless=True,
+                headless=not self.affiliate_list_only,
                 args=[] if self.affiliate_list_only else [
                     "--disable-blink-features=AutomationControlled",
                     "--disable-dev-shm-usage",
                     "--no-first-run",
                     "--no-default-browser-check",
                 ],
+                **launch_options,
             )
             self._chrome_path = chrome_path
-            self._browser_version = str(getattr(browser, "version", "") or "")
-            self._browser = browser
-            self._playwright = playwright
+            self._browser_version = str(getattr(self._browser, "version", "") or "")
             self._context = self._create_context()
             self._page = self._context.new_page()
-        except Exception:
-            if browser is not None:
-                try:
-                    browser.close()
-                except PlaywrightError:
-                    pass
-            try:
-                playwright.stop()
-            except PlaywrightError:
-                pass
-            self._browser = None
-            self._playwright = None
-            self._context = None
-            self._page = None
-            self._chrome_path = None
-            self._browser_version = None
+        except BaseException:
+            self._stop_browser()
             raise
         self._completed_fetches = 0
         self._driver_started_at = time.monotonic()
@@ -175,16 +168,18 @@ class BrowserTextFetcher:
         self._page = None
         self._chrome_path = None
         self._browser_version = None
-        if browser is not None:
-            try:
-                browser.close()
-            except self._playwright_error:
-                pass
-        if playwright is not None:
-            try:
-                playwright.stop()
-            except self._playwright_error:
-                pass
+        # The display must outlive Chrome, including failed startup and recycling.
+        with self._display:
+            if browser is not None:
+                try:
+                    browser.close()
+                except self._playwright_error:
+                    pass
+            if playwright is not None:
+                try:
+                    playwright.stop()
+                except self._playwright_error:
+                    pass
 
     def __exit__(self, exc_type, exc, traceback) -> None:
         with browser_watchdog_scope(phase="cleanup"):
