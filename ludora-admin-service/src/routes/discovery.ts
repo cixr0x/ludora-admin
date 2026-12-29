@@ -83,6 +83,7 @@ type FrontPageCategoryInput = {
 };
 
 type ItemCandidateInput = {
+  affiliate_link?: string | null;
   availability: string;
   availability_source: string;
   category_confidence: number | null;
@@ -187,7 +188,7 @@ async function withDiscoveryLock<T>(
 }
 
 const itemCandidateSelect = `
-  id, store_id, source_url, source_listing_url, title, original_title, publisher, description,
+  id, store_id, source_url, source_listing_url, affiliate_link, title, original_title, publisher, description,
   item_id, item_type, min_players, max_players, min_minutes, max_minutes,
   min_age, language, language_source, language_evidence, image_url, listing_status,
   raw_price, price, price_source, currency, availability, availability_source,
@@ -619,6 +620,7 @@ const offerReviewSelect = `
   dic.description as candidate_description,
   dic.image_url as candidate_image_url,
   dic.source_url as candidate_url,
+  dic.affiliate_link,
   dic.publisher as candidate_publisher,
   dic.language as candidate_language,
   dic.price as candidate_price,
@@ -718,6 +720,7 @@ const storeCandidatesTableConfig: TableQueryConfig = {
 
 const itemCandidatesTableConfig: TableQueryConfig = {
   columns: {
+    affiliate_link: columnSql('affiliate_link'),
     auto_list_result: {
       filterSql: "coalesce(auto_list_result ->> 'verdict', auto_list_result ->> 'status', '')",
       sortSql: "coalesce(auto_list_result ->> 'verdict', auto_list_result ->> 'status', '')"
@@ -813,6 +816,7 @@ const itemsTableConfig: TableQueryConfig = {
 
 const offerReviewsTableConfig: TableQueryConfig = {
   columns: {
+    affiliate_link: columnSql('dic.affiliate_link'),
     bgg: columnSql('i.bgg_id', 'integer'),
     candidate_availability: columnSql('dic.availability', 'choice'),
     candidate_image: columnSql('dic.image_url'),
@@ -2576,6 +2580,7 @@ export function createDiscoveryRouter(
               match_reasons = $36::jsonb,
               match_payload = $37::jsonb,
               processing_error = $38,
+              affiliate_link = case when $40::boolean then $41::text else affiliate_link end,
               last_updated = now()
           where id = $39
             and (identity_sku is null or
@@ -2599,7 +2604,7 @@ export function createDiscoveryRouter(
         select ${itemCandidateSelect}
         from updated_candidate
         `,
-        [...itemCandidateParams(input), request.params.id]
+        [...itemCandidateParams(input), request.params.id, input.affiliate_link !== undefined, input.affiliate_link ?? null]
       ));
 
       if (!result.rows[0]) {
@@ -3177,10 +3182,25 @@ function parseItemRelationshipInput(body: unknown): ItemRelationshipInput {
   return input;
 }
 
+function parseAffiliateLink(value: unknown): string | null | undefined {
+  // Older clients omit this field. Only an explicit blank or null clears it.
+  if (value === undefined || value === null) return value;
+  if (typeof value === 'string') {
+    const link = value.trim();
+    if (!link) return null;
+    if (/^https?:\/\/[^/?#]/i.test(link) && !/[\s\\\x00-\x1f\x7f]/.test(link) && URL.canParse(link)) {
+      const url = new URL(link);
+      if (!url.username && !url.password) return link;
+    }
+  }
+  throw httpError(400, 'affiliate_link must be a valid HTTP or HTTPS URL without credentials, or blank');
+}
+
 function parseItemCandidateInput(body: unknown): ItemCandidateInput {
   const value = (body ?? {}) as Record<string, unknown>;
   const title = stringField(value, 'title');
   const input: ItemCandidateInput = {
+    affiliate_link: parseAffiliateLink(value.affiliate_link),
     availability: stringField(value, 'availability') || 'unknown',
     availability_source: stringField(value, 'availability_source') || 'none',
     category_confidence: nullableNumberField(value, 'category_confidence'),

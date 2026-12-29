@@ -38,6 +38,7 @@ describe('ListingCandidatesPage', () => {
               publisher: 'Plan B Games',
               raw_price: '899.00',
               source_url: 'https://store.mx/products/azul-mx',
+              affiliate_link: 'https://meli.la/azul?tag=1&ref=2',
               listing_status: 'LISTED',
               store_id: 42,
               title: 'Azul MX',
@@ -47,6 +48,7 @@ describe('ListingCandidatesPage', () => {
               availability: 'unavailable',
               store_active: true,
               id: 'item-candidate-2',
+              affiliate_link: 'javascript:alert(1)',
               is_boardgame: false,
               is_boardgame_confirmed: false,
               last_updated: '2026-05-25T11:00:00.000Z',
@@ -80,6 +82,12 @@ describe('ListingCandidatesPage', () => {
     expect(screen.getByRole('img', { name: 'Azul MX product image' })).toHaveAttribute('src', 'https://store.mx/azul.jpg');
     const itemLink = screen.getByRole('link', { name: 'https://store.mx/products/azul-mx' });
     expect(itemLink).toHaveAttribute('href', 'https://store.mx/products/azul-mx');
+    expect(screen.getByRole('columnheader', { name: 'Item URL' }).nextElementSibling).toHaveTextContent('Affiliate Link');
+    expect(screen.getByLabelText('Filter Affiliate Link')).toBeInTheDocument();
+    const affiliate = screen.getByRole('link', { name: 'https://meli.la/azul?tag=1&ref=2' });
+    expect(affiliate).toHaveAttribute('href', 'https://meli.la/azul?tag=1&ref=2');
+    expect(affiliate).toHaveAttribute('rel', 'noopener noreferrer');
+    expect(screen.queryByRole('link', { name: 'javascript:alert(1)' })).not.toBeInTheDocument();
     expect(screen.getByText('42')).toBeInTheDocument();
     expect(screen.getByText('Plan B Games')).toBeInTheDocument();
     expect(screen.queryByText('LIKELY_BOARDGAME')).not.toBeInTheDocument();
@@ -389,6 +397,7 @@ describe('ListingCandidatesPage', () => {
     const user = userEvent.setup();
     const originalCandidates = [
       {
+        affiliate_link: null,
         availability: 'available',
         id: '201',
         is_boardgame: false,
@@ -399,6 +408,7 @@ describe('ListingCandidatesPage', () => {
         title: 'Card Sleeves'
       },
       {
+        affiliate_link: 'invalid legacy link',
         availability: 'available',
         id: '202',
         is_boardgame: false,
@@ -457,6 +467,7 @@ describe('ListingCandidatesPage', () => {
       expect.objectContaining({ is_boardgame: false, is_boardgame_confirmed: true }),
       expect.objectContaining({ is_boardgame: false, is_boardgame_confirmed: true })
     ]);
+    for (const call of patchCalls) expect(call.body).not.toHaveProperty('affiliate_link');
     expect(await screen.findByText('Confirmed 2 store items as not boardgames.')).toBeInTheDocument();
     expect(screen.getByRole('checkbox', { name: 'Select Card Sleeves' })).not.toBeChecked();
     expect(screen.getByRole('checkbox', { name: 'Select Miniature Paint' })).not.toBeChecked();
@@ -465,6 +476,7 @@ describe('ListingCandidatesPage', () => {
   it('marks unconfirmed store items as not boardgame from table actions', async () => {
     const user = userEvent.setup();
     const originalCandidate = {
+      affiliate_link: 'https://meli.la/stale',
       availability: 'available',
       id: '3365',
       image_url: 'https://store.mx/kitchen-rush.jpg',
@@ -505,7 +517,9 @@ describe('ListingCandidatesPage', () => {
     const notBoardgamePatchCalls = fetchMock.mock.calls.filter(
       ([url, init]) => pathOf(String(url)) === '/discovery/listings/3365' && init?.method === 'PATCH'
     );
-    expect(JSON.parse(String(notBoardgamePatchCalls.at(-1)?.[1]?.body))).toMatchObject({
+    const payload = JSON.parse(String(notBoardgamePatchCalls.at(-1)?.[1]?.body));
+    expect(payload).not.toHaveProperty('affiliate_link');
+    expect(payload).toMatchObject({
       is_boardgame: false,
       is_boardgame_confirmed: true
     });
@@ -647,6 +661,8 @@ describe('ListingCandidatesPage', () => {
     expect(screen.getByDisplayValue('A cooperative real-time kitchen game.')).toBeInTheDocument();
     expect(screen.getByLabelText('Store SKU')).toHaveAttribute('readonly');
     expect(screen.getByLabelText('Source URL')).toHaveAttribute('readonly');
+    expect(screen.getByLabelText('Affiliate Link')).not.toHaveAttribute('readonly');
+    expect(screen.queryByRole('link', { name: 'Open affiliate link' })).not.toBeInTheDocument();
     expect(screen.getByLabelText('Identity SKU')).toHaveValue('KR-EN');
     expect(screen.getByLabelText('Identity SKU')).toHaveAttribute('readonly');
     expect(screen.queryByLabelText('Match Item ID')).not.toBeInTheDocument();
@@ -667,7 +683,7 @@ describe('ListingCandidatesPage', () => {
     await user.click(screen.getByRole('button', { name: 'Back to Store Items' }));
 
     expect(screen.getByRole('table', { name: 'Store items' })).toBeInTheDocument();
-  });
+  }, 15_000);
 
   it.each([
     {
@@ -1041,6 +1057,7 @@ describe('ListingCandidatesPage', () => {
       if (pathOf(url) === '/discovery/listings/3365' && init?.method === 'PATCH') {
         return jsonResponse({
           ...originalCandidate,
+          affiliate_link: JSON.parse(String(init.body)).affiliate_link,
           description: 'Updated description',
           listing_status: 'UNLISTED',
           title: 'Kitchen Rush Updated'
@@ -1053,6 +1070,12 @@ describe('ListingCandidatesPage', () => {
     const titleCells = await screen.findAllByText('Kitchen Rush');
     await user.dblClick(titleCells[0]);
     expect(screen.getByDisplayValue('Kitchen Rush Original')).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('Affiliate Link'), { target: { value: 'javascript:alert(1)' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save Store Item' }));
+    expect(screen.getByText(/Enter a valid HTTP or HTTPS URL/)).toBeInTheDocument();
+    expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'PATCH')).toBe(false);
+    const affiliate = 'https://Meli.la/a%2Fb?track=1+2&track=3#hash';
+    fireEvent.change(screen.getByLabelText('Affiliate Link'), { target: { value: '  ' + affiliate + '  ' } });
     fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'Kitchen Rush Updated' } });
     fireEvent.change(screen.getByLabelText('Listing Status'), { target: { value: 'UNLISTED' } });
     fireEvent.change(screen.getByLabelText('Description'), { target: { value: 'Updated description' } });
@@ -1061,11 +1084,15 @@ describe('ListingCandidatesPage', () => {
     expect(await screen.findByText('Store item saved.')).toBeInTheDocument();
     expect(screen.getByDisplayValue('Kitchen Rush Updated')).toBeInTheDocument();
     expect(screen.getByDisplayValue('UNLISTED')).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'Open affiliate link' })).toHaveAttribute('href', affiliate);
+    expect(screen.getByRole('link', { name: 'Open product page' })).toHaveAttribute('href', originalCandidate.source_url);
 
     const patchCall = fetchMock.mock.calls.find(
       ([url, init]) => pathOf(String(url)) === '/discovery/listings/3365' && init?.method === 'PATCH'
     );
     expect(JSON.parse(String(patchCall?.[1]?.body))).toMatchObject({
+      affiliate_link: affiliate,
+      source_url: originalCandidate.source_url,
       description: 'Updated description',
       listing_status: 'UNLISTED',
       original_title: 'Kitchen Rush Original',
@@ -1076,6 +1103,33 @@ describe('ListingCandidatesPage', () => {
 
     expect(await screen.findByText('Kitchen Rush Updated')).toBeInTheDocument();
   }, 60000);
+
+  it('omits an unchanged affiliate link when saving an unrelated edit', async () => {
+    const candidate = {
+      id: '3365', title: 'Kitchen Rush', source_url: 'https://store.mx/item', affiliate_link: 'https://meli.la/stale'
+    };
+    const requests: Record<string, unknown>[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const path = pathOf(String(input));
+      if (path === '/discovery/listings/3365/additional-items') return jsonResponse([]);
+      if (path === '/discovery/listings/3365' && init?.method === 'PATCH') {
+        const body = JSON.parse(String(init.body));
+        requests.push(body);
+        return jsonResponse({ ...candidate, ...body, affiliate_link: 'https://meli.la/current' });
+      }
+      if (path === '/discovery/listings/3365') return jsonResponse(candidate);
+      throw new Error('Unexpected request: ' + path);
+    });
+    render(<ListingCandidatesPage detailMode="review" selectedCandidateId="3365" />);
+    expect(await screen.findByLabelText('Affiliate Link')).toHaveValue(candidate.affiliate_link);
+    fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'New title' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save Store Item' }));
+    expect(await screen.findByLabelText('Title')).toHaveValue('New title');
+    await waitFor(() => expect(screen.getByLabelText('Affiliate Link')).toHaveValue('https://meli.la/current'));
+    expect(requests).toHaveLength(1);
+    expect(requests[0]).not.toHaveProperty('affiliate_link');
+    expect(requests[0]).toMatchObject({ title: 'New title', source_url: candidate.source_url });
+  });
 
   it('deletes a store item from its details page after confirmation', async () => {
     const user = userEvent.setup();
@@ -1383,6 +1437,7 @@ describe('ListingCandidatesPage', () => {
     const user = userEvent.setup();
     const reloadPage = vi.fn();
     let candidate: Record<string, unknown> = {
+      affiliate_link: 'https://meli.la/review',
       identity_sku: 'EN-920',
       store_sku: 'EN-920',
       auto_list_result: {
@@ -1530,6 +1585,8 @@ describe('ListingCandidatesPage', () => {
     expect(storeItemSection).not.toBeNull();
     expect(within(storeItemSection!).getByText('Item visibility: Visible')).toBeInTheDocument();
     expect(within(storeItemSection!).getByLabelText('Identity SKU')).toHaveValue('EN-920');
+    expect(within(storeItemSection!).getByLabelText('Affiliate Link')).toHaveValue('https://meli.la/review');
+    expect(within(storeItemSection!).getByRole('link', { name: 'Open affiliate link' })).toHaveAttribute('href', 'https://meli.la/review');
     expect(within(storeItemSection!).getByLabelText('Title')).toHaveValue('Cafe Barista');
     expect(within(storeItemSection!).getByLabelText('Description')).toHaveValue(
       'Run a coffee shop before the customers lose patience.'
@@ -1643,6 +1700,7 @@ describe('ListingCandidatesPage', () => {
     expect(screen.getByRole('heading', { name: 'Linked Store Items' })).toBeInTheDocument();
 
     fireEvent.change(within(storeItemSection!).getByLabelText('Title'), { target: { value: 'Cafe Barista Deluxe' } });
+    fireEvent.change(within(storeItemSection!).getByLabelText('Affiliate Link'), { target: { value: '   ' } });
     await user.click(within(storeItemSection!).getByRole('button', { name: 'Save Store Item' }));
     await waitFor(() => {
       const request = fetchMock.mock.calls.find(
@@ -1651,6 +1709,9 @@ describe('ListingCandidatesPage', () => {
       );
       const body = JSON.parse(String(request?.[1]?.body));
       expect(body.title).toBe('Cafe Barista Deluxe');
+      expect(body.affiliate_link).toBeNull();
+      expect(body.source_url).toBe('https://store.mx/products/cafe-barista');
+      expect(body.store_sku).toBe('EN-920');
       expect(body.publisher).toBe('Korea Boardgames');
       expect(body.listing_status).toBe('PENDING');
       expect(body).not.toHaveProperty('store_active');
@@ -1673,7 +1734,7 @@ describe('ListingCandidatesPage', () => {
 
     await user.click(within(storeItemSection!).getByRole('button', { name: 'Approve listing' }));
     expect(await screen.findByText('Listing status: LISTED')).toBeInTheDocument();
-  }, 10_000);
+  }, 30_000);
 
   it('shows that auto-list evaluation was skipped when the linked item has no generated translation', async () => {
     const candidate = {

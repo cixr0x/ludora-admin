@@ -22,6 +22,7 @@ describe('OfferReviewPage', () => {
               candidate_price: '899.00',
               candidate_publisher: 'Korea Boardgames',
               candidate_url: 'https://store.mx/products/cafe-barista',
+              affiliate_link: 'https://meli.la/cafe',
               item_bgg_id: 377061,
               item_id: 77,
               item_image_url: 'https://bgg.example/coffee-rush.jpg',
@@ -83,6 +84,12 @@ describe('OfferReviewPage', () => {
       'href',
       'https://store.mx/products/cafe-barista'
     );
+    expect(screen.getByRole('columnheader', { name: 'Store item URL' }).nextElementSibling).toHaveTextContent('Affiliate Link');
+    expect(screen.getByLabelText('Filter Affiliate Link')).toBeInTheDocument();
+    const affiliate = screen.getByRole('link', { name: 'https://meli.la/cafe' });
+    expect(affiliate).toHaveAttribute('href', 'https://meli.la/cafe');
+    expect(affiliate).toHaveAttribute('target', '_blank');
+    expect(affiliate).toHaveAttribute('rel', 'noopener noreferrer');
   });
 
   it('searches and associates an existing item from the store item review table', async () => {

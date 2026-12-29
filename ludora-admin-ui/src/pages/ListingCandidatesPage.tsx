@@ -45,6 +45,7 @@ import { DataTable, type DataTableColumn } from '../components/DataTable';
 import { availabilityFilter, booleanFilter, listingStatusFilter, visibilityFilter } from '../components/tableFilterOptions';
 import { FloatingSuccessAlert } from '../components/FloatingSuccessAlert';
 import { CATALOG_ITEM_SEARCH_LIMIT } from '../components/catalogItemSearch';
+import { affiliateLinkColumn, affiliateLinkUrl } from '../components/storeItemAffiliate';
 import { storeItemVisibilityLabel } from '../components/storeItemVisibility';
 import { useInfiniteServerRows, useServerTableState } from '../components/useServerTableState';
 import { ItemsPage } from './ItemsPage';
@@ -492,10 +493,18 @@ function isBoardgameConfirmed(record: AdminRecord) {
   return field(record, ['is_boardgame_confirmed'], '').toLowerCase() === 'true';
 }
 
+function saveBoardgameState(id: string, candidate: AdminRecord, isBoardgame: boolean) {
+  if (isBoardgame) return adminApi.confirmItemCandidateBoardgame(id);
+  // A table row may predate affiliate edits made in another tab.
+  const { affiliate_link: _savedLink, ...input } = candidate;
+  return adminApi.updateItemCandidate(id, { ...input, is_boardgame: false, is_boardgame_confirmed: true });
+}
+
 const itemCandidateDetailFields: ItemCandidateDetailField[] = [
   { key: 'id', label: 'ID', readOnly: true },
   { key: 'store_id', label: 'Store ID' },
   { gridColumn: { md: 'span 2' }, key: 'source_url', label: 'Source URL' },
+  { gridColumn: { md: 'span 2' }, key: 'affiliate_link', label: 'Affiliate Link' },
   { gridColumn: { md: 'span 2' }, key: 'source_listing_url', label: 'Source Listing URL' },
   { gridColumn: { md: 'span 2' }, key: 'title', label: 'Title' },
   { gridColumn: { md: 'span 2' }, key: 'original_title', label: 'Original Title' },
@@ -542,7 +551,7 @@ const itemCandidateDetailFields: ItemCandidateDetailField[] = [
 ];
 
 const storeItemReviewDetailFields = itemCandidateDetailFields.filter((detailField) =>
-  ['title', 'description', 'identity_sku'].includes(detailField.key)
+  ['title', 'description', 'identity_sku', 'affiliate_link'].includes(detailField.key)
 );
 
 function buildItemCandidateColumns(
@@ -605,6 +614,7 @@ function buildItemCandidateColumns(
     render: (row) => itemUrlLink(row),
     sortValue: (row) => field(row, ['source_url'])
   },
+  affiliateLinkColumn,
   {
     filterValue: (row) => field(row, ['store_id']),
     filter: 'integer',
@@ -857,13 +867,7 @@ export function ListingCandidatesPage({
       setSaveMessage('');
 
       try {
-        const savedCandidate = isBoardgame
-          ? await adminApi.confirmItemCandidateBoardgame(candidateId)
-          : await adminApi.updateItemCandidate(candidateId, {
-              ...candidate,
-              is_boardgame: false,
-              is_boardgame_confirmed: true
-            });
+        const savedCandidate = await saveBoardgameState(candidateId, candidate, isBoardgame);
         setRows((currentRows) =>
           currentRows.map((row, index) => (field(row, ['id'], String(index)) === candidateId ? savedCandidate : row))
         );
@@ -948,13 +952,7 @@ export function ListingCandidatesPage({
         setUpdatingBoardgameCandidateId(id);
 
         try {
-          const savedCandidate = isBoardgame
-            ? await adminApi.confirmItemCandidateBoardgame(id)
-            : await adminApi.updateItemCandidate(id, {
-                ...candidate,
-                is_boardgame: false,
-                is_boardgame_confirmed: true
-              });
+          const savedCandidate = await saveBoardgameState(id, candidate, isBoardgame);
           successCount += 1;
           setRows((currentRows) =>
             currentRows.map((row, rowIndex) => (field(row, ['id'], String(rowIndex)) === id ? savedCandidate : row))
@@ -1598,7 +1596,7 @@ export function ListingCandidatesPage({
           columns={itemCandidateColumns}
           getRowKey={(row, index) => field(row, ['id'], String(index))}
           mobileActionLabel={(row) => `Open ${field(row, ['title', 'name'], 'store item')}`}
-          minWidth={isBatchModeEnabled ? 3466 : 3394}
+          minWidth={isBatchModeEnabled ? 3786 : 3714}
           onRowDoubleClick={(row) => {
             setDetailState('ready');
             setSaveError('');
@@ -1685,6 +1683,8 @@ function ItemCandidateForm({
   const listingStatus = field(candidate, ['listing_status'], '').toUpperCase();
   const matchedBggId = field(candidate, ['matched_bgg_id'], '');
   const sourceUrl = field(candidate, ['source_url'], '');
+  const affiliateUrl = affiliateLinkUrl(candidate.affiliate_link);
+  const [affiliateError, setAffiliateError] = useState(false);
   const hasIdentitySku = Boolean(field(candidate, ['identity_sku'], ''));
   const detailFields = (detailMode === 'review' ? storeItemReviewDetailFields : itemCandidateDetailFields)
     .filter(field => hasIdentitySku || field.key !== 'identity_sku');
@@ -1726,7 +1726,20 @@ function ItemCandidateForm({
     if (isDeleting || isSleepingReview) {
       return;
     }
-    onSave(itemCandidateInputFromForm(new FormData(event.currentTarget), detailFields, detailMode === 'review' ? candidate : undefined));
+    const { affiliate_link, ...input } = itemCandidateInputFromForm(
+      new FormData(event.currentTarget), detailFields, detailMode === 'review' ? candidate : undefined
+    );
+    const link = String(affiliate_link ?? '').trim();
+    if (link === detailValue(candidate, 'affiliate_link').trim()) {
+      onSave(input);
+      return;
+    }
+    if (link && !affiliateLinkUrl(link)) {
+      setAffiliateError(true);
+      event.currentTarget.querySelector<HTMLInputElement>('[name="affiliate_link"]')?.focus();
+      return;
+    }
+    onSave({ ...input, affiliate_link: link || null });
   }
 
   const canConfirmBggDialog =
@@ -1812,6 +1825,14 @@ function ItemCandidateForm({
       setIsGeneratingTranslation(false);
     }
   }
+
+  const detailLinks = (
+    <>
+      {sourceUrl ? <Link href={sourceUrl} rel="noreferrer" target="_blank">Open product page</Link> : null}
+      {affiliateUrl ? <Link href={affiliateUrl} rel="noopener noreferrer" target="_blank">Open affiliate link</Link> : null}
+      {imageUrl ? <Link href={imageUrl} rel="noreferrer" target="_blank">Open image</Link> : null}
+    </>
+  );
 
   return (
     <Stack spacing={2}>
@@ -2007,16 +2028,7 @@ function ItemCandidateForm({
               onGenerateTranslation={() => void handleGenerateTranslation()}
             />
             <Stack direction={{ sm: 'row', xs: 'column' }} spacing={2}>
-              {sourceUrl ? (
-                <Link href={sourceUrl} rel="noreferrer" target="_blank">
-                  Open product page
-                </Link>
-              ) : null}
-              {imageUrl ? (
-                <Link href={imageUrl} rel="noreferrer" target="_blank">
-                  Open image
-                </Link>
-              ) : null}
+              {detailLinks}
             </Stack>
           </>
         ) : (
@@ -2037,18 +2049,7 @@ function ItemCandidateForm({
                 }}
               />
             ) : null}
-            <Stack spacing={1}>
-              {sourceUrl ? (
-                <Link href={sourceUrl} rel="noreferrer" target="_blank">
-                  Open product page
-                </Link>
-              ) : null}
-              {imageUrl ? (
-                <Link href={imageUrl} rel="noreferrer" target="_blank">
-                  Open image
-                </Link>
-              ) : null}
-            </Stack>
+            <Stack spacing={1}>{detailLinks}</Stack>
           </Stack>
         )}
 
@@ -2096,7 +2097,11 @@ function ItemCandidateForm({
             ) : (
               <TextField
                 defaultValue={detailValue(candidate, detailField.key)}
+                error={detailField.key === 'affiliate_link' && affiliateError}
                 fullWidth
+                helperText={detailField.key === 'affiliate_link' && affiliateError
+                  ? 'Enter a valid HTTP or HTTPS URL without credentials, or leave this field blank.'
+                  : undefined}
                 InputProps={{ readOnly: detailField.readOnly ||
                   (hasIdentitySku && ['source_url', 'store_id', 'store_sku'].includes(detailField.key)) }}
                 key={detailField.key}
@@ -2104,6 +2109,7 @@ function ItemCandidateForm({
                 minRows={detailField.multiline ? 3 : undefined}
                 multiline={detailField.multiline}
                 name={detailField.readOnly ? undefined : detailField.key}
+                onChange={detailField.key === 'affiliate_link' ? () => setAffiliateError(false) : undefined}
                 sx={{ gridColumn: detailField.gridColumn }}
               />
             )

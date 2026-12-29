@@ -2210,6 +2210,7 @@ describe('ludora admin service', () => {
     const sql = normalizeSql(queries[0] ?? '');
     expect(sql).toContain('from store_items');
     expect(sql).toContain('source_listing_url');
+    expect(sql).toContain('affiliate_link');
     expect(sql).toContain('original_title');
     expect(sql).toContain('image_url');
     expect(sql).toContain('listing_status');
@@ -2324,6 +2325,27 @@ describe('ludora admin service', () => {
     );
   });
 
+  it.each([
+    ['/discovery/listings', 'affiliate_link'],
+    ['/admin/discovery/offer-reviews', 'dic.affiliate_link']
+  ])('filters and sorts %s by affiliate link before pagination', async (path, column) => {
+    const queries: Array<{ params?: unknown[]; sql: string }> = [];
+    const database: Database = {
+      query: async (sql, params) => {
+        queries.push({ sql: normalizeSql(sql), params });
+        return { rows: [] };
+      }
+    };
+    await request(createApp({ database })).get(path)
+      .query({ page: 0, page_size: 25, sort: 'affiliate_link', sort_direction: 'desc', filter_affiliate_link: 'meli.la' })
+      .expect(200);
+    const page = queries.find(query => query.sql.includes('order by'));
+    expect(page?.sql.split(' from store_items')[0]).toContain(column);
+    expect(page?.sql).toContain(`coalesce((${column})::text, '') ilike $1`);
+    expect(page?.sql).toContain(`order by ${column} desc`);
+    expect(page?.params).toEqual(['%meli.la%', 25, 0]);
+  });
+
   it('returns a discovery item candidate by id', async () => {
     const row = { id: '920', listing_status: 'PENDING', title: 'Cafe Barista' };
     const queries: Array<{ params?: unknown[]; sql: string }> = [];
@@ -2341,6 +2363,7 @@ describe('ludora admin service', () => {
     const query = queries[0];
     expect(normalizeSql(query.sql)).toContain('from store_items');
     expect(normalizeSql(query.sql)).toContain('source_url_origin, store_active');
+    expect(normalizeSql(query.sql)).toContain('affiliate_link');
     expect(normalizeSql(query.sql)).toContain('where id = $1');
     expect(query.params).toEqual(['920']);
   });
@@ -3132,6 +3155,7 @@ describe('ludora admin service', () => {
     expect(sql).toContain('source_url_origin is null');
     expect(sql).toContain('where id = $39');
     expect(sql).toContain('returning id, store_id, source_url, source_listing_url');
+    expect(sql).toContain('affiliate_link = case when $40::boolean then $41::text else affiliate_link end');
     expect(sql).toContain('delete from store_item_additional_items siai');
     expect(sql).toContain('siai.item_id = updated_candidate.item_id');
     expect(query.params).toEqual([
@@ -3173,8 +3197,42 @@ describe('ludora admin service', () => {
       JSON.stringify(['admin checked']),
       JSON.stringify({ reviewed: true }),
       '',
-      '3365'
+      '3365',
+      false,
+      null
     ]);
+  });
+
+  it.each([
+    ['  https://Meli.la/Aa%2Fb?t=one+two&t=2#foo  ', 'https://Meli.la/Aa%2Fb?t=one+two&t=2#foo'],
+    ['http://affiliate.example/buy', 'http://affiliate.example/buy'],
+    ['   ', null],
+    [null, null]
+  ])('updates the optional affiliate link independently of listing identity for %j', async (value, expected) => {
+    const source = 'https://store.mx/products/board-game';
+    const query = vi.fn(async (_sql: string, _params?: unknown[]) => ({ rows: [{ id: 18, affiliate_link: expected }] }));
+    const response = await request(createApp({ database: { query } })).patch('/discovery/listings/18').send({
+      title: 'Game', store_id: 42, store_sku: 'GAME', source_url: source, affiliate_link: value
+    });
+    expect(response.status).toBe(200);
+    expect(response.body.data.affiliate_link).toBe(expected);
+    const [sql, params] = query.mock.calls[0];
+    expect(normalizeSql(sql)).toContain('identity_sku = $26 and store_id is not distinct from $1 and source_url = $2');
+    expect(params?.slice(0, 2)).toEqual([42, source]);
+    expect(params?.[25]).toBe('GAME');
+    expect(params?.slice(38)).toEqual(['18', true, expected]);
+  });
+
+  it.each(['javascript:alert(1)', 'ftp://example.com', '/product', 'https://', 'https:malformed',
+    'http://store.example/a b', 'https://user:pass@store.example/', 1, false, {}])
+  ('rejects an invalid affiliate link %j before contacting the database', async value => {
+    const query = vi.fn();
+    const response = await request(createApp({ database: { query } })).patch('/discovery/listings/18').send({
+      title: 'Game', source_url: 'https://store.mx/item', affiliate_link: value
+    });
+    expect(response.status).toBe(400);
+    expect(response.body.error.message).toMatch(/affiliate_link.*HTTP.*HTTPS/);
+    expect(query).not.toHaveBeenCalled();
   });
 
   it('protects SKU identity and prevents moving an ordinary listing over a split URL', async () => {

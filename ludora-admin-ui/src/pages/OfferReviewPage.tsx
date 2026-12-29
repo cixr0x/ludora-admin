@@ -29,6 +29,7 @@ import { DataTable, type DataTableColumn } from '../components/DataTable';
 import { availabilityFilter, itemTypeFilter, listingStatusFilter, visibilityFilter } from '../components/tableFilterOptions';
 import { FloatingSuccessAlert } from '../components/FloatingSuccessAlert';
 import { CATALOG_ITEM_SEARCH_LIMIT } from '../components/catalogItemSearch';
+import { affiliateLinkColumn } from '../components/storeItemAffiliate';
 import { storeItemVisibilityLabel } from '../components/storeItemVisibility';
 import { useInfiniteServerRows, useServerTableState } from '../components/useServerTableState';
 
@@ -472,6 +473,7 @@ function buildOfferReviewColumns(
     render: (row) => candidateLink(row),
     sortValue: (row) => field(row, ['candidate_url'])
   },
+  affiliateLinkColumn,
   {
     filterValue: (row) => field(row, ['item_bgg_id']),
     filter: 'integer',
@@ -738,7 +740,7 @@ export function OfferReviewPage() {
           columns={columns}
           defaultSortColumnId="candidate_name"
           getRowKey={(row, index) => field(row, ['candidate_id'], String(index))}
-          minWidth={2984}
+          minWidth={3304}
           serverSide
           tableState={table.tableState}
           onTableStateChange={table.handleTableStateChange}
