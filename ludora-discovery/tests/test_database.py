@@ -175,7 +175,38 @@ class DatabaseRepositoryTests(unittest.TestCase):
         self.assertIn("update_lease_token = %s", sql)
         self.assertIn(refreshed.source_url, params)
         self.assertIn(refreshed.source_listing_url, params)
+        self.assertIn("last_seen_at = now()", sql)
         self.assertFalse(result.changed)
+
+    def test_missing_affiliate_listing_updates_only_stock_and_refresh_bookkeeping(self):
+        existing = replace(
+            confirmed_store_item_record(), store_sku="MLM123", price="799.00", price_source="ml_affiliate",
+            source_url_origin="https://articulo.mercadolibre.com.mx/MLM-123",
+            availability="available", availability_source="ml_affiliate",
+        )
+        absent = replace(existing, availability="unavailable")
+        for method, kwargs in (
+            ("update_item_candidate_price_availability", {}),
+            ("update_item_candidate_with_change_log", {"job_id": 99, "run_id": "manual"}),
+            ("complete_claimed_store_item_update", {
+                "attempt_id": 91, "job_id": 99, "lease_token": "lease",
+                "run_id": "continuous", "worker_id": "worker-1", "worker_name": "worker",
+            }),
+        ):
+            with self.subTest(method=method):
+                connection = FakeConnection(fetchone_rows=[(501,)])
+                result = getattr(DiscoveryRepository(connection), method)(existing, absent, **kwargs)
+                sql, params = connection.cursor_instance.executions[0]
+                self.assertIn("refreshed_date = now()", sql)
+                self.assertNotIn("last_seen_at", sql)
+                self.assertIn("availability = %s", sql)
+                self.assertIn("availability_source = %s", sql)
+                self.assertNotIn("store_active =", sql)
+                self.assertEqual(params, (501, *(["lease"] if "lease_token" in kwargs else []),
+                                          "unavailable", "ml_affiliate"))
+                self.assertTrue(result.changed)
+                logs = [p for q, p in connection.cursor_instance.executions if "store_item_update_change_log" in q]
+                self.assertEqual([p[3] for p in logs], ["availability"] if "run_id" in kwargs else [])
 
     def test_update_batch_eligibility_uses_update_switch_even_for_hidden_stores(self):
         item = replace(confirmed_store_item_record(), store_id=17)
@@ -394,7 +425,8 @@ class DatabaseRepositoryTests(unittest.TestCase):
         self.assertIn("store_items.store_active = true", due_sql)
         self.assertIn("store_items.availability <> 'unavailable'", due_sql)
         self.assertIn("store_items.next_update_at <= now()", due_sql)
-        self.assertEqual(due_sql.count("store_items.next_update_at <= now()"), 1)
+        self.assertEqual(due_sql.count("store_items.next_update_at <= now()"), 2)
+        self.assertIn("store_items.availability = 'unavailable' and (lower(trim(stores.platform)) = 'ml_affiliate'", due_sql)
         self.assertIn("store_items.update_lease_expires_at <= now()", due_sql)
         self.assertIn("store_item_update_store_cooldown", due_sql)
         self.assertIn("cooldown.store_id = store_items.store_id", due_sql)
@@ -402,7 +434,10 @@ class DatabaseRepositoryTests(unittest.TestCase):
         self.assertIn("order by random() for update of store_items skip locked limit 1", scheduled_sql)
         outer_target_sql, lateral_join, candidate_sql = target_sql.partition("cross join lateral (")
         self.assertEqual(lateral_join, "cross join lateral (", "Select the oldest item inside its scheduled store")
-        self.assertEqual(outer_target_sql.strip(), "select candidate.id, candidate.next_update_at from scheduled")
+        recovery, available = outer_target_sql.split("union all", 1)
+        self.assertIn("scheduled.availability = 'unavailable'", recovery)
+        self.assertIn("lower(trim(stores.platform)) = 'ml_affiliate'", recovery)
+        self.assertEqual(available.strip(), "select candidate.id, candidate.next_update_at from scheduled")
         target_sql, candidate_alias, outer_remainder = candidate_sql.rpartition(") candidate")
         self.assertEqual(candidate_alias, ") candidate")
         self.assertEqual(outer_remainder.strip(), "")
@@ -437,7 +472,7 @@ class DatabaseRepositoryTests(unittest.TestCase):
         self.assertIn("select id from updated where id = target_id", normalized_sql)
         self.assertEqual(
             claim_params,
-            ([], "continuous", "ee2bf2df-2330-430b-8f65-ad41dad4dc62", 300),
+            ([], "continuous", [], [], "continuous", [], "ee2bf2df-2330-430b-8f65-ad41dad4dc62", 300),
         )
         self.assertEqual(claim.record.store_item_id, 777)
 
@@ -1754,6 +1789,7 @@ class DatabaseRepositoryTests(unittest.TestCase):
         self.assertIn("listing_status = 'listed'", normalized_sql)
         self.assertIn("store_active = true", normalized_sql)
         self.assertIn("store_items.availability_source, store_items.store_active, store_items.store_sku", compact_sql)
+        self.assertIn("(store_items.availability <> 'unavailable' or lower(trim(stores.platform)) = 'ml_affiliate')", compact_sql)
         self.assertIn("stores.update_active = true", normalized_sql)
         self.assertIn("store_items.update_lease_expires_at <= now()", normalized_sql)
         self.assertIn("order by store_items.refreshed_date asc nulls first, store_items.id asc", normalized_sql)
@@ -1773,7 +1809,7 @@ class DatabaseRepositoryTests(unittest.TestCase):
         self.assertEqual(records[0].match_payload, {"source": "local"})
         self.assertEqual(connection.commits, 0)
 
-    def test_manual_candidates_include_unavailable_listings_only_at_enrolled_stores(self):
+    def test_manual_candidates_include_unavailable_listings_only_at_affiliate_or_enrolled_stores(self):
         connection = FakeConnection(fetchall_rows=[[]])
         repository = DiscoveryRepository(connection)
         repository.list_confirmed_boardgame_item_candidates(
@@ -1781,7 +1817,8 @@ class DatabaseRepositoryTests(unittest.TestCase):
         )
 
         sql, params = connection.cursor_instance.executions[0]
-        self.assertIn("store_items.availability <> 'unavailable' or store_items.store_id = any(%s::bigint[])", sql)
+        self.assertIn("(store_items.availability <> 'unavailable' or lower(trim(stores.platform)) = 'ml_affiliate' "
+                      "or store_items.store_id = any(%s::bigint[]))", sql)
         self.assertEqual(params, ([34], 12, 34, 50))
 
     def test_lists_confirmed_boardgame_item_candidates_filters_selected_stores_before_limit(self):

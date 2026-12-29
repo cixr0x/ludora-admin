@@ -130,6 +130,7 @@ STORE_ITEM_PRICE_AVAILABILITY_REFRESH_FIELDS = (
 STORE_ITEM_UPDATE_RATE_LIMITED_PLATFORMS = {"shopify", "woocommerce", ML_AFFILIATE}
 STORE_ITEM_UPDATE_COORDINATOR_KEY = "ludora:store-item-update-coordinator"
 PER_STORE_CURSOR_ADVANCE_LIMIT = 8
+ML_AFFILIATE_STORE_SQL = f"lower(trim(stores.platform)) = '{ML_AFFILIATE}'"
 
 # Match the Admin schedule. One stable representative per URL, preferring
 # recoverable stock over unavailable rows. A leased sibling always wins.
@@ -693,25 +694,28 @@ class DiscoveryRepository:
             order by store_items.next_update_at, store_items.id
             limit 256
         """
-        due_window = due_items.format(leader=URL_UPDATE_LEADER, availability="store_items.availability <> 'unavailable'")
+        available_window = due_items.format(leader=URL_UPDATE_LEADER, availability="store_items.availability <> 'unavailable'")
+        recovery_window = due_items.format(
+            leader=URL_UPDATE_LEADER,
+            availability=f"store_items.availability = 'unavailable' and "
+                         f"({ML_AFFILIATE_STORE_SQL} or store_items.store_id = any(%s::bigint[]))",
+        )
         window_params = (list(excluded_store_ids), worker_name)
-        due_params: tuple[object, ...] = window_params
-        scheduled_columns = ""
-        verified_target = ""
-        available_target_filter = ""
-        target_params: tuple[object, ...] = ()
-        if verified_sitemap_store_ids:
-            recovery_window = due_items.format(
-                leader=URL_UPDATE_LEADER,
-                availability="store_items.availability = 'unavailable' and store_items.store_id = any(%s::bigint[])",
-            )
-            due_window = f"""
-                select id from (({due_window}) union all ({recovery_window})) due
-                order by next_update_at, id limit 256
-            """
-            enrolled_store_ids = list(verified_sitemap_store_ids)
-            due_params = (*window_params, enrolled_store_ids, *window_params)
-            scheduled_columns = """,
+        enrolled_store_ids = list(verified_sitemap_store_ids)
+
+        # An unavailable listing needs its own due slot so it cannot consume
+        # another item's slot early or lose its slot to a stale available item.
+        with self.connection.cursor() as cursor:
+            cursor.execute(
+                f"""
+                with due_window as materialized (
+                    select id from (({available_window}) union all ({recovery_window})) due
+                    order by next_update_at, id limit 256
+                ), scheduled as (
+                    select
+                        store_items.id,
+                        store_items.store_id,
+                        store_items.next_update_at,
                         store_items.availability,
                         store_items.is_boardgame,
                         store_items.is_boardgame_confirmed,
@@ -721,12 +725,15 @@ class DiscoveryRepository:
                         store_items.store_active,
                         store_items.update_lease_token,
                         store_items.update_lease_expires_at
-            """
-            # An unavailable listing needs its own due slot so it cannot consume
-            # another item's slot early or lose its slot to a stale available item.
-            verified_target = """
+                    from store_items
+                    join due_window on due_window.id = store_items.id
+                    order by random()
+                    for update of store_items skip locked
+                    limit 1
+                ), target as (
                     select scheduled.id, scheduled.next_update_at
                     from scheduled
+                    join stores on stores.id = scheduled.store_id
                     where scheduled.availability = 'unavailable'
                       and scheduled.is_boardgame = true
                       and scheduled.is_boardgame_confirmed = true
@@ -734,34 +741,13 @@ class DiscoveryRepository:
                       and scheduled.source_url <> ''
                       and scheduled.listing_status = 'LISTED'
                       and scheduled.store_active = true
-                      and scheduled.store_id = any(%s::bigint[])
+                      and ({ML_AFFILIATE_STORE_SQL} or scheduled.store_id = any(%s::bigint[]))
                       and scheduled.next_update_at <= now()
                       and (
                         scheduled.update_lease_token is null
                         or scheduled.update_lease_expires_at <= now()
                       )
                     union all
-            """
-            available_target_filter = "and scheduled.availability <> 'unavailable'"
-            target_params = (enrolled_store_ids,)
-
-        with self.connection.cursor() as cursor:
-            cursor.execute(
-                f"""
-                with due_window as materialized (
-                    {due_window}
-                ), scheduled as (
-                    select
-                        store_items.id,
-                        store_items.store_id,
-                        store_items.next_update_at{scheduled_columns}
-                    from store_items
-                    join due_window on due_window.id = store_items.id
-                    order by random()
-                    for update of store_items skip locked
-                    limit 1
-                ), target as (
-                    {verified_target}
                     select
                         candidate.id,
                         candidate.next_update_at
@@ -773,7 +759,7 @@ class DiscoveryRepository:
                         from store_items
                         join stores on stores.id = store_items.store_id
                         where store_items.store_id = scheduled.store_id
-                          {available_target_filter}
+                          and scheduled.availability <> 'unavailable'
                           and stores.update_active = true
                           and store_items.is_boardgame = true
                           and store_items.is_boardgame_confirmed = true
@@ -823,7 +809,7 @@ class DiscoveryRepository:
                 from updated
                 where id = target_id
                 """,
-                (*due_params, *target_params, lease_token, lease_seconds),
+                (*window_params, enrolled_store_ids, *window_params, enrolled_store_ids, lease_token, lease_seconds),
             )
             claimed_row = cursor.fetchone()
             if not claimed_row:
@@ -854,11 +840,12 @@ class DiscoveryRepository:
             for _ in range(PER_STORE_CURSOR_ADVANCE_LIMIT):
                 with self.connection.cursor() as cursor:
                     cursor.execute(
-                        """
+                        f"""
                         select schedule.store_id, schedule.window_start,
                                now() >= schedule.next_due_at
                                  + (schedule.window_end - schedule.window_start)
-                                   / schedule.eligible_item_count::double precision as missed
+                                   / schedule.eligible_item_count::double precision as missed,
+                               {ML_AFFILIATE_STORE_SQL} as is_affiliate_list
                         from store_item_update_store_schedules schedule
                         join stores on stores.id = schedule.store_id
                         where stores.update_active = true
@@ -883,11 +870,11 @@ class DiscoveryRepository:
                     if not schedule:
                         self.connection.commit()
                         return None
-                    store_id, window_start, missed = schedule
+                    store_id, window_start, missed, is_affiliate_list = schedule
                     candidate = None
                     if not missed:
                         claim_args = (cursor, store_id, window_start, lease_token, lease_seconds)
-                        include_recovery = store_id in verified_sitemap_store_ids
+                        include_recovery = is_affiliate_list or store_id in verified_sitemap_store_ids
                         candidate = self._lease_per_store_update_item(*claim_args, include_recovery=include_recovery)
                         if candidate is None:
                             candidate = self._lease_per_store_update_item(
@@ -2460,10 +2447,10 @@ class DiscoveryRepository:
         *,
         verified_sitemap_store_ids: Sequence[int] = (),
     ) -> list[DiscoveryItemCandidateRecord]:
-        availability = "store_items.availability <> 'unavailable'"
+        availability = f"store_items.availability <> 'unavailable' or {ML_AFFILIATE_STORE_SQL}"
         params: list[object] = []
         if verified_sitemap_store_ids:
-            availability = f"({availability} or store_items.store_id = any(%s::bigint[]))"
+            availability += " or store_items.store_id = any(%s::bigint[])"
             params.append(list(verified_sitemap_store_ids))
         sql = f"""
             select {_qualified_item_candidate_select_columns('store_items')}
@@ -2476,7 +2463,7 @@ class DiscoveryRepository:
               and store_items.source_url <> ''
               and store_items.listing_status = 'LISTED'
               and store_items.store_active = true
-              and {availability}
+              and ({availability})
               and {URL_UPDATE_LEADER}
               and (
                 store_items.update_lease_token is null
@@ -2658,13 +2645,17 @@ class DiscoveryRepository:
         claimed = lease_token is not None
         params = (store_item_id, lease_token) if claimed else (store_item_id,)
         fields = _store_item_refresh_fields(include_title=include_title)
-        if data["price_source"] == ML_AFFILIATE and data["source_url_origin"]:
+        missing_affiliate = data["availability_source"] == ML_AFFILIATE and data["availability"] == "unavailable"
+        if missing_affiliate:
+            # No current card was seen. Preserve the last observed price, title, URLs and timestamp.
+            fields = ("availability", "availability_source")
+        elif data["price_source"] == ML_AFFILIATE and data["source_url_origin"]:
             # Keep current buyer URLs without treating tracking churn as a price
             # change or storing one tracking token per check in the change log.
             fields += ("source_url", "source_listing_url")
         try:
             cursor.execute(
-                _update_item_candidate_price_availability_sql(fields, claimed=claimed),
+                _update_item_candidate_price_availability_sql(fields, claimed=claimed, seen=not missing_affiliate),
                 (*params, *(data[field_name] for field_name in fields)),
             )
             return cursor.fetchone() is not None
@@ -2829,8 +2820,10 @@ def _update_item_candidate_sql(*, refresh_from_source: bool = False) -> str:
     """
 
 
-def _update_item_candidate_price_availability_sql(fields: tuple[str, ...], *, claimed: bool) -> str:
+def _update_item_candidate_price_availability_sql(fields: tuple[str, ...], *, claimed: bool, seen: bool) -> str:
     assignments = ",\n            ".join(f"{field_name} = %s" for field_name in fields)
+    if seen:
+        assignments += ",\n            last_seen_at = now()"
     lease_filter = " and update_lease_token = %s::uuid and update_lease_expires_at > clock_timestamp()" if claimed else ""
     lease_assignments = (
         """,
@@ -2848,7 +2841,6 @@ def _update_item_candidate_price_availability_sql(fields: tuple[str, ...], *, cl
     ), refreshed as (
         update store_items si
         set {assignments},
-            last_seen_at = now(),
             refreshed_date = now(),
             next_update_at = null,
             consecutive_update_failures = 0,

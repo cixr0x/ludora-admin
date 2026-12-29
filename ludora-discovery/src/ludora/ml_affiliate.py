@@ -1,6 +1,7 @@
 """Mercado Libre México affiliate lists. Only list pages are ever requested."""
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -18,6 +19,8 @@ PLATFORM = "ml_affiliate"
 _LIST_HOSTS = {"www.mercadolibre.com.mx", "mercadolibre.com.mx"}
 _PRODUCT_HOSTS = _LIST_HOSTS | {"articulo.mercadolibre.com.mx"}
 _LIST_PATH = re.compile(r"/social/[\w.-]+/lists/[\w-]+/?")
+_SELLER_ID = re.compile(r"MLM[0-9]+")
+_PAGE_CONTEXT = re.compile(r"_n\.ctx\.r\s*=\s*")
 _MONEY = re.compile(
     r"(?:Ahora:\s*)?([\d,. ]+?)\s+pesos? mexicanos?(?: con (\d{1,2}) centavos?)?", re.I
 )
@@ -48,8 +51,11 @@ def _request_identity(url: str) -> tuple[str, str, str, str]:
 
 
 def _total_items(html: str) -> int | None:
-    match = re.search(r'"totalItems"\s*:\s*(\d+)', html)
-    return int(match[1]) if match else None
+    totals = set(re.findall(r'"totalItems"\s*:\s*([^,}\s]+)', html))
+    if len(totals) != 1:
+        return None
+    value = totals.pop()
+    return int(value) if re.fullmatch(r"0|[1-9][0-9]{0,8}", value) else None
 
 
 def fetch_list_page(
@@ -159,7 +165,7 @@ def _listing_id(href: str) -> str:
     if len(wids) != 1:
         return ""
     sku = wids.pop()
-    return sku if re.fullmatch(r"MLM[0-9]+", sku) else ""
+    return sku if _SELLER_ID.fullmatch(sku) else ""
 
 
 @dataclass
@@ -170,10 +176,9 @@ class _Card:
     whole: str = ""
     cents: str = ""
 
-    def candidate(self, store_id: int | None, store_url: str) -> DiscoveryItemCandidateRecord | None:
-        sku = _listing_id(self.href)
+    def candidate(self, sku: str, store_id: int | None, store_url: str) -> DiscoveryItemCandidateRecord | None:
         title = " ".join(self.title.split())
-        if not sku or not title or not re.fullmatch(r"[0-9]{0,2}", self.cents):
+        if not title or not re.fullmatch(r"[0-9]{0,2}", self.cents):
             return None
         if not re.fullmatch(r"[0-9]+|[0-9]{1,3}(?:[,. ][0-9]{3})+", self.whole):
             return None
@@ -200,12 +205,16 @@ class _ListParser(HTMLParser):
     def __init__(self):
         super().__init__()
         self.cards: list[_Card] = []
+        self.card_count = 0
         self.next_url = ""
+        self._in_script = False
+        self._contexts: list[tuple[str, int]] = []
         self._pagination: list[tuple[str, list[str]]] = []
         self._card: _Card | None = None
         self._stack: list[tuple[str, str]] = []
 
     def handle_starttag(self, tag, attrs):
+        self._in_script = tag == "script"
         attrs = dict(attrs)
         classes = (attrs.get("class") or "").split()
         if tag in {"a", "link"} and attrs.get("href"):
@@ -221,6 +230,7 @@ class _ListParser(HTMLParser):
         if tag not in _VOID and (self._pagination or "aff-social-pagination__container" in classes):
             self._pagination.append((tag, classes))
         if "poly-card" in classes:
+            self.card_count += 1
             self._card = _Card()
             self._stack.clear()
         card = self._card
@@ -255,6 +265,11 @@ class _ListParser(HTMLParser):
             self._stack.append((tag, field))
 
     def handle_data(self, data):
+        if self._in_script:
+            script = data.lstrip()
+            match = _PAGE_CONTEXT.match(script)
+            if match:
+                self._contexts.append((script, match.end()))
         if self._card is None or not self._stack:
             return
         field = self._stack[-1][1]
@@ -266,6 +281,8 @@ class _ListParser(HTMLParser):
             self._card.cents = data.strip()
 
     def handle_endtag(self, tag):
+        if tag == "script":
+            self._in_script = False
         if self._pagination and self._pagination[-1][0] == tag:
             self._pagination.pop()
         if not self._stack or self._stack[-1][0] != tag:
@@ -274,6 +291,30 @@ class _ListParser(HTMLParser):
         if not self._stack and self._card is not None:
             self.cards.append(self._card)
             self._card = None
+
+    def confirms_empty_list(self, list_id: str) -> bool:
+        # A loading shell can contain the expected route and an unrelated zero cart total.
+        if len(self._contexts) != 1:
+            return False
+
+        def unique_fields(pairs):
+            fields = dict(pairs)
+            if len(fields) != len(pairs):
+                raise ValueError("Ambiguous list metadata")
+            return fields
+
+        payload, start = self._contexts[0]
+        try:
+            context, end = json.JSONDecoder(object_pairs_hook=unique_fields).raw_decode(payload, start)
+            props = context["appProps"]["pageProps"]
+        except (ValueError, KeyError, TypeError, RecursionError):
+            return False
+        return (
+            isinstance(props, dict) and props.get("listId") == list_id
+            and type(props.get("totalItems")) is int and props["totalItems"] == 0
+            and props.get("polycards") == []
+            and not _PAGE_CONTEXT.search(payload, end)
+        )
 
 
 class ListLoadError(RuntimeError):
@@ -287,11 +328,35 @@ class ListRequestError(ListLoadError):
         self.retry_after_seconds = retry_after_seconds
 
 
+@dataclass
+class _ListSnapshot:
+    path: str
+    records: dict[str, DiscoveryItemCandidateRecord]
+    seller_ids: set[str]
+    complete: bool
+
+    def confirms_absence(self, existing: DiscoveryItemCandidateRecord, store_url: str) -> bool:
+        return (
+            self.complete and _SELLER_ID.fullmatch(existing.store_sku or "") is not None
+            and existing.store_sku not in self.seller_ids
+            and (_list_path(existing.source_listing_url) == self.path
+                 or _request_identity(existing.source_listing_url) == _request_identity(store_url))
+        )
+
+
 def load_list(
     store_url: str, store_id: int | None, *, trace_logger: TraceLogger | None = None,
     before_request: Callable[[str], None] | None = None,
     cancellation_token: CancellationToken | None = None,
 ) -> dict[str, DiscoveryItemCandidateRecord]:
+    return _load_snapshot(store_url, store_id, for_update=False, trace_logger=trace_logger,
+                          before_request=before_request, cancellation_token=cancellation_token).records
+
+
+def _load_snapshot(
+    store_url: str, store_id: int | None, *, for_update: bool, trace_logger: TraceLogger | None,
+    before_request: Callable[[str], None] | None, cancellation_token: CancellationToken | None,
+) -> _ListSnapshot:
     from ludora.browser_fetch import create_discovery_browser_fetcher
 
     trace = trace_logger or NullTraceLogger()
@@ -304,7 +369,10 @@ def load_list(
         with create_discovery_browser_fetcher(
             trace_logger=trace, cancellation_token=cancellation_token, affiliate_list_only=True,
         ) as browser:
-            return _load_pages(store_url, store_id, browser, trace, before_request, cancellation_token)
+            snapshot = _load_pages(store_url, store_id, browser, trace, before_request, cancellation_token)
+            if not snapshot.records and not (for_update and snapshot.complete):
+                raise ListLoadError("Mercado Libre list contained no readable priced product cards")
+            return snapshot
     except OperationCancelled:
         raise
     except (ValueError, RuntimeError, OSError) as exc:
@@ -318,12 +386,14 @@ def load_list(
 def _load_pages(
     store_url: str, store_id: int | None, browser, trace: TraceLogger,
     before_request: Callable[[str], None] | None, cancellation_token: CancellationToken | None,
-) -> dict[str, DiscoveryItemCandidateRecord]:
+) -> _ListSnapshot:
     url = store_url
     path = _list_path(url)
     visited: set[tuple[str, str, str, str]] = set()
     pages = 0
     records: dict[str, DiscoveryItemCandidateRecord] = {}
+    seller_ids: set[str] = set()
+    complete = True
     total = None
     while url:
         raise_if_cancelled(cancellation_token)
@@ -348,20 +418,31 @@ def _load_pages(
         parser = _ListParser()
         parser.feed(response.text)
         parser.close()
-        if total is None:
-            total = _total_items(response.text)
+        page_total = _total_items(response.text)
+        if pages == 1:
+            total = page_total
+        if page_total is None or page_total != total or parser.card_count != len(parser.cards):
+            complete = False
+        if not parser.cards and (total != 0 or pages != 1 or parser.next_url
+                                 or not parser.confirms_empty_list(path.rsplit("/", 1)[-1])):
+            complete = False
         for card in parser.cards:
-            record = card.candidate(store_id, store_url)
+            sku = _listing_id(card.href)
+            if not sku:
+                complete = False
+                continue
+            # An unpriced card proves presence but cannot supply a fresh price or availability.
+            seller_ids.add(sku)
+            record = card.candidate(sku, store_id, store_url)
             if record:
                 records.setdefault(record.store_sku, record)
         url = urljoin(response.url, parser.next_url) if parser.next_url else ""
         if url and _list_path(url) != path:
             raise RuntimeError("Mercado Libre pagination left the requested list")
-    if not records:
-        raise RuntimeError("Mercado Libre list contained no readable priced product cards")
+    complete = complete and total == len(seller_ids)
     trace.log("ml_affiliate.list.loaded", store_id=store_id, fetch_method="browser", pages=pages, products=len(records),
-              expected_products=total, partial=total is not None and total > len(records))
-    return records
+              expected_products=total, partial=not complete or total != len(records), complete_listing_ids=complete)
+    return _ListSnapshot(path, records, seller_ids, complete)
 
 
 class MissingListCard(RuntimeError):
@@ -372,7 +453,7 @@ class AffiliateListRefresher:
     """One snapshot per store per manual job, bounded freshness for long-lived workers."""
     def __init__(self, ttl_seconds: float | None = None):
         self._ttl_seconds = ttl_seconds
-        self._snapshots: dict[int | None, tuple[str, float, dict[str, DiscoveryItemCandidateRecord]]] = {}
+        self._snapshots: dict[int | None, tuple[str, float, _ListSnapshot]] = {}
         self._failures: dict[int | None, tuple[str, float, str]] = {}
 
     def refresh(
@@ -388,8 +469,8 @@ class AffiliateListRefresher:
         if (snapshot is None or snapshot[0] != store_url
                 or (self._ttl_seconds is not None and monotonic() - snapshot[1] >= self._ttl_seconds)):
             try:
-                cards = load_list(store_url, existing.store_id, before_request=before_request,
-                                  trace_logger=trace_logger, cancellation_token=cancellation_token)
+                current = _load_snapshot(store_url, existing.store_id, for_update=True, before_request=before_request,
+                                         trace_logger=trace_logger, cancellation_token=cancellation_token)
             except OperationCancelled:
                 raise
             except (ValueError, RuntimeError) as exc:
@@ -399,10 +480,13 @@ class AffiliateListRefresher:
                     raise
                 raise ListLoadError(str(exc)) from exc
             self._failures.pop(existing.store_id, None)
-            snapshot = (store_url, monotonic(), cards)
+            snapshot = (store_url, monotonic(), current)
             self._snapshots[existing.store_id] = snapshot
-        card = snapshot[2].get(existing.store_sku)
+        current = snapshot[2]
+        card = current.records.get(existing.store_sku)
         if card is None:
+            if current.confirms_absence(existing, store_url):
+                return replace(existing, availability="unavailable", availability_source=PLATFORM)
             raise MissingListCard(f"No priced affiliate list card for {existing.store_sku}")
         return replace(
             existing, source_url=card.source_url, source_listing_url=store_url,

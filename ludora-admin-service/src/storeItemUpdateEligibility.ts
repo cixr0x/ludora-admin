@@ -76,10 +76,10 @@ function isSitemapUrl(value: string): boolean {
 }
 
 export function storeItemUpdateAvailabilitySql(verifiedStoreIdsParameter?: number): string {
-  const available = "store_items.availability <> 'unavailable'";
+  const eligible = "store_items.availability <> 'unavailable' or lower(trim(stores.platform)) = 'ml_affiliate'";
   return verifiedStoreIdsParameter === undefined
-    ? available
-    : `(${available} or store_items.store_id = any($${verifiedStoreIdsParameter}::bigint[]))`;
+    ? `(${eligible})`
+    : `(${eligible} or store_items.store_id = any($${verifiedStoreIdsParameter}::bigint[]))`;
 }
 
 // Mirror discovery's URL_UPDATE_LEADER. One URL consumes one scheduling slot.

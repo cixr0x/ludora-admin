@@ -89,6 +89,9 @@ describe('store item update schedule service', () => {
       }
     ]);
     expect(normalizeSql(database.queries[4].sql)).toContain('group by store_items.store_id');
+    expect(normalizeSql(database.queries[4].sql)).toContain(
+      "(store_items.availability <> 'unavailable' or lower(trim(stores.platform)) = 'ml_affiliate')"
+    );
     expect(seed.sql).toContain('insert into store_item_update_store_schedules');
   });
 
@@ -159,7 +162,7 @@ describe('store item update schedule service', () => {
     }
   });
 
-  it('schedules unavailable listings only for enrolled stores while requiring active listings', async () => {
+  it('schedules active unavailable listings only for affiliate lists or enrolled stores', async () => {
     const database = new FakeSessionDatabase([
       [{ acquired: true }],
       [runningRun()],
@@ -175,7 +178,8 @@ describe('store item update schedule service', () => {
 
     const distribution = database.queries[3];
     expect(normalizeSql(distribution.sql)).toContain(
-      "store_items.store_active = true and (store_items.availability <> 'unavailable' or store_items.store_id = any($3::bigint[]))"
+      "store_items.store_active = true and (store_items.availability <> 'unavailable' "
+      + "or lower(trim(stores.platform)) = 'ml_affiliate' or store_items.store_id = any($3::bigint[]))"
     );
     expect(distribution.params?.[2]).toEqual(['17']);
   });

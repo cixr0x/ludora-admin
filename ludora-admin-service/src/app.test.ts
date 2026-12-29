@@ -5631,7 +5631,9 @@ describe('ludora admin service', () => {
     expect(listingSql).toContain("store_items.source_url <> ''");
     expect(listingSql).toContain("store_items.listing_status = 'listed'");
     expect(listingSql).toContain('store_items.store_active = true');
-    expect(listingSql).toContain("store_items.availability <> 'unavailable'");
+    expect(listingSql).toContain(
+      "(store_items.availability <> 'unavailable' or lower(trim(stores.platform)) = 'ml_affiliate')"
+    );
     expect(listingSql).toContain('group by stores.id, stores.name, stores.platform, staleness_hour');
     const attemptSql = normalizeSql(attemptQueries[0].sql);
     expect(attemptSql).toContain("attempts.started_at >= $1::timestamptz - interval '24 hours'");

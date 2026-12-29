@@ -152,15 +152,23 @@ Both match current MXN prices by listing ID without opening product pages.
 
 Discovery and both update paths treat every valid priced seller card as
 `available` with availability source `ml_affiliate`, even when the card says
-sold out or paused. Existing offers get this status on their next successful
-refresh. Missing or unreadable cards leave the previous price and stock untouched.
+sold out or paused. If a complete scan of the offer's own list omits that
+seller listing ID, manual and continuous updates mark the offer `unavailable`
+with the same source. They preserve its last price, links and last-seen time.
+The listing stays active and eligible for later updates without sitemap
+enrollment. A priced card with the same seller ID restores availability.
 
 The reader waits for the list's pagination controls when the reported total
 exceeds the number of cards on the page. It follows enabled **Siguiente**
 links within the same list and stops at a disabled final link. Check
-`ml_affiliate.list.loaded` for the page and product counts. A `partial` value
-of `true` means the reported `totalItems` exceeds the number of distinct
-readable offers. This can happen even after reaching the last page.
+`ml_affiliate.list.loaded` for the page and product counts. Only
+`complete_listing_ids=true` can establish absence. The reported `totalItems`
+must stay consistent across pages and match the number of distinct seller
+IDs, with every card identifiable. For an empty list, the same page metadata
+object must contain the matching `listId`, a zero `totalItems` count and an
+empty `polycards` array. Missing or conflicting data leaves unmatched offers unchanged.
+An unpriced card counts toward ID coverage but leaves that offer's price and
+stock unchanged. A `partial` scan can still refresh the priced cards it read.
 
 Mercado Libre documents commissions on purchases made through a
 [shared list](https://www.mercadolibre.com.mx/ayuda/porcentaje-pago-afiliados_27913).

@@ -1,3 +1,4 @@
+import json
 import sys
 import unittest
 from dataclasses import replace
@@ -53,6 +54,13 @@ def card(href=MATCH, title=TITLE, whole="273", cents="42", suffix=""):
 
 def snapshot(html, total=2, url=LIST):
     return FetchResult(url, f'<script>window.page={{"totalItems":{total},"limit":16}}</script>{html}')
+
+
+def empty_snapshot(list_id=LIST.rsplit("/", 1)[-1], **changes):
+    props = {"siteId": "MLM", "listName": "Juegos", "listId": list_id,
+             "totalItems": 0, "polycards": [], **changes}
+    context = json.dumps({"appProps": {"pageProps": props}})
+    return FetchResult(LIST, f'<script nonce="abc">_n.ctx.r={context};window.loaded=true;</script>')
 
 
 def pager(href, *, disabled=False):
@@ -367,7 +375,7 @@ class AffiliateTests(unittest.TestCase):
                 ml.load_list(url, 7)
         self.fetch.assert_not_called()
         self.factory.assert_not_called()
-        for response in (None, FetchResult(LIST, "", 403), snapshot("", total=0),
+        for response in (None, FetchResult(LIST, "", 403), snapshot("", total=0), empty_snapshot(),
                          snapshot(card(), url="https://www.mercadolibre.com.mx/gz/account-verification")):
             with self.subTest(response=response), self.assertRaises(RuntimeError):
                 self.fetch.return_value = response
@@ -395,8 +403,8 @@ class AffiliateTests(unittest.TestCase):
             collect_store_inventory(SHARE, 7, self.repository, platform=ml.PLATFORM, cancellation_token=token)
         self.fetch.assert_not_called()
 
-    def test_manual_update_reads_one_current_list_for_update_only_store_and_skips_missing_items(self):
-        self.fetch.return_value = snapshot(card() + card(SHUFFLER, suffix="<span>Publicación pausada</span>"))
+    def test_manual_update_reads_one_partial_list_for_update_only_store_and_skips_missing_items(self):
+        self.fetch.return_value = snapshot(card() + card(SHUFFLER, suffix="<span>Publicación pausada</span>"), total=3)
         self.repository.list_store_item_discovery_sources.side_effect = [[], [self.source]]
         missing = replace(offer("MLM99999999"), store_item_id=73, availability="out_of_stock", availability_source="manual")
         self.repository.list_confirmed_boardgame_item_candidates.return_value = [
@@ -426,6 +434,53 @@ class AffiliateTests(unittest.TestCase):
             self.assertEqual((saved.availability, saved.availability_source), ("available", ml.PLATFORM))
         self.assertIs(next(r for r in rows if r.store_item_id == 73), missing)
         self.assertEqual((missing.availability, missing.availability_source), ("out_of_stock", "manual"))
+
+    def test_manual_update_marks_only_the_absent_seller_unavailable_then_restores_it(self):
+        other_url = MATCH.replace("4206181256", "4206181257")
+        self.fetch.side_effect = [
+            snapshot(card(other_url) + pager("?page=2")),
+            snapshot(card(SHUFFLER) + pager("?page=3", disabled=True), url=LIST + "?page=2"),
+            snapshot(card(whole="325"), total=1),
+        ]
+        existing = replace(offer(), availability="available", availability_source=ml.PLATFORM)
+        other = replace(offer("MLM4206181257"), store_item_id=72, source_url=other_url)
+        self.repository.list_confirmed_boardgame_item_candidates.return_value = [existing, other]
+        rows = update_confirmed_store_items(self.repository, run_id="first", job_id=17)
+        missing, present = rows
+        self.assertEqual(missing, replace(existing, availability="unavailable"))
+        self.assertEqual((present.store_sku, present.availability), (other.store_sku, "available"))
+        self.assertEqual(self.fetch.call_count, 2)
+        self.repository.list_confirmed_boardgame_item_candidates.return_value = [missing]
+        [restored] = update_confirmed_store_items(self.repository, run_id="later", job_id=18)
+        self.assertEqual((restored.availability, restored.price, restored.source_url), ("available", "325.42", MATCH))
+        self.assertEqual(self.repository.update_item_candidate_with_change_log.call_count, 3)
+        self.repository.mark_item_candidate_inactive.assert_not_called()
+
+    def test_uncertain_coverage_wrong_list_and_invalid_listing_ids_never_confirm_absence(self):
+        unidentifiable = MATCH.replace("&wid=MLM4206181256", "")
+        for record, pages in (
+            (offer(), [FetchResult(LIST, card(SHUFFLER))]),
+            (offer(), [snapshot(card(SHUFFLER), total=0)]),
+            (offer(), [snapshot(card(SHUFFLER) + card(SHUFFLER), total=2)]),
+            (offer(), [snapshot(card(SHUFFLER) + card(unidentifiable), total=1)]),
+            (offer(), [snapshot(card(SHUFFLER) + pager("?page=2")),
+                       snapshot(card(MATCH.replace("4206181256", "4206181257")), total=3, url=LIST + "?page=2")]),
+            (replace(offer(), source_listing_url=LIST.replace("/example/", "/other/")), [snapshot(card(SHUFFLER), 1)]),
+            (offer(""), [snapshot(card(SHUFFLER), total=1)]),
+            (offer("MLMU12345"), [snapshot(card(SHUFFLER), total=1)]),
+        ):
+            with self.subTest(record=record.store_sku, pages=len(pages)), self.assertRaises(ml.MissingListCard):
+                self.fetch.side_effect = pages
+                ml.AffiliateListRefresher().refresh(record, SHARE)
+
+    def test_unpriced_seller_proves_presence_without_blocking_another_sellers_absence(self):
+        self.fetch.return_value = snapshot(card(whole="0", cents="00") + card(SHUFFLER))
+        cache = ml.AffiliateListRefresher()
+        with self.assertRaises(ml.MissingListCard):
+            cache.refresh(offer(), SHARE)
+        missing = cache.refresh(offer("MLM99999999"), SHARE)
+        self.assertEqual((missing.availability, missing.availability_source), ("unavailable", ml.PLATFORM))
+        self.fetch.assert_called_once()
 
     def process(self, cache, record):
         _process_claim(
@@ -457,6 +512,61 @@ class AffiliateTests(unittest.TestCase):
         self.detail.assert_called_once()
         self.assertIsNone(self.detail.call_args.kwargs["browser_fetcher"])
         self.assertTrue(any(c.args[0] == "item_update.store.list_failed" for c in self.trace.log.call_args_list))
+
+    @patch("ludora.continuous_update_worker._log")
+    def test_worker_recovers_after_a_verified_empty_list_and_snapshot_expiry(self, _log):
+        cache = ml.AffiliateListRefresher(ttl_seconds=300)
+        self.fetch.side_effect = [empty_snapshot(), snapshot(card(), total=1)]
+        existing = replace(offer(), source_listing_url=SHARE, availability="available")
+        with patch("ludora.ml_affiliate.monotonic", return_value=0) as clock:
+            self.process(cache, existing)
+            missing = self.repository.complete_claimed_store_item_update.call_args.args[1]
+            self.assertEqual(missing, replace(existing, availability="unavailable", availability_source=ml.PLATFORM))
+            clock.return_value = 301
+            self.process(cache, missing)
+        restored = self.repository.complete_claimed_store_item_update.call_args.args[1]
+        self.assertEqual((restored.availability, restored.price), ("available", "273.42"))
+        self.repository.fail_claimed_store_item_update.assert_not_called()
+        self.repository.deactivate_claimed_store_item_update.assert_not_called()
+
+    @patch("ludora.continuous_update_worker._log")
+    def test_worker_rejects_split_ambiguous_or_invalid_empty_list_metadata(self, _log):
+        list_id = LIST.rsplit("/", 1)[-1]
+        loading = (f'<title>Loading</title><script>window.route={{"listId":"{list_id}"}}</script>'
+                   '<script>window.cart={"totalItems":0}</script>')
+        valid = empty_snapshot().text
+        for html in (
+            loading,
+            valid + valid,
+            valid.replace("}}};", "};"),
+            valid.replace('"polycards": []', '"polycards": [{}], "polycards": []'),
+            valid.replace('"polycards": []', '"cart": {"polycards": []}'),
+            empty_snapshot(polycards=[{"id": "MLM123"}]).text,
+            empty_snapshot(totalItems=False).text,
+            empty_snapshot(totalItems=0.0).text,
+        ):
+            with self.subTest(html=html):
+                self.repository.reset_mock()
+                self.fetch.return_value = FetchResult(LIST, html)
+                self.process(ml.AffiliateListRefresher(), offer())
+                self.repository.fail_claimed_store_item_update.assert_called_once()
+                self.repository.complete_claimed_store_item_update.assert_not_called()
+
+    @patch("ludora.continuous_update_worker._log")
+    def test_worker_retries_partial_unreadable_or_interrupted_scans_without_writing_absence(self, _log):
+        scans = (
+            [snapshot(card(SHUFFLER), total=2)],
+            [FetchResult(LIST, "<title>Account verification</title>")],
+            [snapshot("", total=0)],
+            [empty_snapshot("another-list")],
+            [snapshot(card(SHUFFLER) + pager("?page=2")), FetchResult(LIST + "?page=2", "", 403)],
+        )
+        for pages in scans:
+            self.fetch.side_effect = pages
+            self.process(ml.AffiliateListRefresher(), offer())
+        self.assertEqual(self.repository.fail_claimed_store_item_update.call_count, len(scans))
+        self.repository.complete_claimed_store_item_update.assert_not_called()
+        self.repository.deactivate_claimed_store_item_update.assert_not_called()
 
     @patch("ludora.continuous_update_worker._log")
     def test_worker_marks_priced_cards_available_before_and_after_snapshot_expiry(self, _log):

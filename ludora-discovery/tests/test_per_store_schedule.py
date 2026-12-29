@@ -40,7 +40,7 @@ class PerStoreScheduleTests(TestCase):
 
     def test_claim_selects_due_store_then_leases_stalest_unattempted_item(self):
         connection = FakeConnection(fetchone_rows=[
-            (42, WINDOW_START, False),
+            (42, WINDOW_START, False, False),
             (777,),
             confirmed_store_item_row(store_item_id=777),
             ("Example", "woocommerce", 0, 2, "example.mx"),
@@ -74,7 +74,7 @@ class PerStoreScheduleTests(TestCase):
 
     def test_claim_rolls_back_the_lease_and_slot_when_attempt_logging_fails(self):
         connection = FakeConnection(fetchone_rows=[
-            (42, WINDOW_START, False),
+            (42, WINDOW_START, False, False),
             (777,),
             confirmed_store_item_row(store_item_id=777),
             ("Example", "woocommerce", 0, 2, "example.mx"),
@@ -109,9 +109,9 @@ class PerStoreScheduleTests(TestCase):
 
     def test_one_poll_releases_each_missed_or_empty_cursor_before_claiming_a_third_store(self):
         connection = FakeConnection(fetchone_rows=[
-            (42, WINDOW_START, True),
-            (43, WINDOW_START, False), None, None,
-            (44, WINDOW_START, False), (777,),
+            (42, WINDOW_START, True, False),
+            (43, WINDOW_START, False, False), None, None,
+            (44, WINDOW_START, False, False), (777,),
             confirmed_store_item_row(store_item_id=777),
             ("Example", "woocommerce", 0, 2, "example.mx"),
             (91,),
@@ -142,7 +142,7 @@ class PerStoreScheduleTests(TestCase):
 
     def test_poll_bounds_the_number_of_missed_cursors_advanced(self):
         connection = FakeConnection(fetchone_rows=[
-            (store_id, WINDOW_START, True) for store_id in range(1, 10)
+            (store_id, WINDOW_START, True, False) for store_id in range(1, 10)
         ])
         repository = DiscoveryRepository(connection)
         self.assertIsNone(repository.claim_due_per_store_item_update(
@@ -158,7 +158,7 @@ class PerStoreScheduleTests(TestCase):
                         schema.index("create table if not exists store_item_update_store_schedules ("))
 
     def test_missed_slot_advances_only_the_store_schedule(self):
-        connection = FakeConnection(fetchone_rows=[(42, WINDOW_START, True)])
+        connection = FakeConnection(fetchone_rows=[(42, WINDOW_START, True, False)])
         repository = DiscoveryRepository(connection)
 
         self.assertIsNone(repository.claim_due_per_store_item_update(
@@ -170,8 +170,18 @@ class PerStoreScheduleTests(TestCase):
         self.assertIn("select schedule.store_id", commands[2])
         self.assertEqual(connection.commits, 2)
 
+    def test_affiliate_slots_include_unavailable_listings_without_sitemap_enrollment(self):
+        connection = FakeConnection(fetchone_rows=[(42, WINDOW_START, False, True), None, None])
+        DiscoveryRepository(connection).claim_due_per_store_item_update(
+            worker_name="continuous", worker_id="worker-1", lease_token=TOKEN, lease_seconds=300
+        )
+        commands = [" ".join(sql.casefold().split()) for sql, _ in connection.cursor_instance.executions]
+        self.assertIn("lower(trim(stores.platform)) = 'ml_affiliate' as is_affiliate_list", commands[0])
+        self.assertIn("recovery as (", commands[1])
+        self.assertIn("recovery as (", commands[2])
+
     def test_empty_slot_checks_due_retries_and_advances_without_leasing(self):
-        connection = FakeConnection(fetchone_rows=[(42, WINDOW_START, False), None, None])
+        connection = FakeConnection(fetchone_rows=[(42, WINDOW_START, False, False), None, None])
         repository = DiscoveryRepository(connection)
 
         self.assertIsNone(repository.claim_due_per_store_item_update(
@@ -179,6 +189,8 @@ class PerStoreScheduleTests(TestCase):
         ))
         commands = [" ".join(sql.casefold().split()) for sql, _ in connection.cursor_instance.executions]
         self.assertEqual(len(commands), 5)
+        self.assertNotIn("recovery as (", commands[1])
+        self.assertNotIn("recovery as (", commands[2])
         self.assertIn("last_update_attempt_at < %s", commands[1])
         self.assertIn("last_update_attempt_at >= %s", commands[2])
         self.assertIn("consecutive_update_failures > 0", commands[2])
