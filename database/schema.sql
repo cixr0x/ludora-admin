@@ -87,6 +87,7 @@ create table if not exists store_items (
     store_id bigint,
     source_url text not null default '',
     source_listing_url text not null default '',
+    affiliate_link text,
     title text not null,
     original_title text not null default '',
     publisher text not null default '',
