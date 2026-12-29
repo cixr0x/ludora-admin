@@ -142,13 +142,18 @@ Discovery sends new cards through the existing classifier and matcher. The
 seller listing ID identifies an offer within a store. For catalog pages this is
 the `wid` value, which can differ from the product ID in the path. Each offer
 retains the card's full destination in `source_url`, including its query and
-fragment. The configured list stays in `source_listing_url`. Ludo Radar uses
-the card destination without a separate affiliate link mapping.
+fragment. The configured list stays in `source_listing_url`. Ludo Radar opens
+the saved `affiliate_link` when valid and otherwise uses the card destination.
+Refreshing a listing leaves its manually entered affiliate link untouched.
 
 Manual updates reuse one list snapshot per store during a job. The continuous
 worker reuses it for up to five minutes and keeps each item's normal schedule.
 Both match current MXN prices by listing ID without opening product pages.
-Missing or unreadable cards leave the previous price and stock untouched.
+
+Discovery and both update paths treat every valid priced seller card as
+`available` with availability source `ml_affiliate`, even when the card says
+sold out or paused. Existing offers get this status on their next successful
+refresh. Missing or unreadable cards leave the previous price and stock untouched.
 
 The reader waits for the list's pagination controls when the reported total
 exceeds the number of cards on the page. It follows enabled **Siguiente**

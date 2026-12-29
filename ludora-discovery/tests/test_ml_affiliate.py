@@ -271,12 +271,21 @@ class AffiliateTests(unittest.TestCase):
                          (TITLE, "MLM4206181256", "273.42", IMAGE))
         self.assertEqual((match.language, match.language_source), ("es", "title"))
         self.assertEqual((other.source_url, other.store_sku, other.price), (SHUFFLER, "MLM5961027308", "215.12"))
-        self.assertEqual((other.language, other.availability), ("", "unknown"))
+        self.assertEqual(other.language, "")
+        for record in (match, other):
+            self.assertEqual((record.availability, record.availability_source), ("available", ml.PLATFORM))
         self.assertEqual(classifier.call_args_list, [call(match), call(other)])
         self.assertEqual(processor.process_candidate.call_count, 2)
         self.assertEqual(self.repository.complete_discovery_pair.call_count, 2)
         self.assertFalse(any("detail_fetch" in c.args[0] for c in self.trace.log.call_args_list))
         self.detail.assert_not_called()
+
+    def test_discovery_marks_priced_cards_available_regardless_of_stock_label(self):
+        for label in ("Agotado", "Sin stock", "Publicación pausada"):
+            with self.subTest(label=label):
+                self.fetch.return_value = snapshot(card(suffix=f"<span>{label}</span>"), total=1)
+                [record] = collect_store_inventory(SHARE, 7, self.repository, platform=ml.PLATFORM)
+                self.assertEqual((record.availability, record.availability_source), ("available", ml.PLATFORM))
 
     def test_tracking_churn_does_not_create_extra_candidates_and_distinct_sellers_remain_distinct(self):
         self.fetch.return_value = snapshot(card() + card(MATCH.replace("example", "later"))
@@ -387,10 +396,12 @@ class AffiliateTests(unittest.TestCase):
         self.fetch.assert_not_called()
 
     def test_manual_update_reads_one_current_list_for_update_only_store_and_skips_missing_items(self):
+        self.fetch.return_value = snapshot(card() + card(SHUFFLER, suffix="<span>Publicación pausada</span>"))
         self.repository.list_store_item_discovery_sources.side_effect = [[], [self.source]]
+        missing = replace(offer("MLM99999999"), store_item_id=73, availability="out_of_stock", availability_source="manual")
         self.repository.list_confirmed_boardgame_item_candidates.return_value = [
-            offer(), replace(offer("MLM5961027308"), store_item_id=72, source_url=SHUFFLER),
-            replace(offer("MLM99999999"), store_item_id=73, availability="available"),
+            replace(offer(), availability="out_of_stock", availability_source="manual"),
+            replace(offer("MLM5961027308"), store_item_id=72, source_url=SHUFFLER), missing,
         ]
         sitemap = Mock(verified_store_ids=())
         with patch("ludora.browser_fetch.BrowserTextFetcher") as browser:
@@ -410,7 +421,11 @@ class AffiliateTests(unittest.TestCase):
         refreshed = next(r for r in rows if r.store_item_id == 71)
         self.assertEqual((refreshed.source_url, refreshed.source_listing_url, refreshed.price), (MATCH, SHARE, "273.42"))
         self.assertEqual((refreshed.item_id, refreshed.title, refreshed.language), (12, "Match", "en"))
-        self.assertEqual(next(r for r in rows if r.store_item_id == 73).availability, "available")
+        for change in self.repository.update_item_candidate_with_change_log.call_args_list:
+            saved = change.args[1]
+            self.assertEqual((saved.availability, saved.availability_source), ("available", ml.PLATFORM))
+        self.assertIs(next(r for r in rows if r.store_item_id == 73), missing)
+        self.assertEqual((missing.availability, missing.availability_source), ("out_of_stock", "manual"))
 
     def process(self, cache, record):
         _process_claim(
@@ -444,7 +459,7 @@ class AffiliateTests(unittest.TestCase):
         self.assertTrue(any(c.args[0] == "item_update.store.list_failed" for c in self.trace.log.call_args_list))
 
     @patch("ludora.continuous_update_worker._log")
-    def test_worker_reuses_snapshot_and_reloads_after_ttl_with_stock_recovery(self, _log):
+    def test_worker_marks_priced_cards_available_before_and_after_snapshot_expiry(self, _log):
         cache = ml.AffiliateListRefresher(ttl_seconds=300)
         self.fetch.side_effect = [
             snapshot(card(suffix="<span>Agotado</span>") + card(SHUFFLER)),
@@ -455,14 +470,25 @@ class AffiliateTests(unittest.TestCase):
             self.process(cache, replace(offer("MLM5961027308"), store_item_id=72, source_url=SHUFFLER))
             self.assertEqual(self.fetch.call_count, 1)
             first = self.repository.complete_claimed_store_item_update.call_args_list[0]
-            self.assertEqual(first.args[1].availability, "out_of_stock")
+            for change in self.repository.complete_claimed_store_item_update.call_args_list:
+                saved = change.args[1]
+                self.assertEqual((saved.availability, saved.availability_source), ("available", ml.PLATFORM))
             self.assertEqual(first.kwargs["lease_token"], "lease")
             clock.return_value = 301
             self.process(cache, first.args[1])
         self.assertEqual(self.fetch.call_count, 2)
         self.assertEqual(self.factory.call_count, 2)
-        self.assertEqual(self.repository.complete_claimed_store_item_update.call_args.args[1].availability, "unknown")
+        saved = self.repository.complete_claimed_store_item_update.call_args.args[1]
+        self.assertEqual((saved.availability, saved.availability_source), ("available", ml.PLATFORM))
         self.detail.assert_not_called()
+
+    @patch("ludora.continuous_update_worker._log")
+    def test_worker_skips_matching_unpriced_card_even_with_other_valid_cards(self, _log):
+        self.fetch.return_value = snapshot(card(whole="0", cents="00") + card(SHUFFLER))
+        self.process(ml.AffiliateListRefresher(), offer())
+        self.repository.fail_claimed_store_item_update.assert_called_once()
+        self.repository.complete_claimed_store_item_update.assert_not_called()
+        self.repository.deactivate_claimed_store_item_update.assert_not_called()
 
     @patch("ludora.continuous_update_worker._log")
     def test_worker_failure_cools_down_entire_list_and_never_deactivates(self, _log):

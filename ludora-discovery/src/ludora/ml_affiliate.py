@@ -169,7 +169,6 @@ class _Card:
     image: str = ""
     whole: str = ""
     cents: str = ""
-    sold_out: bool = False
 
     def candidate(self, store_id: int | None, store_url: str) -> DiscoveryItemCandidateRecord | None:
         sku = _listing_id(self.href)
@@ -190,8 +189,8 @@ class _Card:
             store_sku=sku, title=title, image_url=self.image,
             language=language.language, language_source=language.source, language_evidence=language.evidence,
             raw_price=f"$ {price}", price=price, price_source=PLATFORM,
-            availability="out_of_stock" if self.sold_out else "unknown",
-            availability_source=PLATFORM if self.sold_out else "none",
+            # A readable priced listing counts as available even if its card says sold out or paused.
+            availability="available", availability_source=PLATFORM,
             raw_payload={"platform": PLATFORM, "listing_id": sku},
         )
 
@@ -265,8 +264,6 @@ class _ListParser(HTMLParser):
             self._card.whole = data.strip()
         elif field == "cents":
             self._card.cents = data.strip()
-        elif data.strip().casefold() in {"agotado", "sin stock", "publicación pausada"}:
-            self._card.sold_out = True
 
     def handle_endtag(self, tag):
         if self._pagination and self._pagination[-1][0] == tag:
@@ -407,12 +404,10 @@ class AffiliateListRefresher:
         card = snapshot[2].get(existing.store_sku)
         if card is None:
             raise MissingListCard(f"No priced affiliate list card for {existing.store_sku}")
-        update_stock = card.availability != "unknown" or existing.availability_source == PLATFORM
         return replace(
             existing, source_url=card.source_url, source_listing_url=store_url,
             title=existing.title if existing.original_title == card.original_title else card.title,
             original_title=card.original_title, image_url=card.image_url or existing.image_url,
             price=card.price, raw_price=card.raw_price, price_source=PLATFORM, currency=card.currency,
-            availability=card.availability if update_stock else existing.availability,
-            availability_source=card.availability_source if update_stock else existing.availability_source,
+            availability=card.availability, availability_source=card.availability_source,
         )
