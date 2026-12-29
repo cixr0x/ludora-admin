@@ -1,0 +1,37 @@
+.poly-card:has(> .ludora-ml-check),
+.poly-card__portada:has(> .ludora-ml-check) {
+  position: relative;
+}
+
+.ludora-ml-check,
+.ludora-ml-status {
+  pointer-events: none;
+  user-select: none;
+  box-shadow: 0 1px 5px #0003;
+  color: white;
+}
+
+.ludora-ml-check {
+  position: absolute;
+  inset: 8px auto auto 8px;
+  z-index: 3;
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  border: 2px solid white;
+  background: #08753c;
+  font: bold 16px/1 system-ui, sans-serif;
+}
+
+.ludora-ml-status {
+  position: fixed;
+  inset: auto auto 14px 14px;
+  z-index: 1000;
+  max-width: min(340px, 85vw);
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: #16382f;
+  font: 500 13px/1.4 system-ui, sans-serif;
+}

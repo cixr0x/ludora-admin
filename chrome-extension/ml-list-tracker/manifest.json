@@ -1,0 +1,18 @@
+{
+  "manifest_version": 3,
+  "name": "Ludora ML Tracker",
+  "version": "1.0.0",
+  "description": "Marca las publicaciones de Mercado Libre México que ya viste en tus listas de afiliados.",
+  "permissions": ["storage"],
+  "content_scripts": [
+    {
+      "matches": [
+        "https://myaccount.mercadolibre.com.mx/bookmarks/wishlist/hub/detail/*",
+        "https://listado.mercadolibre.com.mx/*"
+      ],
+      "js": ["tracker.js", "content.js"],
+      "css": ["content.css"],
+      "run_at": "document_idle"
+    }
+  ]
+}
