@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from ludora import ml_affiliate as ml
 from ludora.browser_fetch import BrowserTextFetcher
 from ludora.cancellation import CancellationToken, OperationCancelled
-from ludora.continuous_update_worker import _process_claim
+from ludora.continuous_update_worker import _log_claim_started, _process_claim
 from ludora.database import ClaimedStoreItemUpdate, ItemCandidateUpsertResult, StoreItemDiscoverySource
 from ludora.inventory import collect_store_inventory, update_confirmed_store_items
 from ludora.models import DiscoveryItemCandidateRecord
@@ -19,6 +19,8 @@ from ludora.webfetch import FetchResult
 
 SHARE = "https://meli.la/test123"
 LIST = "https://www.mercadolibre.com.mx/social/example/lists/491e6cae-32d1-4b14-9478-10cddb60ab8b"
+SECOND_LIST = LIST.rsplit("/", 1)[0] + "/second"
+MULTI = f"{SHARE}, {SECOND_LIST}"
 MATCH = ("https://www.mercadolibre.com.mx/devir-match-juego-de-mesa-en-espanol/p/MLM50185464"
          "?matt_tracing_id=example&matt_event_ts=123&matt_d2id=abc%2Fdef"
          "#polycard_client=social-profile-middleend&source=lists&type=product&tracking_id=example"
@@ -305,6 +307,53 @@ class AffiliateTests(unittest.TestCase):
         self.assertTrue(checks[0].args[1].endswith("4206181256"))
         self.assertEqual(checks[0].kwargs, {"completed_only": True})
 
+    def test_discovery_merges_paginated_lists_before_classification_preserving_each_source(self):
+        seller2 = MATCH.replace("4206181256", "4206181257")
+        self.fetch.side_effect = [
+            snapshot(card() + pager("?page=2")),
+            snapshot(card(SHUFFLER, whole="0", cents="00"), url=LIST + "?page=2"),
+            snapshot(card(MATCH, whole="99") + card(SHUFFLER) + card(seller2), total=3, url=SECOND_LIST),
+        ]
+        classify = Mock()
+        records = collect_store_inventory(
+            f" {SHARE} , HTTPS://MELI.LA/test123#also,\n{SECOND_LIST}  ", 7, self.repository,
+            platform=ml.PLATFORM, item_classifier=classify, trace_logger=self.trace,
+        )
+        self.assertEqual([c.args[0] for c in self.fetch.call_args_list], [SHARE, LIST + "?page=2", SECOND_LIST])
+        self.factory.assert_called_once()
+        self.assertEqual([r.store_id for r in records], [7] * 3)
+        self.assertEqual([r.source_listing_url for r in records], [SHARE, SECOND_LIST, SECOND_LIST])
+        self.assertEqual([r.source_url for r in records], [MATCH, SHUFFLER, seller2])
+        self.assertEqual(records[0].price, "273.42")
+        self.assertEqual(classify.call_count, 3)
+        self.assertEqual(self.repository.prepare_discovery_pair.call_count, 3)
+        loads = [c.kwargs for c in self.trace.log.call_args_list if c.args[0] == "ml_affiliate.list.loaded"]
+        self.assertEqual([(e["list_index"], e["list_count"], e["pages"]) for e in loads], [(1, 2, 2), (2, 2, 1)])
+
+    def test_discovery_limits_globally_and_allows_verified_empty_extra_list(self):
+        self.fetch.side_effect = [empty_snapshot(), snapshot(card() + card(SHUFFLER), url=SECOND_LIST)]
+        [row] = collect_store_inventory(MULTI, 7, self.repository, platform=ml.PLATFORM, limit=1)
+        self.assertEqual((row.source_url, row.source_listing_url), (MATCH, SECOND_LIST))
+        self.assertEqual(self.fetch.call_count, 2)
+
+    def test_validates_all_lists_before_navigation(self):
+        for invalid in ("", "   ", "http://meli.la/bad", "https://meli.la/ba d", "https://meli.la/a\\b",
+                        "https://user@meli.la/a", "https://meli.la:443/a", SHARE + "?bad=\x80",
+                        LIST.replace("example", ".."), MATCH):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                collect_store_inventory(f"{SHARE},{invalid},{LIST}", 7, self.repository, platform=ml.PLATFORM)
+        self.factory.assert_not_called()
+        self.assertEqual(ml.list_urls(f"{SHARE}?ref=a%2Cb,{SHARE}?ref=c"), (SHARE + "?ref=a%2Cb", SHARE + "?ref=c"))
+
+    def test_failure_or_cancellation_mid_scan_does_not_classify_or_write_partial_inventory(self):
+        for error in (FetchResult(SECOND_LIST, "", 403), snapshot("", 0, SECOND_LIST), OperationCancelled("stop")):
+            self.fetch.side_effect = [snapshot(card(), 1), error]
+            expected = OperationCancelled if isinstance(error, OperationCancelled) else ml.ListLoadError
+            with self.subTest(error=error), self.assertRaises(expected):
+                collect_store_inventory(MULTI, 7, self.repository, platform=ml.PLATFORM)
+        self.repository.prepare_discovery_pair.assert_not_called()
+        self.assertEqual(self.factory.return_value.__exit__.call_count, 3)
+
     def test_price_fallback_and_rejection_of_old_prices_installments_overflow_and_foreign_links(self):
         basic = card(whole="1,299", cents="05").replace('aria-label="Ahora:', 'data-label="Ahora:')
         bad = card(SHUFFLER).replace("poly-price__current", "poly-price__installments").replace("Ahora:", "Antes:")
@@ -455,6 +504,121 @@ class AffiliateTests(unittest.TestCase):
         self.assertEqual((restored.availability, restored.price, restored.source_url), ("available", "325.42", MATCH))
         self.assertEqual(self.repository.update_item_candidate_with_change_log.call_count, 3)
         self.repository.mark_item_candidate_inactive.assert_not_called()
+
+    def test_store_update_reuses_all_lists_and_preserves_identity_after_move(self):
+        existing = replace(offer(), source_listing_url=SHARE, price="273.42", availability="available",
+                           availability_source=ml.PLATFORM, source_url_origin="https://articulo.mercadolibre.com.mx/MLM-4206181256")
+        missing = replace(existing, store_sku="MLM999", store_item_id=72, source_listing_url=SECOND_LIST)
+        self.repository.list_store_item_discovery_sources.return_value = [replace(self.source, website_url=MULTI)]
+        self.repository.list_confirmed_boardgame_item_candidates.return_value = [existing, missing]
+        self.fetch.side_effect = [snapshot(card(SHUFFLER), 1), snapshot(card(), 1, SECOND_LIST)]
+        moved, gone = update_confirmed_store_items(self.repository, run_id="move", job_id=20)
+        self.assertEqual(moved, replace(existing, source_url=MATCH, source_listing_url=SECOND_LIST, raw_price="$ 273.42",
+                                        image_url=IMAGE))
+        self.assertEqual(gone, replace(missing, availability="unavailable"))
+        self.assertEqual(self.repository.update_item_candidate_with_change_log.call_args_list[0].args, (existing, moved))
+        self.assertEqual([c.args[0] for c in self.fetch.call_args_list], [SHARE, SECOND_LIST])
+        self.factory.assert_called_once()
+
+    def test_absence_requires_all_lists_complete_and_the_original_list_still_configured(self):
+        unpriced = card(whole="0", cents="00")
+        for record, first, second in (
+            (offer(), snapshot(card(SHUFFLER), 1), snapshot(card(SHUFFLER), 2, SECOND_LIST)),
+            (offer(), snapshot(card(SHUFFLER), 2), snapshot(card(SHUFFLER), 1, SECOND_LIST)),
+            (offer(), empty_snapshot(), snapshot(unpriced, 1, SECOND_LIST)),
+            (replace(offer(), source_listing_url="https://meli.la/removed"),
+             snapshot(card(SHUFFLER), 1), snapshot(card(SHUFFLER), 1, SECOND_LIST)),
+        ):
+            self.fetch.side_effect = [first, second]
+            with self.subTest(record=record.source_listing_url), self.assertRaises(ml.MissingListCard):
+                ml.AffiliateListRefresher().refresh(record, MULTI)
+
+    @patch("ludora.continuous_update_worker._log")
+    def test_worker_scans_in_order_until_priced_hit_and_reuses_completed_lists(self, log):
+        cache = ml.AffiliateListRefresher(ttl_seconds=300)
+        self.fetch.side_effect = [
+            snapshot(card(), 1), snapshot(card(SHUFFLER) + card(whole="500"), 2, SECOND_LIST),
+        ]
+        first = replace(claim(offer()), website_url=MULTI)
+        second = replace(first, record=replace(offer("MLM5961027308"), store_item_id=72))
+        for attempt, expected_calls in [(first, 1), (second, 2), (first, 2), (second, 2)]:
+            _process_claim(
+                browser_fetcher=None, claim=attempt, item_title_extractor=None,
+                job_id=12, repository=self.repository, request_headers_provider=None,
+                run_id="test", throttle=Mock(), worker_id="worker", affiliate_lists=cache,
+            )
+            self.assertEqual(self.fetch.call_count, expected_calls)
+        updated = [c.args[1] for c in self.repository.complete_claimed_store_item_update.call_args_list]
+        self.assertEqual([r.source_listing_url for r in updated], [SHARE, SECOND_LIST] * 2)
+        self.assertEqual([r.price for r in updated], ["273.42"] * 4)
+        self.assertEqual(self.factory.call_count, 2)
+
+    @patch("ludora.continuous_update_worker._log")
+    def test_worker_reports_only_distinct_valid_multi_list_counts(self, log):
+        for value, platform, expected in (
+            (MULTI + "," + SHARE, ml.PLATFORM, 2), (SHARE + "," + SHARE, ml.PLATFORM, None),
+            (SHARE + ",broken", ml.PLATFORM, None), (MULTI, "shopify", None),
+        ):
+            _log_claim_started(replace(claim(offer()), website_url=value, platform=platform))
+            self.assertEqual(log.call_args.args[0], "worker.item.started")
+            self.assertEqual(log.call_args.kwargs.get("affiliate_list_count"), expected)
+
+    def test_worker_cools_down_a_failure_in_a_later_list_then_resumes_with_cached_first_list(self):
+        cache = ml.AffiliateListRefresher(ttl_seconds=300)
+        self.fetch.side_effect = [
+            snapshot(card(SHUFFLER), 1), FetchResult(SECOND_LIST, "", 429, retry_after_seconds=180),
+            snapshot(card(), 1, SECOND_LIST),
+        ]
+        with patch("ludora.ml_affiliate.monotonic", return_value=0) as clock:
+            with self.assertRaises(ml.ListRequestError) as error:
+                cache.refresh(offer(), MULTI)
+            self.assertEqual(error.exception.retry_after_seconds, 180)
+            clock.return_value = 90
+            with self.assertRaises(ml.ListLoadError):
+                cache.refresh(offer(), MULTI)
+            clock.return_value = 181
+            self.assertEqual(cache.refresh(offer(), MULTI).source_listing_url, SECOND_LIST)
+        self.assertEqual([c.args[0] for c in self.fetch.call_args_list], [SHARE, SECOND_LIST, SECOND_LIST])
+
+    def test_worker_rechecks_old_misses_before_marking_a_moved_listing_unavailable(self):
+        cache = ml.AffiliateListRefresher(ttl_seconds=300)
+        self.fetch.side_effect = [
+            snapshot(card(SHUFFLER), 1), snapshot(card(SHUFFLER), 1, SECOND_LIST),
+            snapshot(card() + card(SHUFFLER)),
+        ]
+        with patch("ludora.ml_affiliate.monotonic", return_value=0) as clock:
+            cache.refresh(offer("MLM5961027308"), MULTI)
+            clock.return_value = 120
+            moved = cache.refresh(replace(offer(), source_listing_url=SECOND_LIST), MULTI)
+            gone = cache.refresh(offer("MLM123"), MULTI)
+        self.assertEqual((moved.source_listing_url, moved.availability), (SHARE, "available"))
+        self.assertEqual(gone.availability, "unavailable")
+        self.assertEqual([c.args[0] for c in self.fetch.call_args_list], [SHARE, SECOND_LIST, SHARE])
+        self.assertEqual(self.factory.call_count, 2)
+
+    def test_manual_retry_discards_incomplete_store_cache_before_confirming_absence(self):
+        cache = ml.AffiliateListRefresher()
+        self.fetch.side_effect = [
+            snapshot(card(SHUFFLER), 1), FetchResult(SECOND_LIST, "", 403),
+            snapshot(card(), 1), snapshot(card(SHUFFLER), 1, SECOND_LIST),
+        ]
+        with patch("ludora.ml_affiliate.monotonic", return_value=0) as clock:
+            with self.assertRaises(ml.ListRequestError):
+                cache.refresh(offer(), MULTI)
+            clock.return_value = 61
+            moved = cache.refresh(offer(), MULTI)
+        self.assertEqual((moved.source_listing_url, moved.availability), (SHARE, "available"))
+        self.assertEqual([c.args[0] for c in self.fetch.call_args_list], [SHARE, SECOND_LIST] * 2)
+
+    def test_worker_drops_cached_lists_on_reorder_or_replacement(self):
+        cache = ml.AffiliateListRefresher(ttl_seconds=300)
+        self.fetch.side_effect = [
+            snapshot(card(), 1), snapshot(card(whole="99"), 1, SECOND_LIST), snapshot(card(whole="333"), 1),
+        ]
+        self.assertEqual(cache.refresh(offer(), MULTI).price, "273.42")
+        self.assertEqual(cache.refresh(offer(), f"{SECOND_LIST}, {SHARE}").price, "99.42")
+        self.assertEqual(cache.refresh(offer(), SHARE).price, "333.42")
+        self.assertEqual([c.args[0] for c in self.fetch.call_args_list], [SHARE, SECOND_LIST, SHARE])
 
     def test_uncertain_coverage_wrong_list_and_invalid_listing_ids_never_confirm_absence(self):
         unidentifiable = MATCH.replace("&wid=MLM4206181256", "")

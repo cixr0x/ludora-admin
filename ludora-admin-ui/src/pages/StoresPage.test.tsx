@@ -213,6 +213,49 @@ describe('StoresPage', () => {
     );
   });
 
+  it('opens each affiliate list separately and saves all links on the same store', async () => {
+    const user = userEvent.setup();
+    const store = { ...exampleStore, platform: 'ml_affiliate', website_url: 'https://meli.la/A, https://meli.la/B' };
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      if (pathOf(String(input)) === '/stores') return jsonResponse([store]);
+      if (pathOf(String(input)) === '/stores/12/item-statistics') return jsonResponse(exampleStatistics);
+      if (init?.method === 'PATCH') return jsonResponse({ ...store, ...JSON.parse(String(init.body)) });
+      throw new Error('Unexpected request');
+    });
+    render(<StoresPage />);
+    expect(await screen.findByRole('link', { name: 'List 1' })).toHaveAttribute('href', 'https://meli.la/A');
+    expect(screen.getByRole('link', { name: 'List 2' })).toHaveAttribute('href', 'https://meli.la/B');
+    await user.dblClick(screen.getByText(store.name));
+    const urls = screen.getByLabelText('Website URL');
+    expect(urls).toHaveValue(store.website_url);
+    expect(screen.getByText(/Separate Mercado Libre list links/)).toBeInTheDocument();
+    await user.click(urls);
+    await user.paste(', https://meli.la/C');
+    await user.click(screen.getByRole('button', { name: 'Save Store' }));
+    expect(await screen.findByRole('link', { name: 'List 3' })).toHaveAttribute('href', 'https://meli.la/C');
+    const save = fetchMock.mock.calls.find(([, init]) => init?.method === 'PATCH');
+    expect(pathOf(String(save?.[0]))).toBe('/stores/12');
+    expect(JSON.parse(String(save?.[1]?.body)).website_url).toBe(store.website_url + ', https://meli.la/C');
+  });
+
+  it('guides users to manual multi-list entry and shows which URL could not be saved', async () => {
+    const user = userEvent.setup();
+    const message = 'Invalid Mercado Libre list URL at position 2.';
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => init?.method === 'POST'
+      ? new Response(JSON.stringify({ error: { message } }), { status: 400 })
+      : jsonResponse([]));
+    render(<StoresPage />);
+    await user.click(await screen.findByRole('button', { name: 'Create from Website' }));
+    await user.click(screen.getByLabelText('Website URL'));
+    await user.paste('https://meli.la/A, https://meli.la/B');
+    expect(screen.getByText(/Set Platform to ml_affiliate/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Detect Store Details' })).toBeDisabled();
+    await user.type(screen.getByLabelText('Platform'), 'ml_affiliate');
+    expect(screen.getByRole('button', { name: 'Detect Store Details' })).toBeDisabled();
+    await user.click(screen.getByRole('button', { name: 'Create Store' }));
+    expect(await screen.findByText(message)).toBeInTheDocument();
+  });
+
   it('opens a clean store form and saves changes', async () => {
     const user = userEvent.setup();
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {

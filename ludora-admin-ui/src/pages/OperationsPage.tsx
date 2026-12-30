@@ -33,6 +33,7 @@ import {
 import { DataTable, type DataTableColumn } from '../components/DataTable';
 import { choiceFilter, jobStatusFilter } from '../components/tableFilterOptions';
 import { useInfiniteServerRows, useServerTableState } from '../components/useServerTableState';
+import { affiliateListUrls } from './affiliateListUrls';
 
 type LoadState = 'loading' | 'ready' | 'error';
 export type OperationPageMode = 'image_optimization' | 'item_discovery' | 'item_embeddings' | 'item_update' | 'store_discovery';
@@ -243,6 +244,18 @@ function errorCell(value: string) {
 
 function websiteLink(record: AdminRecord) {
   const url = optionalRecordText(record, 'website_url');
+  const lists = affiliateListUrls(url);
+  if (lists.length > 1) {
+    return (
+      <Stack spacing={0.5}>
+        {lists.map((link) => (
+          <Link key={link} href={link} rel="noreferrer" target="_blank" sx={{ overflowWrap: 'anywhere' }}>
+            {link}
+          </Link>
+        ))}
+      </Stack>
+    );
+  }
   return url ? (
     <Link href={url} rel="noreferrer" target="_blank" sx={{ overflowWrap: 'anywhere', wordBreak: 'break-word' }}>
       {url}

@@ -6,6 +6,50 @@ import type { Database } from '../db.js';
 import type { StoreProfileDetectionService } from '../storeProfileDetection/storeProfileDetectionService.js';
 
 describe('stores routes', () => {
+  it.each(['create', 'edit'])('keeps one ordered set of ML list URLs on store %s', async (mode) => {
+    const query = vi.fn(async (_sql: string, _params?: unknown[]) => ({ rows: [{ id: 42 }] }));
+    const client = request(createApp({ database: { query } }));
+    const first = 'https://meli.la/A#saved';
+    const second = 'https://www.mercadolibre.com.mx/social/my.profile/lists/abc-1?tag=a%2Cb#track';
+    const response = await (mode === 'create' ? client.post('/stores') : client.patch('/stores/42')).send({
+      name: 'ML', platform: ' ML_AFFILIATE ', canonical_domain: 'mercadolibre.com.mx',
+      website_url: '  ' + first + ', https://MELI.LA/A#other,  ' + second + '  '
+    });
+    expect(response.status).toBe(mode === 'create' ? 201 : 200);
+    expect(query).toHaveBeenCalledTimes(1);
+    expect(query.mock.calls[0][1]?.[2]).toBe(first + ', ' + second);
+  });
+
+  it.each(['', 'https://example.com/list', 'http://meli.la/A', 'https://meli.la/a/b',
+    'https://meli.la:443/foo', 'https://www.mercadolibre.com.mx/social/a', 'https://user@meli.la/Q',
+    'https://mercadolibre.com.mx/social/../lists/id', 'https://meli.la/ok?x=bad data'
+  ])('rejects an invalid second list before saving (%s)', async (bad) => {
+    const query = vi.fn();
+    const response = await request(createApp({ database: { query } })).patch('/stores/42').send({
+      name: 'ML', canonical_domain: 'mercadolibre.com.mx', platform: 'ml_affiliate',
+      website_url: 'https://meli.la/first, ' + bad
+    });
+    expect(response.status).toBe(400);
+    expect(response.body.error.message).toContain('position 2');
+    expect(query).not.toHaveBeenCalled();
+  });
+
+  it('preserves ordinary URLs with commas and prevents sending joined lists to profile detection', async () => {
+    const query = vi.fn(async (_sql: string, _params?: unknown[]) => ({ rows: [{ id: 42 }] }));
+    const detect = vi.fn();
+    const app = createApp({ database: { query }, storeProfileDetectionService: { detect } });
+    const website_url = 'https://shop.mx/games?filter=1,2';
+    expect((await request(app).post('/stores').send({
+      name: 'Shop', website_url, platform: 'shopify', canonical_domain: 'shop.mx'
+    })).status).toBe(201);
+    expect(query.mock.calls[0][1]?.[2]).toBe(website_url);
+    const response = await request(app).post('/admin/store-profile-detections').send({
+      website_url: 'https://meli.la/first,https://meli.la/second'
+    });
+    expect(response.status).toBe(400);
+    expect(detect).not.toHaveBeenCalled();
+  });
+
   it('paginates and counts stores without querying store items', async () => {
     const rows = [{ id: 42, name: 'Example' }, { id: 43, name: 'Empty' }];
     const queries: Array<{ params?: unknown[]; sql: string }> = [];

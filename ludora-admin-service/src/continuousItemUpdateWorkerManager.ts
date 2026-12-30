@@ -97,7 +97,7 @@ export function createContinuousItemUpdateWorkerManager({
   terminateProcessTree = createContinuousItemUpdateWorkerProcessTreeTerminator()
 }: ContinuousItemUpdateWorkerManagerOptions): ContinuousItemUpdateWorkerManager {
   let child: ChildProcessWithoutNullStreams | null = null;
-  const itemWatchdogs = new Map<string, ReturnType<typeof setTimeout>>();
+  const itemWatchdogs = new Map<string, { timer: ReturnType<typeof setTimeout>; timeoutSeconds: number }>();
   let drainWatchdog: ReturnType<typeof setTimeout> | null = null;
   let restartTimer: ReturnType<typeof setTimeout> | null = null;
   let stdoutBuffer = '';
@@ -107,7 +107,7 @@ export function createContinuousItemUpdateWorkerManager({
   let isStopping = false;
 
   function clearItemWatchdogs(): void {
-    for (const timer of itemWatchdogs.values()) {
+    for (const { timer } of itemWatchdogs.values()) {
       clearTimeout(timer);
     }
     itemWatchdogs.clear();
@@ -134,10 +134,11 @@ export function createContinuousItemUpdateWorkerManager({
     if (drainWatchdog || forceTerminationRequested) {
       return;
     }
+    const longestAttempt = Math.max(itemTimeoutSeconds, ...Array.from(itemWatchdogs.values(), item => item.timeoutSeconds));
     drainWatchdog = setTimeout(() => {
       console.error('[continuous-item-update] worker timed out while draining item slots');
       forceTerminateChild(activeChild);
-    }, itemTimeoutSeconds * 1_000 + SHUTDOWN_GRACE_MS);
+    }, longestAttempt * 1_000 + SHUTDOWN_GRACE_MS);
   }
 
   function handleWorkerLifecycleOutput(spawnedChild: ChildProcessWithoutNullStreams, chunk: unknown): void {
@@ -179,24 +180,31 @@ export function createContinuousItemUpdateWorkerManager({
           }
           const platform = String(lifecycleEvent.platform);
           const storeItemId = String(lifecycleEvent.store_item_id);
+          // A cold lookup may need one paginated scan per list. Keep the
+          // watchdog inside the existing claim lease, including cleanup time.
+          const count = lifecycleEvent.affiliate_list_count;
+          const timeoutSeconds = platform === 'ml_affiliate' && typeof count === 'number'
+            && Number.isSafeInteger(count) && count > 1
+            ? Math.max(itemTimeoutSeconds, Math.min(itemTimeoutSeconds * count, leaseSeconds - SHUTDOWN_GRACE_MS / 1_000))
+            : itemTimeoutSeconds;
           const startedAt = Date.now();
           const timer = setTimeout(() => {
-            if (child !== spawnedChild || itemWatchdogs.get(key) !== timer) {
+            if (child !== spawnedChild || itemWatchdogs.get(key)?.timer !== timer) {
               return;
             }
             const elapsedMs = Date.now() - startedAt;
             console.error(
-              `[continuous-item-update] item watchdog timed out: attempt_id=${key} store_item_id=${storeItemId} platform=${platform} timeout_seconds=${itemTimeoutSeconds} elapsed_ms=${elapsedMs}`
+              `[continuous-item-update] item watchdog timed out: attempt_id=${key} store_item_id=${storeItemId} platform=${platform} timeout_seconds=${timeoutSeconds} elapsed_ms=${elapsedMs}`
             );
             forceTerminateChild(spawnedChild);
-          }, itemTimeoutSeconds * 1_000);
-          itemWatchdogs.set(key, timer);
+          }, timeoutSeconds * 1_000);
+          itemWatchdogs.set(key, { timer, timeoutSeconds });
         } else if (
           lifecycleEvent.event === 'worker.item.succeeded'
           || lifecycleEvent.event === 'worker.item.failed'
           || lifecycleEvent.event === 'worker.item.deactivated'
         ) {
-          clearTimeout(itemWatchdogs.get(key));
+          clearTimeout(itemWatchdogs.get(key)?.timer);
           itemWatchdogs.delete(key);
         }
       } catch {

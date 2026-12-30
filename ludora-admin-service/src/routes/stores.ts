@@ -68,6 +68,9 @@ export function createStoresRouter(
       if (!websiteUrl) {
         throw httpError(400, 'website_url is required');
       }
+      if (/,\s*https?:\/\//i.test(websiteUrl)) {
+        throw httpError(400, 'Store detection takes a single website. Enter affiliate lists manually.');
+      }
       response.json({ data: await storeProfileDetectionService.detect(websiteUrl) });
     } catch (error) {
       next(error);
@@ -114,6 +117,34 @@ export function createStoresRouter(
   return router;
 }
 
+// The discovery reader uses the same separators and ignores fragments when
+// identifying requests. Keep the first supplied link intact for attribution.
+export function storeWebsiteUrl(platform: string, value: string): string {
+  if (platform.toLowerCase() !== 'ml_affiliate') {
+    if (/,\s*https?:\/\//i.test(value)) {
+      throw httpError(400, 'Multiple website URLs require the ml_affiliate platform.');
+    }
+    return value;
+  }
+  const lists = new Map<string, string>();
+  for (const [index, entry] of value.split(',').entries()) {
+    const url = entry.trim();
+    const match = /^https:\/\/(meli\.la|(?:www\.)?mercadolibre\.com\.mx)(\/[^?#]*)(?:\?([^#]*))?(?:#.*)?$/i.exec(url);
+    const host = match?.[1].toLowerCase();
+    const path = match?.[2] ?? '';
+    const validPath = host === 'meli.la'
+      ? /^\/[A-Za-z0-9_-]+\/?$/.test(path)
+      : /^\/social\/(?!\.{1,2}\/)[\p{L}\p{N}_.-]+\/lists\/[\p{L}\p{N}_-]+\/?$/u.test(path);
+    if (!match || !validPath || /[\\\s\p{Cc}]/u.test(url)) {
+      throw httpError(400, 'Invalid Mercado Libre list URL at position ' + (index + 1) +
+        '. Use an HTTPS meli.la share link or a full Mercado Libre México list URL.');
+    }
+    const identity = host + path + '?' + (match[3] ?? '');
+    if (!lists.has(identity)) lists.set(identity, url);
+  }
+  return Array.from(lists.values()).join(', ');
+}
+
 function parseStoreInput(body: unknown): StoreInput {
   const value = (body ?? {}) as Record<string, unknown>;
   const input: StoreInput = {
@@ -135,6 +166,7 @@ function parseStoreInput(body: unknown): StoreInput {
   if (!input.name || !input.canonical_domain || !input.website_url) {
     throw httpError(400, 'name, canonical_domain, and website_url are required');
   }
+  input.website_url = storeWebsiteUrl(input.platform, input.website_url);
   return input;
 }
 

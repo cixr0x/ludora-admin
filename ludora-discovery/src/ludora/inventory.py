@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
+from ludora import ml_affiliate
 from ludora.amukiri_discovery import crawl_amukiri_inventory, is_amukiri_store_url
 from ludora.cancellation import CancellationToken
 from ludora.catito_discovery import crawl_catito_inventory, is_catito_store_url
@@ -76,7 +77,8 @@ def collect_store_inventory(
             cancellation_token=cancellation_token,
             before_product_request=before_product_request,
         )
-    if is_amukiri_store_url(store_url):
+    # A set of list URLs must never be dispatched as another store's homepage.
+    if normalized_platform != ml_affiliate.PLATFORM and is_amukiri_store_url(store_url):
         return crawl_amukiri_inventory(
             store_url,
             store_id,
@@ -88,7 +90,7 @@ def collect_store_inventory(
             cancellation_token=cancellation_token,
             before_product_request=before_product_request,
         )
-    if is_catito_store_url(store_url):
+    if normalized_platform != ml_affiliate.PLATFORM and is_catito_store_url(store_url):
         return crawl_catito_inventory(
             store_url,
             store_id,
@@ -100,7 +102,7 @@ def collect_store_inventory(
             cancellation_token=cancellation_token,
             before_product_request=before_product_request,
         )
-    if is_demon_store_url(store_url):
+    if normalized_platform != ml_affiliate.PLATFORM and is_demon_store_url(store_url):
         return crawl_demon_inventory(
             store_url,
             store_id,
@@ -112,7 +114,7 @@ def collect_store_inventory(
             cancellation_token=cancellation_token,
             before_product_request=before_product_request,
         )
-    if is_dia_d_store_url(store_url):
+    if normalized_platform != ml_affiliate.PLATFORM and is_dia_d_store_url(store_url):
         return crawl_dia_d_inventory(
             store_url,
             store_id,

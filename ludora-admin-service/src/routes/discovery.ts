@@ -19,7 +19,7 @@ import {
 } from '../productDetailsExtraction/productDetailsExtractionService.js';
 import { createTraceLoggerFromHeaders } from '../trace.js';
 import { parsePagination } from './pagination.js';
-import { storeSelect } from './stores.js';
+import { storeSelect, storeWebsiteUrl } from './stores.js';
 import { buildTableWhere, columnSql, integerRangeSql, parseTableSort, type TableQueryConfig } from './tableFilters.js';
 
 const bggCacheRequestTypesSql = `array[${BGG_CACHE_REQUEST_TYPES.map((type) => `'${type}'`).join(', ')}]`;
@@ -2839,6 +2839,7 @@ function parseStoreInput(body: unknown): StoreInput {
   if (!input.name || !input.canonical_domain || !input.website_url) {
     throw httpError(400, 'name, canonical_domain, and website_url are required');
   }
+  input.website_url = storeWebsiteUrl(input.platform, input.website_url);
 
   return input;
 }

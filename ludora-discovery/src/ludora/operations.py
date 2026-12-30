@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Literal
 
+from ludora import ml_affiliate
 from ludora.admin_matching import AdminItemMatcher
 from ludora.admin_title_extraction import AdminAmazonTitleExtractor
 from ludora.admin_web_bot_auth import AdminWebBotAuthHeadersProvider
@@ -360,12 +361,16 @@ def _run_item_discovery_for_store(
             collect_kwargs = {}
             if cancellation_token is not None:
                 collect_kwargs["cancellation_token"] = cancellation_token
-            if normalized_platform != "shopify" and is_moonlight_store_url(website_url):
+            if normalized_platform not in {"shopify", ml_affiliate.PLATFORM} and is_moonlight_store_url(website_url):
                 collect_kwargs["moonlight_user_agent"] = resolve_moonlight_user_agent(
                     env=current_env, dotenv_path=env_file,
                 )
             raise_if_cancelled(cancellation_token)
-            with discovery_browser_scope(resolved_run_id, store_id, website_url):
+            # Startup and cleanup watchdogs need a single URL. Per-page events use
+            # the actual navigation URL and the crawler still receives every list.
+            scope_url = (ml_affiliate.list_urls(website_url)[0]
+                         if normalized_platform == ml_affiliate.PLATFORM else website_url)
+            with discovery_browser_scope(resolved_run_id, store_id, scope_url):
                 records = collect_store_inventory(
                     website_url,
                     store_id,

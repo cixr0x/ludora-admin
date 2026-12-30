@@ -110,11 +110,24 @@ $env:LUDORA_BROWSER_EXECUTABLE_PATH='C:\Program Files\Google\Chrome\Application\
 
 ## Mercado Libre México affiliate lists
 
-In Admin → Stores, set **Platform** to `ml_affiliate` and **Website URL** to the
-list's original HTTPS `meli.la` share link or the full
-`https://www.mercadolibre.com.mx/social/<profile>/lists/<list-id>` URL.
-Use the list link from **Compartir lista**. A profile home page or an individual
-product share link does not identify a list.
+In Admin → Stores, set **Platform** to `ml_affiliate`. In **Website URL**, paste
+one or more HTTPS links from **Compartir lista**, separated by commas.
+Both `meli.la` share links and full México list links are supported.
+
+```text
+https://meli.la/FirstList, https://www.mercadolibre.com.mx/social/example/lists/second-list
+```
+
+The example uses placeholder links. Omit empty entries and use `%2C` for a
+literal comma inside a URL. Admin trims spaces around each entry and keeps
+the first copy of repeated links. A profile URL or individual product page
+cannot serve as a list. A short link must resolve to an affiliate list.
+
+All lists on the same store share one inventory. If a seller listing appears
+on multiple lists, the first priced card in the configured order wins.
+When a listing moves, the next successful update uses the new list and card
+URL on the existing store item. Reuse the same store when replacing lists.
+Items that already belong to other store IDs stay on those stores.
 
 Mercado Libre's [affiliate obligations](https://www.mercadolibre.com.mx/ayuda/obligaciones-complementarias-afiliado_32818)
 restrict automated data extraction. Confirm authorization before running the
@@ -123,7 +136,7 @@ separate from installing the code.
 
 Discovery and updates always run Playwright with headed Chrome or Chromium,
 even when general browser fallback is off. Each uncached scan opens one
-isolated, signed-out browser session for all pages of the list.
+isolated, signed-out browser session for the lists and pages it needs.
 
 On Linux, install the full browser with `python -m playwright install chromium`
 and install the distribution's `xvfb` package. The browser worker starts its
@@ -142,19 +155,23 @@ Discovery sends new cards through the existing classifier and matcher. The
 seller listing ID identifies an offer within a store. For catalog pages this is
 the `wid` value, which can differ from the product ID in the path. Each offer
 retains the card's full destination in `source_url`, including its query and
-fragment. The configured list stays in `source_listing_url`. Ludo Radar opens
+fragment. Only the matching list link goes in `source_listing_url`. Ludo Radar opens
 the saved `affiliate_link` when valid and otherwise uses the card destination.
 Refreshing a listing leaves its manually entered affiliate link untouched.
 
-Manual updates reuse one list snapshot per store during a job. The continuous
-worker reuses it for up to five minutes and keeps each item's normal schedule.
+Manual updates scan all lists once per store during a job. The continuous
+worker can stop at the first priced match and reuse list snapshots for up
+to five minutes. Changing the URL set or order invalidates the store cache.
 Both match current MXN prices by listing ID without opening product pages.
 
 Discovery and both update paths treat every valid priced seller card as
 `available` with availability source `ml_affiliate`, even when the card says
-sold out or paused. If a complete scan of the offer's own list omits that
-seller listing ID, manual and continuous updates mark the offer `unavailable`
-with the same source. They preserve its last price, links and last-seen time.
+sold out or paused. Manual and continuous updates can mark an offer
+`unavailable` only after a complete scan of every configured list confirms
+its seller listing ID is missing. The previous source list must still match
+a configured link or its resolved list. Replacing a list alone cannot retire
+all the offers it used to contain. Updates preserve the last price, links
+and last-seen time of a missing offer.
 The listing stays active and eligible for later updates without sitemap
 enrollment. A priced card with the same seller ID restores availability.
 

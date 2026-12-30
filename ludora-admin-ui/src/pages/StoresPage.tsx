@@ -31,6 +31,7 @@ import { DataTable, type DataTableColumn } from '../components/DataTable';
 import { booleanFilter } from '../components/tableFilterOptions';
 import { FloatingSuccessAlert } from '../components/FloatingSuccessAlert';
 import { useInfiniteServerRows, useServerTableState } from '../components/useServerTableState';
+import { affiliateListUrls } from './affiliateListUrls';
 
 type FormMode = 'create' | 'edit' | 'table';
 
@@ -196,6 +197,20 @@ function storeColumns(): DataTableColumn<AdminRecord>[] {
       mobilePreview: true,
       minWidth: 150,
       render: (row) => {
+        if (optionalValueFor(row, ['platform']).trim().toLowerCase() === 'ml_affiliate') {
+          const urls = affiliateListUrls(optionalValueFor(row, ['website_url']));
+          if (urls.length > 1) {
+            return (
+              <Stack direction="row" flexWrap="wrap" gap={1}>
+                {urls.map((url, index) => (
+                  <Link key={url} href={url} rel="noreferrer" target="_blank" title={url}>
+                    List {index + 1}
+                  </Link>
+                ))}
+              </Stack>
+            );
+          }
+        }
         const href = websiteHref(row);
         return href ? (
           <Link href={href} rel="noreferrer" target="_blank">
@@ -472,8 +487,9 @@ export function StoresPage() {
           : currentRows.map((row, index) => (valueFor(row, ['id'], String(index)) === editingId ? saved : row))
       );
       setFormMode('table');
-    } catch {
-      setSaveError('Store could not be saved.');
+    } catch (error) {
+      setSaveError(error instanceof Error && /^(Invalid Mercado Libre list URL|Multiple website URLs)/.test(error.message)
+        ? error.message : 'Store could not be saved.');
     } finally {
       setIsSaving(false);
     }
@@ -550,6 +566,8 @@ export function StoresPage() {
   }
 
   const isFormMode = formMode !== 'table';
+  const isAffiliateStore = formState.platform.trim().toLowerCase() === 'ml_affiliate';
+  const multipleLists = affiliateListUrls(formState.website_url).length > 1;
 
   return (
     <Stack spacing={2}>
@@ -627,6 +645,11 @@ export function StoresPage() {
                 <TextField
                   fullWidth
                   label="Website URL"
+                  multiline={isAffiliateStore}
+                  maxRows={isAffiliateStore ? 5 : undefined}
+                  helperText={isAffiliateStore
+                    ? 'Separate Mercado Libre list links with commas. Each listing appears once, even if it moves between lists.'
+                    : multipleLists ? 'Set Platform to ml_affiliate to use multiple lists.' : undefined}
                   value={formState.website_url}
                   onChange={(event) => handleFieldChange('website_url', event.target.value)}
                 />
@@ -685,7 +708,7 @@ export function StoresPage() {
               <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1}>
                 {formMode === 'create' ? (
                   <Button
-                    disabled={isDetecting || isSaving}
+                    disabled={isDetecting || isSaving || isAffiliateStore || multipleLists}
                     startIcon={isDetecting ? <CircularProgress color="inherit" size={16} /> : <AutoAwesomeIcon />}
                     type="button"
                     variant="outlined"

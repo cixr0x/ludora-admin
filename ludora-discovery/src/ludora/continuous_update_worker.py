@@ -122,6 +122,23 @@ def run_continuous_update_worker(
             retry_seconds = min(60.0, retry_seconds * 2)
 
 
+def _log_claim_started(claim: ClaimedStoreItemUpdate) -> None:
+    extra = {}
+    if claim.platform == ml_affiliate.PLATFORM and "," in claim.website_url:
+        try:
+            count = len(ml_affiliate.list_urls(claim.website_url))
+        except ValueError:
+            # The regular claim handler records an invalid configuration as a failed attempt.
+            pass
+        else:
+            if count > 1:
+                extra["affiliate_list_count"] = count
+    _log(
+        "worker.item.started", attempt_id=claim.attempt_id, platform=claim.platform,
+        store_item_id=claim.record.store_item_id, store_name=claim.store_name, **extra,
+    )
+
+
 def _run_worker_session(
     *,
     database_url: str,
@@ -185,13 +202,7 @@ def _run_worker_session(
                 while (work := inbox.get()) is not None:
                     claim, finished = work
                     try:
-                        _log(
-                            "worker.item.started",
-                            attempt_id=claim.attempt_id,
-                            platform=claim.platform,
-                            store_item_id=claim.record.store_item_id,
-                            store_name=claim.store_name,
-                        )
+                        _log_claim_started(claim)
                         if slot_repository is None:
                             slot_connection = connect_database(database_url, statement_timeout_ms=STATEMENT_TIMEOUT_MS)
                             resources.callback(slot_connection.close)

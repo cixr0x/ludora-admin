@@ -158,7 +158,7 @@ field shows the oldest active attempt when its item row is available. The
 monitor uses the coordinator heartbeat to decide whether the worker is healthy.
 Pausing stops new claims, lets in-flight attempts finish, and releases the
 coordinator lock for manual updates. The supervisor force-stops the worker if
-it fails to drain within one item timeout plus ten seconds.
+it fails to drain within the longest active item timeout plus ten seconds.
 The pause is process-local, so restarting
 admin-service starts the automatic worker again when it is enabled by
 configuration.
@@ -183,7 +183,12 @@ No shared `DISPLAY` or system-wide Xvfb service is required.
 The admin-service supervisor also applies a hard per-item watchdog outside
 Python and Playwright. `LUDORA_CONTINUOUS_ITEM_UPDATE_ITEM_TIMEOUT_SECONDS`
 defaults to 120, must be positive, and must remain shorter than
-`LUDORA_CONTINUOUS_ITEM_UPDATE_LEASE_SECONDS`. Each attempt gets its own
+`LUDORA_CONTINUOUS_ITEM_UPDATE_LEASE_SECONDS`. For `ml_affiliate` stores with
+multiple distinct list URLs, a cold lookup may need to page through several
+lists. The watchdog allows one item timeout per list, capped at ten seconds
+below the lease without shortening the normal timeout. With the default
+300-second lease this gives two lists 240 seconds and three or more lists
+290 seconds. The lease itself stays unchanged. Each attempt gets its own
 deadline before slot setup begins. A success, failure, or deactivation clears
 the matching deadline. On expiry, admin-service logs the attempt ID,
 store-item ID, platform, configured deadline, and elapsed time. On POSIX, the

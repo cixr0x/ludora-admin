@@ -178,6 +178,22 @@ class DatabaseRepositoryTests(unittest.TestCase):
         self.assertIn("last_seen_at = now()", sql)
         self.assertFalse(result.changed)
 
+    def test_manual_affiliate_move_updates_provenance_even_when_price_and_buyer_link_are_unchanged(self):
+        connection = FakeConnection(fetchone_rows=[(501,)])
+        existing = replace(
+            confirmed_store_item_record(), store_sku="MLM123", price_source="ml_affiliate",
+            source_url_origin="https://articulo.mercadolibre.com.mx/MLM-123", source_listing_url="https://meli.la/a",
+        )
+        moved = replace(existing, source_listing_url="https://meli.la/b")
+        result = DiscoveryRepository(connection).update_item_candidate_with_change_log(
+            existing, moved, job_id=17, run_id="manual:test",
+        )
+        [(sql, params)] = connection.cursor_instance.executions
+        self.assertIn("source_listing_url = %s", sql)
+        self.assertIn(moved.source_listing_url, params)
+        self.assertNotIn(existing.source_listing_url, params)
+        self.assertFalse(result.changed)
+
     def test_missing_affiliate_listing_updates_only_stock_and_refresh_bookkeeping(self):
         existing = replace(
             confirmed_store_item_record(), store_sku="MLM123", price="799.00", price_source="ml_affiliate",

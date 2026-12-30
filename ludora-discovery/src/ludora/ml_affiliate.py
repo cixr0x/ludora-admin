@@ -4,7 +4,8 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from contextlib import ExitStack
+from dataclasses import dataclass, field, replace
 from html.parser import HTMLParser
 from time import monotonic
 from urllib.parse import parse_qs, urljoin, urlsplit
@@ -37,7 +38,11 @@ def _list_path(url: str) -> str:
 
 
 def _is_list_url(url: str) -> bool:
+    if re.search(r"[\\\s\x00-\x1f\x7f-\x9f]", url):
+        return False
     parsed = urlsplit(url)
+    if any(segment in {".", ".."} for segment in parsed.path.split("/")):
+        return False
     return bool(_list_path(url) or (
         parsed.scheme == "https" and parsed.netloc.lower() == "meli.la"
         and re.fullmatch(r"/[A-Za-z0-9_-]+/?", parsed.path)
@@ -48,6 +53,19 @@ def _request_identity(url: str) -> tuple[str, str, str, str]:
     # Chromium omits fragments from requests and normalizes the scheme and host.
     parsed = urlsplit(url)
     return parsed.scheme.lower(), parsed.netloc.lower(), parsed.path, parsed.query
+
+
+def list_urls(store_url: str) -> tuple[str, ...]:
+    """Validate all entries before opening a browser and keep the first spelling of each URL."""
+    unique = {}
+    for index, value in enumerate(store_url.split(","), start=1):
+        url = value.strip()
+        if not _is_list_url(url):
+            raise ValueError(
+                f"ml_affiliate requires a Mercado Libre México list URL or meli.la share link at position {index}"
+            )
+        unique.setdefault(_request_identity(url), url)
+    return tuple(unique.values())
 
 
 def _total_items(html: str) -> int | None:
@@ -335,13 +353,23 @@ class _ListSnapshot:
     seller_ids: set[str]
     complete: bool
 
-    def confirms_absence(self, existing: DiscoveryItemCandidateRecord, store_url: str) -> bool:
-        return (
-            self.complete and _SELLER_ID.fullmatch(existing.store_sku or "") is not None
-            and existing.store_sku not in self.seller_ids
-            and (_list_path(existing.source_listing_url) == self.path
-                 or _request_identity(existing.source_listing_url) == _request_identity(store_url))
-        )
+
+def _confirms_absence(existing: DiscoveryItemCandidateRecord, snapshots: dict[str, _ListSnapshot]) -> bool:
+    # Removing a configured list is not evidence that all its offers disappeared.
+    return (
+        _SELLER_ID.fullmatch(existing.store_sku or "") is not None
+        and all(s.complete and existing.store_sku not in s.seller_ids for s in snapshots.values())
+        and any(_list_path(existing.source_listing_url) == s.path
+                or _request_identity(existing.source_listing_url) == _request_identity(url)
+                for url, s in snapshots.items())
+    )
+
+
+@dataclass
+class _SnapshotCache:
+    urls: tuple[str, ...]
+    entries: dict[str, tuple[float, _ListSnapshot]] = field(default_factory=dict)
+    scanned_together: bool = False
 
 
 def load_list(
@@ -349,30 +377,71 @@ def load_list(
     before_request: Callable[[str], None] | None = None,
     cancellation_token: CancellationToken | None = None,
 ) -> dict[str, DiscoveryItemCandidateRecord]:
-    return _load_snapshot(store_url, store_id, for_update=False, trace_logger=trace_logger,
-                          before_request=before_request, cancellation_token=cancellation_token).records
+    raise_if_cancelled(cancellation_token)
+    snapshots = _load_lists(list_urls(store_url), store_id, trace_logger=trace_logger,
+                            before_request=before_request, cancellation_token=cancellation_token)
+    records = {}
+    for snapshot in snapshots.values():
+        for sku, card in snapshot.records.items():
+            records.setdefault(sku, card)
+    return records
 
 
-def _load_snapshot(
-    store_url: str, store_id: int | None, *, for_update: bool, trace_logger: TraceLogger | None,
+def _load_lists(
+    urls: tuple[str, ...], store_id: int | None, *, trace_logger: TraceLogger | None,
     before_request: Callable[[str], None] | None, cancellation_token: CancellationToken | None,
-) -> _ListSnapshot:
+    cache: _SnapshotCache | None = None, ttl_seconds: float | None = None, through_sku: str | None = None,
+) -> dict[str, _ListSnapshot]:
     from ludora.browser_fetch import create_discovery_browser_fetcher
 
     trace = trace_logger or NullTraceLogger()
-    raise_if_cancelled(cancellation_token)
-    if not _is_list_url(store_url):
-        raise ValueError("ml_affiliate requires a Mercado Libre México list URL or meli.la share link")
-    # Keep all pages of one snapshot together. The isolated child never shares a
-    # Playwright driver, browser profile or launch options with other stores.
+    snapshots = {}
+    scanned = set()
+    browser = None
+
+    def read(url: str) -> _ListSnapshot:
+        nonlocal browser
+        raise_if_cancelled(cancellation_token)
+        if browser is None:
+            browser = stack.enter_context(create_discovery_browser_fetcher(
+                trace_logger=trace, cancellation_token=cancellation_token, affiliate_list_only=True,
+            ))
+        snapshot = _load_pages(url, store_id, browser, trace, before_request, cancellation_token,
+                               list_index=urls.index(url) + 1, list_count=len(urls))
+        if not snapshot.records and not snapshot.complete:
+            raise ListLoadError("Mercado Libre list contained no readable priced product cards")
+        if cache is not None:
+            scanned.add(url)
+            cache.entries[url] = monotonic(), snapshot
+            cache.scanned_together = len(scanned) == len(urls)
+        return snapshot
+
     try:
-        with create_discovery_browser_fetcher(
-            trace_logger=trace, cancellation_token=cancellation_token, affiliate_list_only=True,
-        ) as browser:
-            snapshot = _load_pages(store_url, store_id, browser, trace, before_request, cancellation_token)
-            if not snapshot.records and not (for_update and snapshot.complete):
+        with ExitStack() as stack:
+            for url in urls:
+                raise_if_cancelled(cancellation_token)
+                cached = cache.entries.get(url) if cache is not None else None
+                if cached and (ttl_seconds is None or monotonic() - cached[0] < ttl_seconds):
+                    snapshot = cached[1]
+                else:
+                    snapshot = read(url)
+                snapshots[url] = snapshot
+                # A continuous claim can stop at its first priced match. A miss
+                # must visit every list, including those without priced cards.
+                if through_sku and through_sku in snapshot.records:
+                    break
+            # A listing might have moved into a previously cached list since
+            # that list was scanned. Only infer absence from one complete scan.
+            if (cache is not None and through_sku and not cache.scanned_together
+                    and all(s.complete and through_sku not in s.seller_ids for s in snapshots.values())):
+                for url in urls:
+                    if url not in scanned:
+                        snapshots[url] = read(url)
+                        if through_sku in snapshots[url].records:
+                            break
+            if cache is None and not any(s.records for s in snapshots.values()):
                 raise ListLoadError("Mercado Libre list contained no readable priced product cards")
-            return snapshot
+            return snapshots
     except OperationCancelled:
         raise
     except (ValueError, RuntimeError, OSError) as exc:
@@ -386,6 +455,7 @@ def _load_snapshot(
 def _load_pages(
     store_url: str, store_id: int | None, browser, trace: TraceLogger,
     before_request: Callable[[str], None] | None, cancellation_token: CancellationToken | None,
+    *, list_index: int, list_count: int,
 ) -> _ListSnapshot:
     url = store_url
     path = _list_path(url)
@@ -440,7 +510,8 @@ def _load_pages(
         if url and _list_path(url) != path:
             raise RuntimeError("Mercado Libre pagination left the requested list")
     complete = complete and total == len(seller_ids)
-    trace.log("ml_affiliate.list.loaded", store_id=store_id, fetch_method="browser", pages=pages, products=len(records),
+    trace.log("ml_affiliate.list.loaded", store_id=store_id, fetch_method="browser",
+              list_index=list_index, list_count=list_count, pages=pages, products=len(records),
               expected_products=total, partial=not complete or total != len(records), complete_listing_ids=complete)
     return _ListSnapshot(path, records, seller_ids, complete)
 
@@ -453,7 +524,7 @@ class AffiliateListRefresher:
     """One snapshot per store per manual job, bounded freshness for long-lived workers."""
     def __init__(self, ttl_seconds: float | None = None):
         self._ttl_seconds = ttl_seconds
-        self._snapshots: dict[int | None, tuple[str, float, _ListSnapshot]] = {}
+        self._snapshots: dict[int | None, _SnapshotCache] = {}
         self._failures: dict[int | None, tuple[str, float, str]] = {}
 
     def refresh(
@@ -465,31 +536,36 @@ class AffiliateListRefresher:
         failure = self._failures.get(existing.store_id)
         if failure and failure[0] == store_url and monotonic() < failure[1]:
             raise ListLoadError(failure[2])
-        snapshot = self._snapshots.get(existing.store_id)
-        if (snapshot is None or snapshot[0] != store_url
-                or (self._ttl_seconds is not None and monotonic() - snapshot[1] >= self._ttl_seconds)):
-            try:
-                current = _load_snapshot(store_url, existing.store_id, for_update=True, before_request=before_request,
-                                         trace_logger=trace_logger, cancellation_token=cancellation_token)
-            except OperationCancelled:
+        try:
+            urls = list_urls(store_url)
+            cache = self._snapshots.get(existing.store_id)
+            if cache is None or cache.urls != urls:
+                cache = self._snapshots[existing.store_id] = _SnapshotCache(urls)
+            snapshots = _load_lists(
+                urls, existing.store_id, before_request=before_request,
+                trace_logger=trace_logger, cancellation_token=cancellation_token, cache=cache,
+                ttl_seconds=self._ttl_seconds, through_sku=existing.store_sku if self._ttl_seconds is not None else None,
+            )
+        except OperationCancelled:
+            raise
+        except (ValueError, RuntimeError) as exc:
+            if self._ttl_seconds is None:
+                # A retry of a manual job must read the entire store again.
+                self._snapshots.pop(existing.store_id, None)
+            cooldown = max(60.0, getattr(exc, "retry_after_seconds", None) or 0.0)
+            self._failures[existing.store_id] = (store_url, monotonic() + cooldown, str(exc))
+            if isinstance(exc, ListLoadError):
                 raise
-            except (ValueError, RuntimeError) as exc:
-                cooldown = max(60.0, getattr(exc, "retry_after_seconds", None) or 0.0)
-                self._failures[existing.store_id] = (store_url, monotonic() + cooldown, str(exc))
-                if isinstance(exc, ListLoadError):
-                    raise
-                raise ListLoadError(str(exc)) from exc
-            self._failures.pop(existing.store_id, None)
-            snapshot = (store_url, monotonic(), current)
-            self._snapshots[existing.store_id] = snapshot
-        current = snapshot[2]
-        card = current.records.get(existing.store_sku)
+            raise ListLoadError(str(exc)) from exc
+        self._failures.pop(existing.store_id, None)
+        card = next((s.records[existing.store_sku] for s in snapshots.values()
+                     if existing.store_sku in s.records), None)
         if card is None:
-            if current.confirms_absence(existing, store_url):
+            if cache.scanned_together and _confirms_absence(existing, snapshots):
                 return replace(existing, availability="unavailable", availability_source=PLATFORM)
             raise MissingListCard(f"No priced affiliate list card for {existing.store_sku}")
         return replace(
-            existing, source_url=card.source_url, source_listing_url=store_url,
+            existing, source_url=card.source_url, source_listing_url=card.source_listing_url,
             title=existing.title if existing.original_title == card.original_title else card.title,
             original_title=card.original_title, image_url=card.image_url or existing.image_url,
             price=card.price, raw_price=card.raw_price, price_source=PLATFORM, currency=card.currency,

@@ -259,6 +259,23 @@ describe('continuous item update worker manager', () => {
     );
   });
 
+  it.each([
+    ['ml_affiliate', 1, 120], ['ml_affiliate', 2, 240], ['ml_affiliate', 4, 290],
+    ['ml_affiliate', '4', 120], ['shopify', 3, 120]
+  ] as const)('bounds %s with count %s at %s seconds', (platform, count, seconds) => {
+    vi.useFakeTimers();
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const { manager, spawned, terminateProcessTree } = createManager({});
+    manager.start();
+    spawned[0].stdout.emit('data', JSON.stringify({
+      event: 'worker.item.started', attempt_id: 17, platform, affiliate_list_count: count
+    }) + '\n');
+    vi.advanceTimersByTime(seconds * 1_000 - 1);
+    expect(terminateProcessTree).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    expect(terminateProcessTree).toHaveBeenCalledExactlyOnceWith(spawned[0], 'SIGKILL');
+  });
+
   it('hard-kills a timed out item process tree, logs its identifiers, and restarts once', () => {
     vi.useFakeTimers();
     const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);

@@ -448,7 +448,7 @@ def crawl_store_product_details(
     browser_sitemap_fallback_enabled = use_browser_fetch and normalized_platform != "shopify"
     trace = trace_logger or NullTraceLogger()
     access_profile = None
-    if normalized_platform != "shopify" and is_moonlight_store_url(store_url):
+    if normalized_platform not in {"shopify", ml_affiliate.PLATFORM} and is_moonlight_store_url(store_url):
         access_profile = MoonlightDiscoveryProfile(user_agent=moonlight_user_agent, trace_logger=trace)
         request_headers_provider = access_profile.headers_for
     trace.log(
@@ -465,7 +465,7 @@ def crawl_store_product_details(
             cancellation_token=cancellation_token,
         )
         return crawl_listing_candidates(
-            list(cards.values())[:limit], repository, source_listing_url=store_url,
+            list(cards.values())[:limit], repository, source_listing_url="",
             item_classifier=item_classifier, item_processor=item_processor, platform=normalized_platform,
             trace_logger=trace, cancellation_token=cancellation_token,
         )

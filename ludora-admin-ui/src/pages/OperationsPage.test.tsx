@@ -339,12 +339,20 @@ describe('OperationsPage', () => {
               unconfirmed_boardgames: 1,
               unconfirmed_non_boardgames: 3,
               website_url: 'https://store.example'
+            },
+            {
+              id: 20,
+              run_id: 'run-discovery-20',
+              status: 'completed',
+              store_id: 112,
+              store_name: 'Mercado Libre',
+              website_url: 'https://meli.la/Alpha, https://meli.la/Beta'
             }
           ],
           meta: {
             page: 0,
             page_size: 100,
-            total: 1
+            total: 2
           }
         });
       }
@@ -354,6 +362,9 @@ describe('OperationsPage', () => {
     render(<OperationsPage operation="item_discovery" />);
 
     expect(await screen.findByText('run-discovery-19')).toBeInTheDocument();
+    for (const url of ['https://store.example', 'https://meli.la/Alpha', 'https://meli.la/Beta']) {
+      expect(screen.getByRole('link', { name: url })).toHaveAttribute('href', url);
+    }
     expect(screen.getByRole('link', { name: '19' })).toHaveAttribute(
       'href',
       '#operations-store-item-discovery?job_id=19'
