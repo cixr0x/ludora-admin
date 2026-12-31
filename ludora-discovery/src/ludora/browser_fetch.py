@@ -487,7 +487,7 @@ def _amazon_request_block_reason(resource_type: str, request_url: str) -> str:
     return ""
 
 
-def _append_embedded_amazon_store_asin_links(html: str) -> tuple[str, int]:
+def extract_amazon_store_asin_lists(html: str) -> list[list[str]]:
     decoded_html = unescape(html)
     asin_lists: list[list[str]] = []
     for match in re.finditer(r'"ASINList"\s*:\s*(\[[^\]]*\])', decoded_html):
@@ -507,7 +507,11 @@ def _append_embedded_amazon_store_asin_links(html: str) -> tuple[str, int]:
             unique_asins.append(asin)
         if unique_asins:
             asin_lists.append(unique_asins)
+    return asin_lists
 
+
+def _append_embedded_amazon_store_asin_links(html: str) -> tuple[str, int]:
+    asin_lists = extract_amazon_store_asin_lists(html)
     if not asin_lists:
         return html, 0
 

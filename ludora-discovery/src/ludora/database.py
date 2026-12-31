@@ -351,6 +351,12 @@ class DiscoveryRepository:
         self.connection.commit()
         return updated
 
+    def get_store_item_discovery_url(self, store_id: int) -> str | None:
+        with self.connection.cursor() as cursor:
+            cursor.execute("select item_discovery_url from stores where id = %s", (store_id,))
+            row = cursor.fetchone()
+        return row[0] if row is not None else None
+
     def list_store_item_discovery_sources(self, *, store_ids: list[int] | None = None) -> list[StoreItemDiscoverySource]:
         sql = """
             select

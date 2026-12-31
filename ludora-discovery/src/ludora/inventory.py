@@ -45,6 +45,7 @@ def collect_store_inventory(
     request_headers_provider: RequestHeadersProvider | None = None,
     before_product_request: BeforeProductRequest | None = None,
     moonlight_user_agent: str | None = None,
+    item_discovery_url: str | None = None,
 ) -> list[DiscoveryItemCandidateRecord]:
     normalized_platform = platform.strip().casefold()
     if normalized_platform == "shopify" and request_headers_provider is None:
@@ -55,6 +56,7 @@ def collect_store_inventory(
             store_url,
             store_id,
             repository,
+            item_discovery_url=item_discovery_url,
             limit=limit,
             item_classifier=item_classifier,
             item_processor=item_processor,

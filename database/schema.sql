@@ -658,6 +658,7 @@ create table if not exists stores (
     canonical_domain text not null unique,
     website_url text not null,
     platform text not null default '',
+    item_discovery_url text,
     instagram_url text not null default '',
     facebook_url text not null default '',
     city text not null default '',

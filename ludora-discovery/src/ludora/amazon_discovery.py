@@ -8,7 +8,7 @@ from collections.abc import Callable, Iterable
 from html.parser import HTMLParser
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
 
-from ludora.browser_fetch import fetch_product_detail_with_browser
+from ludora.browser_fetch import extract_amazon_store_asin_lists, fetch_product_detail_with_browser
 from ludora.discovery_pairs import discovery_url_pair
 from ludora.cancellation import CancellationToken, raise_if_cancelled
 from ludora.item_classification import apply_item_classification
@@ -35,6 +35,11 @@ DEFAULT_AMAZON_THROTTLE_JITTER_FRACTION = 0.2
 DEFAULT_AMAZON_EXHAUSTED_COOLDOWN_SECONDS = 300.0
 ItemTitleExtractor = Callable[[DiscoveryItemCandidateRecord], str]
 ASIN_RE = re.compile(r"/(?:dp|gp/product)/([A-Z0-9]{10})(?:[/?#]|$)", re.IGNORECASE)
+AMAZON_MEXICO_HOSTS = {"amazon.com.mx", "www.amazon.com.mx"}
+AMAZON_STORE_CATEGORY_PATH_RE = re.compile(
+    r"/stores/(?:[^/]+/)?page/([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})/?",
+    re.IGNORECASE,
+)
 GENERIC_LINK_TEXT = {
     "",
     "comprar",
@@ -103,14 +108,23 @@ def crawl_amazon_store_inventory(
     cancellation_token: CancellationToken | None = None,
     delay_seconds: float = 1.0,
     before_product_request: BeforeProductRequest | None = None,
+    *,
+    item_discovery_url: str | None = None,
 ) -> list[DiscoveryItemCandidateRecord]:
-    search_urls = [
-        build_amazon_store_search_url(store_url, str(raw_term).strip())
-        for raw_term in search_terms
-        if str(raw_term).strip()
-    ]
-    return _crawl_amazon_search_inventory(
-        search_urls,
+    category_url = (item_discovery_url or "").strip()
+    if category_url:
+        canonical_url = _canonical_amazon_store_category_url(category_url)
+        if not canonical_url:
+            raise ValueError("Amazon item discovery URL must be an HTTPS Amazon Mexico store page")
+        listing_urls = [canonical_url]
+    else:
+        listing_urls = [
+            build_amazon_store_search_url(store_url, str(raw_term).strip())
+            for raw_term in search_terms
+            if str(raw_term).strip()
+        ]
+    return _crawl_amazon_listing_inventory(
+        listing_urls,
         store_id,
         repository,
         browser_fetcher=browser_fetcher,
@@ -121,7 +135,8 @@ def crawl_amazon_store_inventory(
         cancellation_token=cancellation_token,
         delay_seconds=delay_seconds,
         limit=limit,
-        require_nonempty_first_search_page=True,
+        require_nonempty_first_page=True,
+        store_category=bool(category_url),
         before_product_request=before_product_request,
     )
 
@@ -145,7 +160,7 @@ def crawl_amazon_brand_inventory(
 ) -> list[DiscoveryItemCandidateRecord]:
     if not brand_name.strip():
         raise ValueError("Amazon brand crawl requires a brand name")
-    return _crawl_amazon_search_inventory(
+    return _crawl_amazon_listing_inventory(
         [brand_search_url],
         store_id,
         repository,
@@ -163,8 +178,8 @@ def crawl_amazon_brand_inventory(
     )
 
 
-def _crawl_amazon_search_inventory(
-    search_urls: Iterable[str],
+def _crawl_amazon_listing_inventory(
+    listing_urls: Iterable[str],
     store_id: int | None,
     repository: ItemCandidateRepository,
     *,
@@ -178,7 +193,8 @@ def _crawl_amazon_search_inventory(
     limit: int | None = None,
     expected_brand_name: str = "",
     max_search_pages: int = 1,
-    require_nonempty_first_search_page: bool = False,
+    require_nonempty_first_page: bool = False,
+    store_category: bool = False,
     before_product_request: BeforeProductRequest | None = None,
 ) -> list[DiscoveryItemCandidateRecord]:
     raise_if_cancelled(cancellation_token)
@@ -199,33 +215,43 @@ def _crawl_amazon_search_inventory(
     records: list[DiscoveryItemCandidateRecord] = []
     skipped_detail_urls: list[str] = []
     seen_asins: set[str] = set()
+    listing_kind = "category" if store_category else "search"
+    listing_url_field = f"{listing_kind}_url"
     try:
-        for raw_search_url in search_urls:
+        for raw_listing_url in listing_urls:
             raise_if_cancelled(cancellation_token)
-            first_search_url = str(raw_search_url).strip()
-            if not first_search_url:
+            first_listing_url = str(raw_listing_url).strip()
+            if not first_listing_url:
                 continue
             for page_number in range(1, max_search_pages + 1):
                 raise_if_cancelled(cancellation_token)
-                search_url = first_search_url if page_number == 1 else _amazon_search_page_url(first_search_url, page_number)
-                trace.log("amazon_inventory.search_fetch.start", page_number=page_number, search_url=search_url, store_id=store_id)
+                listing_url = (
+                    first_listing_url if page_number == 1 else _amazon_search_page_url(first_listing_url, page_number)
+                )
+                trace.log(
+                    f"amazon_inventory.{listing_kind}_fetch.start",
+                    page_number=page_number,
+                    store_id=store_id,
+                    **{listing_url_field: listing_url},
+                )
                 fetched_listing, listing_candidates = _fetch_valid_amazon_listing_page(
-                    search_url,
+                    listing_url,
                     browser_fetcher,
                     trace=trace,
                     store_id=store_id,
                     cancellation_token=cancellation_token,
                     retry_delay_seconds=max(0.0, delay_seconds),
-                    require_candidates=require_nonempty_first_search_page and page_number == 1,
+                    require_candidates=require_nonempty_first_page and page_number == 1,
+                    store_category=store_category,
                 )
-                listing_url = fetched_listing.url or search_url
+                source_listing_url = listing_url if store_category else fetched_listing.url or listing_url
                 trace.log(
-                    "amazon_inventory.search_extract.completed",
+                    f"amazon_inventory.{listing_kind}_extract.completed",
                     listing_count=len(listing_candidates),
                     page_number=page_number,
-                    search_url=listing_url,
                     status_code=fetched_listing.status_code,
                     store_id=store_id,
+                    **{listing_url_field: source_listing_url},
                 )
                 if not listing_candidates:
                     break
@@ -259,6 +285,7 @@ def _crawl_amazon_search_inventory(
                             cancellation_token=cancellation_token,
                             retry_delay_seconds=max(0.0, delay_seconds),
                             require_brand_byline=bool(expected_brand_name),
+                            require_amazon_mx_product=store_category,
                             before_product_request=before_product_request,
                         )
                     except BrowserFetchFailed as exc:
@@ -297,7 +324,8 @@ def _crawl_amazon_search_inventory(
                         skipped_detail_urls.append(listing_candidate.source_url)
                         trace.log("amazon_inventory.candidate.detail_fetch.invalid_target", source_url=listing_candidate.source_url, final_url=fetched_detail.url, store_id=store_id)
                         continue
-                    origin, target = discovery_url_pair(listing_candidate.source_url, fetched_detail.url)
+                    detail_url = listing_candidate.source_url if store_category else fetched_detail.url
+                    origin, target = discovery_url_pair(listing_candidate.source_url, detail_url)
                     if repository.observe_discovery_pair(listing_candidate.store_id, origin or target, target):
                         trace.log("amazon_inventory.candidate.skipped_existing", source_url=target, source_url_origin=origin, store_id=listing_candidate.store_id, title=listing_candidate.title)
                         continue
@@ -305,7 +333,7 @@ def _crawl_amazon_search_inventory(
                         html=fetched_detail.text,
                         product_url=target,
                         store_id=store_id,
-                        source_listing_url=listing_url,
+                        source_listing_url=listing_candidate.source_listing_url,
                         search_title=listing_candidate.title,
                     )
                     detail_candidate.source_url_origin = origin
@@ -392,7 +420,7 @@ def _crawl_amazon_search_inventory(
 
 
 def _fetch_valid_amazon_listing_page(
-    search_url: str,
+    listing_url: str,
     browser_fetcher: Callable[[str], FetchResult | None],
     *,
     trace: TraceLogger,
@@ -400,14 +428,17 @@ def _fetch_valid_amazon_listing_page(
     cancellation_token: CancellationToken | None,
     retry_delay_seconds: float,
     require_candidates: bool,
+    store_category: bool = False,
     max_attempts: int = DEFAULT_AMAZON_SEARCH_FETCH_ATTEMPTS,
 ) -> tuple[FetchResult, list[DiscoveryItemCandidateRecord]]:
     attempts = max(1, max_attempts)
     saw_response = False
+    listing_kind = "category" if store_category else "search"
+    trace_event = f"amazon_inventory.{listing_kind}_fetch"
 
     for attempt in range(1, attempts + 1):
         raise_if_cancelled(cancellation_token)
-        fetched_listing = browser_fetcher(search_url)
+        fetched_listing = browser_fetcher(listing_url)
         listing_candidates: list[DiscoveryItemCandidateRecord] = []
         if fetched_listing is None:
             diagnostics: dict[str, object] = {
@@ -419,16 +450,20 @@ def _fetch_valid_amazon_listing_page(
             }
         else:
             saw_response = True
-            listing_url = fetched_listing.url or search_url
-            listing_candidates = _extract_amazon_listing_candidates(
-                html=fetched_listing.text,
-                page_url=listing_url,
-                store_id=store_id,
-            )
+            final_url = fetched_listing.url or listing_url
+            listing_url_valid = not store_category or _canonical_amazon_store_category_url(final_url) == listing_url
+            if listing_url_valid:
+                listing_candidates = _extract_amazon_listing_candidates(
+                    html=fetched_listing.text,
+                    page_url=listing_url if store_category else final_url,
+                    store_id=store_id,
+                    store_category=store_category,
+                )
             diagnostics = _amazon_listing_page_diagnostics(
                 fetched_listing,
                 listing_count=len(listing_candidates),
                 require_candidates=require_candidates,
+                listing_url_valid=listing_url_valid,
             )
             if diagnostics["valid"]:
                 return fetched_listing, listing_candidates
@@ -444,30 +479,30 @@ def _fetch_valid_amazon_listing_page(
             else 0.0
         )
         trace.log(
-            "amazon_inventory.search_fetch.invalid",
+            f"{trace_event}.invalid",
             attempt=attempt,
             max_attempts=attempts,
             retry_in_seconds=retry_in_seconds,
-            search_url=search_url,
             store_id=store_id,
             will_retry=will_retry,
+            **{f"{listing_kind}_url": listing_url},
             **{key: value for key, value in diagnostics.items() if key != "valid"},
         )
         if will_retry:
             _reset_amazon_browser_context(
                 browser_fetcher,
                 attempt=attempt,
-                source_url=search_url,
+                source_url=listing_url,
                 store_id=store_id,
                 trace=trace,
-                trace_event_prefix="amazon_inventory.search_fetch",
+                trace_event_prefix=trace_event,
             )
         if retry_in_seconds > 0:
             _wait_for_amazon_retry(retry_in_seconds, cancellation_token)
 
     if saw_response:
-        raise RuntimeError(f"Failed to fetch valid Amazon search page: {search_url}")
-    raise RuntimeError(f"Failed to fetch Amazon search page: {search_url}")
+        raise RuntimeError(f"Failed to fetch valid Amazon {listing_kind} page: {listing_url}")
+    raise RuntimeError(f"Failed to fetch Amazon {listing_kind} page: {listing_url}")
 
 
 def _amazon_listing_page_diagnostics(
@@ -475,6 +510,7 @@ def _amazon_listing_page_diagnostics(
     *,
     listing_count: int,
     require_candidates: bool,
+    listing_url_valid: bool,
 ) -> dict[str, object]:
     html = fetched.text or ""
     title_match = re.search(r"<title[^>]*>(.*?)</title>", html, re.IGNORECASE | re.DOTALL)
@@ -483,6 +519,8 @@ def _amazon_listing_page_diagnostics(
 
     if not status_ok:
         reason = "http_status"
+    elif not listing_url_valid:
+        reason = "invalid_listing_target"
     elif require_candidates and listing_count == 0:
         reason = "missing_listing_candidates"
     else:
@@ -507,6 +545,7 @@ def _fetch_valid_amazon_detail_page(
     cancellation_token: CancellationToken | None,
     retry_delay_seconds: float,
     require_brand_byline: bool = False,
+    require_amazon_mx_product: bool = False,
     max_attempts: int = DEFAULT_AMAZON_DETAIL_FETCH_ATTEMPTS,
     before_product_request: BeforeProductRequest | None = None,
 ) -> FetchResult:
@@ -543,6 +582,7 @@ def _fetch_valid_amazon_detail_page(
                 fetched_detail,
                 expected_asin=expected_asin,
                 require_brand_byline=require_brand_byline,
+                require_amazon_mx_product=require_amazon_mx_product,
             )
             if diagnostics["valid"]:
                 return fetched_detail
@@ -688,6 +728,7 @@ def _amazon_detail_page_diagnostics(
     *,
     expected_asin: str,
     require_brand_byline: bool = False,
+    require_amazon_mx_product: bool = False,
 ) -> dict[str, object]:
     html = fetched.text or ""
     product_title_present = bool(re.search(r"\bid\s*=\s*['\"]productTitle['\"]", html, re.IGNORECASE))
@@ -718,6 +759,8 @@ def _amazon_detail_page_diagnostics(
         reason = "missing_expected_asin"
     elif not final_url_matches:
         reason = "redirected_asin"
+    elif require_amazon_mx_product and (not final_url_asin or not _is_amazon_mexico_url(fetched.url)):
+        reason = "invalid_product_target"
     elif require_brand_byline and not brand_byline_value:
         reason = "missing_brand_byline"
     else:
@@ -981,11 +1024,22 @@ def _extract_amazon_listing_candidates(
     html: str,
     page_url: str,
     store_id: int | None,
+    store_category: bool = False,
 ) -> list[DiscoveryItemCandidateRecord]:
-    parser = _AmazonSearchParser()
-    parser.feed(html)
+    if store_category:
+        # The category ASINList includes products whose cards haven't rendered yet.
+        # Require a single grid to avoid mixing storefront recommendation lists.
+        asin_lists = extract_amazon_store_asin_lists(html)
+        grid_asins = asin_lists[0] if asin_lists else []
+        if any(asins != grid_asins for asins in asin_lists[1:]):
+            return []
+        links = [(f"/dp/{asin}", "") for asin in grid_asins]
+    else:
+        parser = _AmazonSearchParser()
+        parser.feed(html)
+        links = parser.links
     candidates_by_asin: dict[str, DiscoveryItemCandidateRecord] = {}
-    for href, link_text in parser.links:
+    for href, link_text in links:
         absolute_url = urljoin(page_url, href)
         asin = _asin_from_url(absolute_url)
         if not asin:
@@ -1181,6 +1235,24 @@ def _amazon_search_page_url(search_url: str, page_number: int) -> str:
 def _store_page_id(path: str) -> str:
     match = re.search(r"/stores/(?:[^/]+/)?page/([^/?#]+)", path)
     return match.group(1) if match else ""
+
+
+def _is_amazon_mexico_url(url: str) -> bool:
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return False
+    return parsed.scheme == "https" and parsed.netloc.casefold() in AMAZON_MEXICO_HOSTS
+
+
+def _canonical_amazon_store_category_url(url: str) -> str:
+    if not _is_amazon_mexico_url(url):
+        return ""
+    parsed = urlparse(url)
+    match = AMAZON_STORE_CATEGORY_PATH_RE.fullmatch(parsed.path) if not parsed.params else None
+    if not match:
+        return ""
+    return f"https://www.amazon.com.mx/stores/page/{match.group(1).upper()}"
 
 
 def _asin_from_url(url: str) -> str:

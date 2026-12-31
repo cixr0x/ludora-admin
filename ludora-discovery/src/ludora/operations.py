@@ -361,6 +361,8 @@ def _run_item_discovery_for_store(
             collect_kwargs = {}
             if cancellation_token is not None:
                 collect_kwargs["cancellation_token"] = cancellation_token
+            if normalized_platform == "amazon":
+                collect_kwargs["item_discovery_url"] = repository.get_store_item_discovery_url(store_id)
             if normalized_platform not in {"shopify", ml_affiliate.PLATFORM} and is_moonlight_store_url(website_url):
                 collect_kwargs["moonlight_user_agent"] = resolve_moonlight_user_agent(
                     env=current_env, dotenv_path=env_file,

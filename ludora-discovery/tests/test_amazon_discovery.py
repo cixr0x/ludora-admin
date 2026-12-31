@@ -203,6 +203,87 @@ class AmazonDiscoveryTests(unittest.TestCase):
             "https://www.amazon.com.mx/stores/page/00565807-102E-497A-894A-3434B4619BD2/search?terms=jue",
         )
 
+    def test_configured_category_uses_embedded_grid_instead_of_search_or_storefront_links(self):
+        category_id = "CB25CE1B-CD1F-4443-8F12-10A22247E24D"
+        category_url = f"https://www.amazon.com.mx/stores/page/{category_id}"
+        store_url = "https://www.amazon.com.mx/stores/Novelty/page/63DBDD5C-19BE-4897-A1AE-57B94E8DA3FC"
+        search_url = build_amazon_store_search_url(store_url, "jue")
+        grid_asins = ["B0GKQNP6PS", "B0GL9DCCW4"]
+        grid_html = (
+            '<script type="application/json">'
+            '{"ASINList":["B0GKQNP6PS","B0GL9DCCW4","B0GKQNP6PS"]}'
+            '</script><a href="/dp/B0GKQNP6PS">Visible product</a>'
+            '<a href="/dp/B0OTHER123">Storefront recommendation</a>'
+        )
+
+        def fetcher(url):
+            if url == category_url:
+                return FetchResult(url=f"{url}?ref_=storefront", text=grid_html)
+            if url == search_url:
+                return FetchResult(url=url, text='<a href="/dp/B0OTHER123">Store search product</a>')
+            asin = url.rsplit("/", 1)[-1]
+            return FetchResult(
+                url=f"{url}/ref=ast_sto_dp?tracking=1",
+                text=f'<span id="productTitle">Juego de mesa</span><div>ASIN: {asin}</div>',
+            )
+
+        tracked_category_url = f"https://amazon.com.mx/stores/Novelty/page/{category_id.lower()}?terms=jue#grid"
+        for configured_url in (tracked_category_url, None, "  "):
+            with self.subTest(configured_url=configured_url):
+                browser = Mock(side_effect=fetcher)
+                trace = FakeTraceLogger()
+                repository = FakeRepository()
+                processor = Mock()
+                classifier = Mock()
+                records = crawl_amazon_store_inventory(
+                    store_url, 11, repository, browser_fetcher=browser, trace_logger=trace,
+                    item_classifier=classifier, item_processor=processor, delay_seconds=0,
+                    item_discovery_url=configured_url,
+                )
+
+                direct = bool((configured_url or "").strip())
+                listing_url = category_url if direct else search_url
+                asins = grid_asins if direct else ["B0OTHER123"]
+                detail_urls = [f"https://www.amazon.com.mx/dp/{asin}" for asin in asins]
+                self.assertEqual([call.args[0] for call in browser.call_args_list], [listing_url, *detail_urls])
+                self.assertEqual([record.store_sku for record in records], asins)
+                self.assertEqual([record.source_listing_url for record in records], [listing_url] * len(asins))
+                self.assertEqual(repository.item_records, records)
+                self.assertEqual(classifier.call_count, len(asins))
+                self.assertEqual(processor.process_candidate.call_count, len(asins))
+                if direct:
+                    self.assertEqual([record.source_url for record in records], detail_urls)
+                    self.assertIn(("amazon_inventory.category_extract.completed", {
+                        "category_url": category_url, "listing_count": 2, "page_number": 1,
+                        "status_code": 200, "store_id": 11,
+                    }), trace.entries)
+
+    def test_category_rejects_external_configuration_and_unidentified_grid(self):
+        category_path = "/stores/page/CB25CE1B-CD1F-4443-8F12-10A22247E24D"
+        category_url = f"https://www.amazon.com.mx{category_path}"
+        browser = Mock()
+        with self.assertRaisesRegex(ValueError, "HTTPS Amazon Mexico store page"):
+            crawl_amazon_store_inventory(
+                category_url, 11, FakeRepository(), browser_fetcher=browser, delay_seconds=0,
+                item_discovery_url=f"https://www.amazon.com.mx.example.test{category_path}",
+            )
+        browser.assert_not_called()
+
+        grid = '<script type="application/json">{"ASINList":["B0GKQNP6PS"]}</script>'
+        another_grid = '<script type="application/json">{"ASINList":["B0GL9DCCW4"]}</script>'
+        browser.side_effect = [
+            FetchResult(url=f"https://example.test{category_path}", text=grid),
+            FetchResult(url=category_url, text='<a href="/dp/B0OTHER123">Unidentified product</a>'),
+            FetchResult(url=category_url, text=grid + another_grid),
+        ]
+        with self.assertRaisesRegex(RuntimeError, "Failed to fetch valid Amazon category page"):
+            crawl_amazon_store_inventory(
+                category_url, 11, FakeRepository(), browser_fetcher=browser, delay_seconds=0,
+                item_discovery_url=category_url,
+            )
+        self.assertEqual([call.args[0] for call in browser.call_args_list], [category_url] * 3)
+        self.assertEqual(browser.reset_context.call_count, 2)
+
     def test_crawls_storefront_search_products_and_extracts_detail_rows(self):
         search_html = """
         <html><body>
