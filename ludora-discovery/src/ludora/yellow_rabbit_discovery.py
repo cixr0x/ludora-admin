@@ -17,6 +17,8 @@ MAX_LISTING_PAGES = 500
 PRODUCT_PATH = re.compile(r"/(?:collections/[^/]+/)?products/([^/]+)/?")
 PRODUCT_COUNT = re.compile(r"\s*([0-9]{1,6})\s+(?:artículos?|productos?)\s*", re.IGNORECASE)
 TRACE_PREFIX = "inventory.yellow_rabbit_listing"
+_VOID_TAGS = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
+_EXCLUDED_TAGS = {"dialog", "nav", "noscript", "overlay-element", "quick-view", "template"}
 
 
 class _ListingParser(HTMLParser):
@@ -26,17 +28,18 @@ class _ListingParser(HTMLParser):
         self.page_links: list[tuple[str, bool]] = []
         self.advertised_product_count = 0
         self._legacy_grid_depth = 0
-        # Count div nesting in the current container. Its motion-list holds the cards and is a sibling of the pager.
-        self._grid_container_depth = 0
-        self._card_grid_depth = 0
-        self._product_card_depth = 0
-        self._pagination_depth = 0
-        self._current_pagination = False
+        self._legacy_pagination_depth = 0
         self._count_text: list[str] | None = None
+        self._elements: list[tuple[str, str | None]] = []
+        self._unclosed_current_grid = False
 
     @property
-    def grid_is_open(self) -> bool:
-        return bool(self._legacy_grid_depth or self._card_grid_depth)
+    def has_unclosed_grid(self) -> bool:
+        return (
+            bool(self._legacy_grid_depth)
+            or self._unclosed_current_grid
+            or any(scope == "grid" for _, scope in self._elements)
+        )
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         attributes = dict(attrs)
@@ -44,56 +47,62 @@ class _ListingParser(HTMLParser):
         element_id = attributes.get("id")
         if tag == "ul" and (self._legacy_grid_depth or element_id == "main-collection-product-grid"):
             self._legacy_grid_depth += 1
-        if tag == "motion-list" and (
-            self._card_grid_depth or (self._grid_container_depth == 1 and "card-grid" in classes)
+        if tag == "div" and (self._legacy_pagination_depth or "pagination_collection" in classes):
+            self._legacy_pagination_depth += 1
+
+        scope = self._current_scope(tag, attributes, classes)
+        if tag not in _VOID_TAGS:
+            self._elements.append((tag, scope))
+
+        if tag == "p" and (
+            "mobile-facets__count" in classes or (element_id == "ProductCount" and scope != "excluded")
         ):
-            self._card_grid_depth += 1
-        if tag == "div":
-            if self._grid_container_depth or element_id == "ProductGridContainer":
-                self._grid_container_depth += 1
-            if self._card_grid_depth and (
-                self._product_card_depth or (self._grid_container_depth == 2 and "product-card" in classes)
-            ):
-                self._product_card_depth += 1
-            if self._pagination_depth:
-                self._pagination_depth += 1
-            elif "pagination_collection" in classes:
-                self._pagination_depth = 1
-                self._current_pagination = False
-            elif self._grid_container_depth == 2 and not self._card_grid_depth and "pagination" in classes:
-                self._pagination_depth = 1
-                self._current_pagination = True
-        if tag == "p" and (element_id == "ProductCount" or "mobile-facets__count" in classes):
             self._count_text = []
         href = (attributes.get("href") or "").strip()
         explicit_next = tag in {"link", "a"} and "next" in (attributes.get("rel") or "").casefold().split()
         numbered_page = False
-        if tag == "a" and self._pagination_depth:
-            if self._current_pagination:
+        if tag == "a":
+            if scope == "pager":
                 explicit_next = explicit_next or "next" in classes
                 numbered_page = "page" in classes
-            else:
-                numbered_page = {"item", "link"}.issubset(classes)
+            if self._legacy_pagination_depth:
+                numbered_page = numbered_page or {"item", "link"}.issubset(classes)
         if explicit_next or numbered_page:
             self.page_links.append((href, explicit_next))
-        card_link = self._card_grid_depth == 1 and self._product_card_depth and (
-            "media" in classes or "product-card__title" in classes
-        )
+        card_link = scope == "card" and ("media" in classes or "product-card__title" in classes)
         if tag == "a" and href and (self._legacy_grid_depth or card_link):
             self.product_links.append(href)
+
+    def _current_scope(self, tag: str, attributes: dict[str, str | None], classes: list[str]) -> str | None:
+        parent_scope = self._elements[-1][1] if self._elements else None
+        if parent_scope == "excluded" or tag in _EXCLUDED_TAGS or "inert" in attributes:
+            return "excluded"
+        if tag == "div" and attributes.get("id") == "ProductGridContainer":
+            return "container"
+        # Match the grid, pager, and card roots as direct children of their expected parents.
+        if parent_scope == "container" and tag == "motion-list" and "card-grid" in classes:
+            return "grid"
+        if parent_scope == "container" and tag == "div" and "pagination" in classes:
+            return "pager"
+        if parent_scope == "grid" and tag == "div" and "product-card" in classes:
+            return "card"
+        if parent_scope == "card" and (tag == "motion-list" or "product-card" in classes):
+            return "excluded"
+        if parent_scope in {"card", "pager"}:
+            return parent_scope
+        return None
 
     def handle_endtag(self, tag: str) -> None:
         if tag == "ul" and self._legacy_grid_depth:
             self._legacy_grid_depth -= 1
-        if tag == "motion-list" and self._card_grid_depth:
-            self._card_grid_depth -= 1
-        if tag == "div":
-            if self._grid_container_depth:
-                self._grid_container_depth -= 1
-            if self._product_card_depth:
-                self._product_card_depth -= 1
-            if self._pagination_depth:
-                self._pagination_depth -= 1
+        if tag == "div" and self._legacy_pagination_depth:
+            self._legacy_pagination_depth -= 1
+        for index in range(len(self._elements) - 1, -1, -1):
+            if self._elements[index][0] == tag:
+                if any(scope == "grid" for _, scope in self._elements[index + 1:]):
+                    self._unclosed_current_grid = True
+                del self._elements[index:]
+                break
         if tag == "p" and self._count_text is not None:
             count = PRODUCT_COUNT.fullmatch("".join(self._count_text))
             if count is not None:
@@ -152,7 +161,7 @@ def discover_yellow_rabbit_product_urls(
                 product_url for href in parser.product_links
                 if (product_url := _product_url(href, fetched.url)) is not None
             )
-            if not page_products or parser.grid_is_open:
+            if not page_products or parser.has_unclosed_grid:
                 raise RuntimeError(f"Yellow Rabbit listing missing a usable product grid: {fetched.url}")
             advertised_product_count = max(advertised_product_count, parser.advertised_product_count)
             source_products.update(page_products)

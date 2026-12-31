@@ -137,10 +137,52 @@ class YellowRabbitDiscoveryTests(unittest.TestCase):
 
         fetcher.assert_called_once_with(COLLECTION)
 
+    def test_ignores_nested_non_catalog_markup_inside_the_current_container(self):
+        other_card = _card("/products/recommendation")
+        next_link = _next_link("/pages/recommendations?page=2")
+        title_link = '<a class="product-card__title" href="/products/preview">Preview</a>'
+        decoys = (
+            ("container", f'<quick-view><motion-list class="card-grid">{other_card}</motion-list></quick-view>'),
+            ("container", f'<nav><div class="pagination">{next_link}</div></nav>'),
+            ("grid", f'<section>{other_card}</section>'),
+            ("card", f'<template>{title_link}</template>'),
+            ("card", f'<quick-view><overlay-element>{title_link}</overlay-element></quick-view>'),
+            ("card", f'<div inert>{title_link}</div>'),
+        )
+        for placement, decoy in decoys:
+            with self.subTest(placement=placement, decoy=decoy):
+                pages = {
+                    COLLECTION: f'''
+                        <p id="ProductCount" role="status">1 producto</p>
+                        <div id="ProductGridContainer">
+                            {decoy if placement == "container" else ""}
+                            <motion-list class="card-grid">
+                                {decoy if placement == "grid" else ""}
+                                <div class="card product-card">
+                                    {decoy if placement == "card" else ""}
+                                    <a class="product-card__title" href="/products/first">Game</a>
+                                </div>
+                            </motion-list>
+                        </div>
+                    ''',
+                    BOARD_GAME: _listing(_card("/products/second"), count=1),
+                }
+                fetcher = Mock(side_effect=lambda url: FetchResult(url, pages[url]))
+
+                products = discover_yellow_rabbit_product_urls(fetcher=fetcher, store_id=86)
+
+                self.assertEqual(fetcher.call_args_list, [call(COLLECTION), call(BOARD_GAME)])
+                self.assertEqual(products, [
+                    (ORIGIN + "/products/first", COLLECTION),
+                    (ORIGIN + "/products/second", BOARD_GAME),
+                ])
+
     def test_rejects_missing_and_unclosed_catalog_grids(self):
+        unclosed_grid = '<div id="ProductGridContainer"><motion-list class="card-grid">' + _card("/products/first")
         for page in (
             _listing(count=1),
-            '<div id="ProductGridContainer"><motion-list class="card-grid">' + _card("/products/first"),
+            unclosed_grid,
+            unclosed_grid + '</div>',
         ):
             with self.subTest(page=page):
                 fetcher = Mock(return_value=FetchResult(COLLECTION, page))
