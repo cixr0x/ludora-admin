@@ -302,11 +302,23 @@ local Linux process-tree smoke check after `npm run build`, run
 `node --test tests/discoveryProcessTree.smoke.mjs` from `ludora-admin-service/`;
 it creates disposable Python processes without contacting a site or database.
 
-With `LUDORA_DAILY_ITEM_DISCOVERY_ENABLED=true`, admin-service automatically
-launches an all-store item-discovery run at 05:00
-`America/Mexico_City`. It does not catch up after a missed 05:00 start, and a
-conflict or launch failure has no same-day automatic retry. An operator may
-still start a manual retry.
+With `LUDORA_DAILY_ITEM_DISCOVERY_ENABLED=true`, Admin schedules two
+non-overlapping groups in `America/Mexico_City` time. Each launch reads the
+stores with `discovery_active=true` from the background database. An empty
+group produces no job. Manual discovery remains available.
+
+- At 05:00, run discovery for stores other than `ml_affiliate`. As before, a
+  missed start or conflict waits for the following day.
+- At 01:00, 09:00 and 17:00, run unified discovery and offer refresh for
+  `ml_affiliate`. A busy discovery coordinator (HTTP 409) triggers another
+  launch attempt every five minutes for up to two hours. Each retry reloads
+  the enabled store IDs. The next scheduled time stays fixed.
+
+Starting the service schedules the next occurrence without replaying past
+slots. Check `[ml-affiliate-sync]` in the service journal for launch times
+and `ml_affiliate.sync.completed` in discovery traces for refresh counts.
+Store 112 uses `update_active=false` to keep these scans out of the
+continuous item worker. This flag does not disable the discovery refresh.
 
 Scheduled and manual all-store runs select stores with automatic discovery enabled.
 Operators can target an individual store by ID regardless of that setting. A second product-discovery job

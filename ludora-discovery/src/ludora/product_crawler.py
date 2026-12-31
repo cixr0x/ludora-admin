@@ -120,6 +120,12 @@ class ItemCandidateRepository(Protocol):
     def discovery_url_exists(self, store_id: int | None, source_url: str, *, completed_only: bool = False) -> bool:
         ...
 
+    def list_affiliate_sync_candidates(self, store_id: int) -> list[DiscoveryItemCandidateRecord]:
+        ...
+
+    def refresh_affiliate_listings(self, records: list[DiscoveryItemCandidateRecord]) -> int:
+        ...
+
     def upsert_item_candidate(self, record: DiscoveryItemCandidateRecord) -> object | None:
         ...
 
@@ -460,12 +466,30 @@ def crawl_store_product_details(
     if normalized_platform == ml_affiliate.PLATFORM:
         if limit is not None and limit <= 0:
             return []
-        cards = ml_affiliate.load_list(
+        inventory = ml_affiliate.load_inventory(
             store_url, store_id, trace_logger=trace, before_request=before_product_request,
             cancellation_token=cancellation_token,
         )
+        raise_if_cancelled(cancellation_token)
+        existing = repository.list_affiliate_sync_candidates(store_id) if store_id is not None else []
+        if not inventory.records and not existing:
+            raise ml_affiliate.ListLoadError("Mercado Libre list contained no readable priced product cards")
+        known = {row.store_sku for row in existing}
+        updates = []
+        for row in existing:
+            raise_if_cancelled(cancellation_token)
+            if row.store_active:
+                refreshed = inventory.refresh(row)
+                if refreshed is not None:
+                    updates.append(refreshed)
+        raise_if_cancelled(cancellation_token)
+        applied = repository.refresh_affiliate_listings(updates) if updates else 0
+        new_cards = [card for sku, card in inventory.records.items() if sku not in known]
+        trace.log("ml_affiliate.sync.completed", store_id=store_id, refreshed=applied,
+                  skipped=len(existing) - applied, new_candidates=len(new_cards),
+                  complete_listing_ids=all(s.complete for s in inventory.lists.values()))
         return crawl_listing_candidates(
-            list(cards.values())[:limit], repository, source_listing_url="",
+            new_cards[:limit], repository, source_listing_url="",
             item_classifier=item_classifier, item_processor=item_processor, platform=normalized_platform,
             trace_logger=trace, cancellation_token=cancellation_token,
         )

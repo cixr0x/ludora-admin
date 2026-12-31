@@ -133,6 +133,69 @@ def confirmed_store_item_row(*, store_item_id: int = 501, store_id: int = 12) ->
 
 
 class DatabaseRepositoryTests(unittest.TestCase):
+    def test_affiliate_sync_uses_processed_seller_identity_even_with_continuous_updates_disabled(self):
+        row = list(confirmed_store_item_row())
+        row[26], row[39], row[42] = "MLM123", "then", "https://articulo.mercadolibre.com.mx/MLM-123"
+        connection = FakeConnection(fetchall_rows=[[row]])
+        [candidate] = DiscoveryRepository(connection).list_affiliate_sync_candidates(12)
+        self.assertEqual((candidate.store_sku, candidate.store_item_id), ("MLM123", 501))
+        [(sql, params)] = connection.cursor_instance.executions
+        self.assertEqual(params, (12,))
+        self.assertIn("store_id = %s", sql)
+        self.assertIn("ml_affiliate", sql)
+        self.assertIn("processed_at is not null", sql)
+        self.assertIn("coalesce(store_items.processing_error, '') = ''", sql)
+        self.assertNotIn("update_active", sql)
+        self.assertNotIn("listing_status =", sql)
+        self.assertNotIn("is_boardgame_confirmed =", sql)
+
+    def test_affiliate_sync_batches_commercial_fields_and_records_only_locked_price_changes(self):
+        connection = FakeConnection()
+        cursor = connection.cursor_instance
+        cursor.executemany = Mock()
+        cursor.rowcount = 1
+        seen = replace(confirmed_store_item_record(), price="500.00", price_source="ml_affiliate",
+                       availability="available", availability_source="ml_affiliate",
+                       source_listing_url="https://meli.la/list", store_sku="MLM123")
+        missing = replace(seen, store_item_id=502, store_sku="MLM456", availability="unavailable")
+        self.assertEqual(DiscoveryRepository(connection).refresh_affiliate_listings([seen, missing]), 2)
+        self.assertEqual(connection.commits, 1)
+        available_call, absent_call = cursor.executemany.call_args_list
+        for query in (available_call, absent_call):
+            sql, [params] = query.args
+            self.assertIn("store_id = %s and store_sku = %s and store_active", sql)
+            self.assertIn("(update_lease_token is null or update_lease_expires_at <= clock_timestamp())", sql)
+            self.assertIn("update_lease_token = null, update_lease_expires_at = null", sql)
+            self.assertIn("for no key update", sql)
+            self.assertIn("insert into store_item_price_history", sql)
+            self.assertIn("price is not null and price is distinct from previous_price", sql)
+            self.assertIn("refreshed_date = now()", sql)
+            self.assertNotIn("update_active", sql)
+            for field in ("affiliate_link", "title", "image_url", "matched_bgg_id", "item_id", "is_boardgame",
+                          "listing_status", "store_active", "store_sku", "language"):
+                self.assertNotIn(f"{field} = %s", sql.split("update store_items si")[1])
+        sql, [params] = available_call.args
+        self.assertEqual(params[:3], (501, 12, "MLM123"))
+        self.assertIn("last_seen_at = now()", sql)
+        self.assertIn("source_listing_url = %s", sql)
+        self.assertIn(seen.source_listing_url, params)
+        self.assertIn(seen.source_url, params)
+        self.assertIn("price = %s", sql)
+        sql, [params] = absent_call.args
+        self.assertEqual(params, (502, 12, "MLM456", "unavailable", "ml_affiliate"))
+        self.assertNotIn("last_seen_at", sql)
+        self.assertNotIn("source_url = %s", sql)
+        self.assertNotIn("price = %s", sql)
+
+    def test_affiliate_sync_rolls_back_both_groups_on_persistence_failure(self):
+        connection = FakeConnection()
+        connection.cursor_instance.executemany = Mock(side_effect=[None, RuntimeError("failed")])
+        connection.cursor_instance.rowcount = 1
+        seen = replace(confirmed_store_item_record(), availability="available")
+        with self.assertRaisesRegex(RuntimeError, "failed"):
+            DiscoveryRepository(connection).refresh_affiliate_listings([seen, replace(seen, availability="unavailable")])
+        self.assertEqual((connection.commits, connection.rollbacks), (0, 1))
+
     def test_affiliate_retry_uses_locked_listing_identity_after_tracking_parameters_change(self):
         record = replace(
             confirmed_store_item_record(), source_url="https://articulo.mercadolibre.com.mx/MLM-123-test#source=lists",

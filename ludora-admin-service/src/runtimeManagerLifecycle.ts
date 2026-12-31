@@ -1,3 +1,4 @@
+import type { Database } from './db.js';
 import {
   createDailyItemDiscoveryScheduleManager,
   type DailyItemDiscoveryScheduleManager
@@ -14,13 +15,14 @@ export type RuntimeManagerLifecycle = RuntimeManager;
 export function createRuntimeManagerLifecycle(options: {
   continuousItemUpdateWorkerManager?: RuntimeManager;
   createDailyItemDiscoveryScheduleManager?: typeof createDailyItemDiscoveryScheduleManager;
-  dailyItemDiscoveryEnabled: boolean;
+  discoveryScheduleDatabase?: Database;
   operationsClient?: Pick<DiscoveryOperationsClient, 'startItemDiscoveryRun'>;
   storeItemUpdateScheduleManager?: RuntimeManager;
 }): RuntimeManagerLifecycle {
   const dailyItemDiscoveryScheduleManager: DailyItemDiscoveryScheduleManager | undefined =
-    options.dailyItemDiscoveryEnabled && options.operationsClient
+    options.discoveryScheduleDatabase && options.operationsClient
       ? (options.createDailyItemDiscoveryScheduleManager ?? createDailyItemDiscoveryScheduleManager)({
+          database: options.discoveryScheduleDatabase,
           operationsClient: options.operationsClient
         })
       : undefined;

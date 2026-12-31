@@ -250,6 +250,8 @@ class AffiliateTests(unittest.TestCase):
         self.detail = self.enter_patch("ludora.product_crawler._fetch_detail_candidate")
         self.detail.side_effect = AssertionError("must not fetch individual product pages")
         self.repository = Mock()
+        self.repository.list_affiliate_sync_candidates.return_value = []
+        self.repository.refresh_affiliate_listings.side_effect = len
         self.repository.discovery_url_exists.return_value = False
         self.repository.prepare_discovery_pair.return_value = ItemCandidateUpsertResult(
             1, "PENDING", None, True, created=True, activate_if_ready=True,
@@ -296,6 +298,83 @@ class AffiliateTests(unittest.TestCase):
                 self.fetch.return_value = snapshot(card(suffix=f"<span>{label}</span>"), total=1)
                 [record] = collect_store_inventory(SHARE, 7, self.repository, platform=ml.PLATFORM)
                 self.assertEqual((record.availability, record.availability_source), ("available", ml.PLATFORM))
+
+    def test_sync_reuses_one_full_scan_for_existing_and_new_listings(self):
+        existing = replace(offer(), source_listing_url=SHARE, title="Corrected", original_title="Original",
+                           image_url="manual.jpg", matched_bgg_id=35, match_source="manual", processed_at="then",
+                           availability="unavailable", availability_source=ml.PLATFORM)
+        self.repository.list_affiliate_sync_candidates.return_value = [existing]
+        self.fetch.side_effect = [
+            snapshot(card(SHUFFLER), 1),
+            snapshot(card(whole="399"), 1, SECOND_LIST),
+        ]
+        classifier, processor = Mock(), Mock()
+        [new] = collect_store_inventory(
+            MULTI, 7, self.repository, platform=ml.PLATFORM, item_classifier=classifier,
+            item_processor=processor, trace_logger=self.trace,
+        )
+        self.factory.assert_called_once()
+        self.assertEqual([c.args[0] for c in self.fetch.call_args_list], [SHARE, SECOND_LIST])
+        self.repository.list_affiliate_sync_candidates.assert_called_once_with(7)
+        [refreshed] = self.repository.refresh_affiliate_listings.call_args.args[0]
+        self.assertEqual(refreshed, replace(
+            existing, source_listing_url=SECOND_LIST, source_url=MATCH, price="399.42", raw_price="$ 399.42",
+            availability="available",
+        ))
+        self.assertEqual(new.source_url, SHUFFLER)
+        classifier.assert_called_once_with(new)
+        self.repository.prepare_discovery_pair.assert_called_once_with(new)
+        processor.process_candidate.assert_called_once_with(1, new)
+        self.repository.list_confirmed_boardgame_item_candidates.assert_not_called()
+        self.detail.assert_not_called()
+
+    def test_sync_updates_processed_pending_and_rejected_skips_disabled_and_does_not_reclassify(self):
+        pending = replace(offer(), processed_at="then", listing_status="PENDING", item_id=None)
+        rejected = replace(offer("MLM5961027308"), processed_at="then", listing_status="REJECTED", store_item_id=72)
+        disabled = replace(offer("MLM555"), processed_at="then", store_active=False, store_item_id=73)
+        self.fetch.return_value = snapshot(card() + card(SHUFFLER) + card(MATCH.replace("4206181256", "555")), 3)
+        self.repository.list_affiliate_sync_candidates.return_value = [pending, rejected, disabled]
+        classifier, processor = Mock(), Mock()
+        self.assertEqual(collect_store_inventory(
+            SHARE, 7, self.repository, platform=ml.PLATFORM, item_classifier=classifier, item_processor=processor,
+        ), [])
+        updates = self.repository.refresh_affiliate_listings.call_args.args[0]
+        self.assertEqual([(row.store_item_id, row.listing_status) for row in updates], [(71, "PENDING"), (72, "REJECTED")])
+        classifier.assert_not_called()
+        processor.process_candidate.assert_not_called()
+        self.repository.prepare_discovery_pair.assert_not_called()
+        self.repository.complete_discovery_pair.assert_not_called()
+
+    def test_sync_refreshes_known_prices_but_only_verifies_absence_after_all_lists_are_complete(self):
+        here = replace(offer(), source_listing_url=SECOND_LIST)
+        unpriced = replace(offer("MLM5961027308"), store_item_id=72)
+        gone = replace(offer("MLM999"), store_item_id=73, source_listing_url=SECOND_LIST)
+        self.repository.list_affiliate_sync_candidates.return_value = [here, unpriced, gone]
+        for expected_total in (2, 1):
+            self.fetch.side_effect = [
+                snapshot(card(SHUFFLER, whole="0", cents="00"), 1),
+                snapshot(card(), expected_total, SECOND_LIST),
+            ]
+            self.assertEqual(collect_store_inventory(MULTI, 7, self.repository, platform=ml.PLATFORM), [])
+            updates = self.repository.refresh_affiliate_listings.call_args.args[0]
+            self.assertEqual(updates[0].price, "273.42")
+            if expected_total == 2:
+                self.assertEqual(len(updates), 1)
+            else:
+                self.assertEqual(updates[1:], [replace(gone, availability="unavailable", availability_source=ml.PLATFORM)])
+
+    def test_sync_handles_verified_empty_list_and_late_fetch_failures(self):
+        existing = offer()
+        self.repository.list_affiliate_sync_candidates.return_value = [existing]
+        self.fetch.side_effect = [snapshot(card(SHUFFLER), 1), FetchResult(SECOND_LIST, "", 403), empty_snapshot()]
+        with self.assertRaises(ml.ListRequestError):
+            collect_store_inventory(MULTI, 7, self.repository, platform=ml.PLATFORM)
+        self.repository.refresh_affiliate_listings.assert_not_called()
+        self.repository.prepare_discovery_pair.assert_not_called()
+        self.assertEqual(collect_store_inventory(SHARE, 7, self.repository, platform=ml.PLATFORM), [])
+        self.repository.refresh_affiliate_listings.assert_called_once_with([
+            replace(existing, availability="unavailable", availability_source=ml.PLATFORM),
+        ])
 
     def test_tracking_churn_does_not_create_extra_candidates_and_distinct_sellers_remain_distinct(self):
         self.fetch.return_value = snapshot(card() + card(MATCH.replace("example", "later"))

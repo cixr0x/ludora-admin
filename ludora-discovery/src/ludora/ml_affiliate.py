@@ -372,11 +372,30 @@ class _SnapshotCache:
     scanned_together: bool = False
 
 
-def load_list(
+@dataclass
+class AffiliateInventory:
+    records: dict[str, DiscoveryItemCandidateRecord]
+    lists: dict[str, _ListSnapshot]
+
+    def refresh(self, existing: DiscoveryItemCandidateRecord) -> DiscoveryItemCandidateRecord | None:
+        """Apply only commercial fields, leaving titles, classification and matches intact."""
+        card = self.records.get(existing.store_sku)
+        if card is not None:
+            return replace(
+                existing, source_url=card.source_url, source_listing_url=card.source_listing_url,
+                price=card.price, raw_price=card.raw_price, price_source=card.price_source, currency=card.currency,
+                availability=card.availability, availability_source=card.availability_source,
+            )
+        if _confirms_absence(existing, self.lists):
+            return replace(existing, availability="unavailable", availability_source=PLATFORM)
+        return None
+
+
+def load_inventory(
     store_url: str, store_id: int | None, *, trace_logger: TraceLogger | None = None,
     before_request: Callable[[str], None] | None = None,
     cancellation_token: CancellationToken | None = None,
-) -> dict[str, DiscoveryItemCandidateRecord]:
+) -> AffiliateInventory:
     raise_if_cancelled(cancellation_token)
     snapshots = _load_lists(list_urls(store_url), store_id, trace_logger=trace_logger,
                             before_request=before_request, cancellation_token=cancellation_token)
@@ -384,7 +403,19 @@ def load_list(
     for snapshot in snapshots.values():
         for sku, card in snapshot.records.items():
             records.setdefault(sku, card)
-    return records
+    return AffiliateInventory(records, snapshots)
+
+
+def load_list(
+    store_url: str, store_id: int | None, *, trace_logger: TraceLogger | None = None,
+    before_request: Callable[[str], None] | None = None,
+    cancellation_token: CancellationToken | None = None,
+) -> dict[str, DiscoveryItemCandidateRecord]:
+    inventory = load_inventory(store_url, store_id, trace_logger=trace_logger,
+                               before_request=before_request, cancellation_token=cancellation_token)
+    if not inventory.records:
+        raise ListLoadError("Mercado Libre list contained no readable priced product cards")
+    return inventory.records
 
 
 def _load_lists(
@@ -439,8 +470,6 @@ def _load_lists(
                         snapshots[url] = read(url)
                         if through_sku in snapshots[url].records:
                             break
-            if cache is None and not any(s.records for s in snapshots.values()):
-                raise ListLoadError("Mercado Libre list contained no readable priced product cards")
             return snapshots
     except OperationCancelled:
         raise

@@ -27,7 +27,7 @@ describe('createRuntimeManagerLifecycle', () => {
     const lifecycle = createRuntimeManagerLifecycle({
       continuousItemUpdateWorkerManager: first,
       createDailyItemDiscoveryScheduleManager: dailyFactory,
-      dailyItemDiscoveryEnabled: true,
+      discoveryScheduleDatabase: { query: vi.fn() },
       operationsClient,
       storeItemUpdateScheduleManager: second
     });
@@ -52,12 +52,12 @@ describe('createRuntimeManagerLifecycle', () => {
 
     const disabledLifecycle = createRuntimeManagerLifecycle({
       createDailyItemDiscoveryScheduleManager: dailyFactory,
-      dailyItemDiscoveryEnabled: false,
+      discoveryScheduleDatabase: undefined,
       operationsClient: createOperationsClient()
     });
     const clientlessLifecycle = createRuntimeManagerLifecycle({
       createDailyItemDiscoveryScheduleManager: dailyFactory,
-      dailyItemDiscoveryEnabled: true
+      discoveryScheduleDatabase: { query: vi.fn() }
     });
 
     disabledLifecycle.start();
@@ -74,7 +74,7 @@ describe('createRuntimeManagerLifecycle', () => {
 
     const lifecycle = createRuntimeManagerLifecycle({
       createDailyItemDiscoveryScheduleManager: () => daily,
-      dailyItemDiscoveryEnabled: true,
+      discoveryScheduleDatabase: { query: vi.fn() },
       operationsClient: createOperationsClient()
     });
 
@@ -101,7 +101,7 @@ describe('createRuntimeManagerLifecycle', () => {
     vi.mocked(operationsClient.startItemDiscoveryRun).mockResolvedValue(discoveryRun('run-1'));
     const lifecycle = createRuntimeManagerLifecycle({
       continuousItemUpdateWorkerManager: continuous,
-      dailyItemDiscoveryEnabled: true,
+      discoveryScheduleDatabase: { query: vi.fn() },
       operationsClient,
       storeItemUpdateScheduleManager: updateSchedule
     });
@@ -128,7 +128,7 @@ describe('createRuntimeManagerLifecycle', () => {
     const lifecycle = createRuntimeManagerLifecycle({
       continuousItemUpdateWorkerManager: first,
       createDailyItemDiscoveryScheduleManager: () => daily,
-      dailyItemDiscoveryEnabled: true,
+      discoveryScheduleDatabase: { query: vi.fn() },
       operationsClient: createOperationsClient(),
       storeItemUpdateScheduleManager: second
     });

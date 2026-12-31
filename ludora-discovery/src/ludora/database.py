@@ -131,6 +131,11 @@ STORE_ITEM_UPDATE_RATE_LIMITED_PLATFORMS = {"shopify", "woocommerce", ML_AFFILIA
 STORE_ITEM_UPDATE_COORDINATOR_KEY = "ludora:store-item-update-coordinator"
 PER_STORE_CURSOR_ADVANCE_LIMIT = 8
 ML_AFFILIATE_STORE_SQL = f"lower(trim(stores.platform)) = '{ML_AFFILIATE}'"
+_AFFILIATE_SYNC_ELIGIBLE = f"""
+    store_items.identity_sku is null and store_items.store_sku ~ '^MLM[0-9]+$'
+    and store_items.processed_at is not null and coalesce(store_items.processing_error, '') = ''
+    and exists (select 1 from stores where stores.id = store_items.store_id and {ML_AFFILIATE_STORE_SQL})
+"""
 
 # Match the Admin schedule. One stable representative per URL, preferring
 # recoverable stock over unavailable rows. A leased sibling always wins.
@@ -2440,6 +2445,51 @@ class DiscoveryRepository:
         self.connection.commit()
         return result
 
+    def list_affiliate_sync_candidates(self, store_id: int) -> list[DiscoveryItemCandidateRecord]:
+        # Include completed pending, rejected and disabled records so none are rediscovered.
+        # Failed or interrupted discoveries must still use the normal retry path.
+        with self.connection.cursor() as cursor:
+            cursor.execute(
+                f"""
+                select {_item_candidate_select_columns()}
+                from store_items
+                where store_id = %s and {_AFFILIATE_SYNC_ELIGIBLE}
+                order by id
+                """,
+                (store_id,),
+            )
+            return [_item_candidate_from_row(row) for row in cursor.fetchall()]
+
+    def refresh_affiliate_listings(self, records: list[DiscoveryItemCandidateRecord]) -> int:
+        """Persist one successful list scan using the updater's locked price history comparison."""
+        applied = 0
+        try:
+            with self.connection.cursor() as cursor:
+                for seen in (True, False):
+                    fields = ("availability", "availability_source")
+                    if seen:
+                        fields += ("raw_price", "price", "price_source", "currency", "source_url", "source_listing_url")
+                    params = []
+                    for record in records:
+                        if (record.availability != "unavailable") != seen:
+                            continue
+                        data = record.to_db_dict()
+                        params.append((record.store_item_id, record.store_id, record.store_sku,
+                                       *(data[name] for name in fields)))
+                    if params:
+                        cursor.executemany(
+                            _update_item_candidate_price_availability_sql(
+                                fields, claimed=False, seen=seen, affiliate_sync=True,
+                            ),
+                            params,
+                        )
+                        applied += cursor.rowcount
+            self.connection.commit()
+        except Exception:
+            self.connection.rollback()
+            raise
+        return applied
+
     def list_confirmed_boardgame_item_candidates(
         self,
         limit: int | None = None,
@@ -2820,11 +2870,22 @@ def _update_item_candidate_sql(*, refresh_from_source: bool = False) -> str:
     """
 
 
-def _update_item_candidate_price_availability_sql(fields: tuple[str, ...], *, claimed: bool, seen: bool) -> str:
+def _update_item_candidate_price_availability_sql(
+    fields: tuple[str, ...], *, claimed: bool, seen: bool, affiliate_sync: bool = False,
+) -> str:
     assignments = ",\n            ".join(f"{field_name} = %s" for field_name in fields)
     if seen:
         assignments += ",\n            last_seen_at = now()"
     lease_filter = " and update_lease_token = %s::uuid and update_lease_expires_at > clock_timestamp()" if claimed else ""
+    if affiliate_sync:
+        # Recheck store ownership, processing state, active flag and lease when locking the actual row.
+        lease_filter = f"""
+            and store_id = %s and store_sku = %s and store_active
+            and (update_lease_token is null or update_lease_expires_at <= clock_timestamp())
+            and {_AFFILIATE_SYNC_ELIGIBLE}
+        """
+        # An expired claim might never be recovered by a disabled continuous updater.
+        assignments += ",\n            update_lease_token = null, update_lease_expires_at = null"
     lease_assignments = (
         """,
             last_update_attempt_at = clock_timestamp(),

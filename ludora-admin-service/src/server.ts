@@ -141,13 +141,13 @@ const continuousItemUpdateWorkerManager =
       })
     : undefined;
 const verifiedSitemapStoreIds = readVerifiedSitemapStoreIds(config.discoveryRunner.envFile);
-const storeItemUpdateScheduleDatabase = config.continuousItemUpdateWorker.enabled
+const scheduleDatabase = config.continuousItemUpdateWorker.enabled || config.dailyItemDiscoverySchedule.enabled
   ? createDatabase(config.backgroundDatabaseUrl ?? config.databaseUrl, 'maintenance')
   : undefined;
-const storeItemUpdateScheduleManager = storeItemUpdateScheduleDatabase
+const storeItemUpdateScheduleManager = config.continuousItemUpdateWorker.enabled && scheduleDatabase
   ? createStoreItemUpdateScheduleManager({
       perStoreSchedule,
-      scheduleService: createStoreItemUpdateScheduleService(storeItemUpdateScheduleDatabase, {
+      scheduleService: createStoreItemUpdateScheduleService(scheduleDatabase, {
         perStoreSchedule,
         verifiedSitemapStoreIds
       })
@@ -155,7 +155,7 @@ const storeItemUpdateScheduleManager = storeItemUpdateScheduleDatabase
   : undefined;
 const runtimeManagerLifecycle = createRuntimeManagerLifecycle({
   continuousItemUpdateWorkerManager,
-  dailyItemDiscoveryEnabled: config.dailyItemDiscoverySchedule.enabled,
+  discoveryScheduleDatabase: config.dailyItemDiscoverySchedule.enabled ? scheduleDatabase : undefined,
   operationsClient,
   storeItemUpdateScheduleManager
 });
@@ -265,7 +265,7 @@ async function shutdown(): Promise<void> {
     await runtimeManagerLifecycle.shutdown();
     await shutdownOperationsClient();
     await closeServer;
-    await storeItemUpdateScheduleDatabase?.close?.();
+    await scheduleDatabase?.close?.();
     process.exit(0);
   } catch (error) {
     console.error(error);

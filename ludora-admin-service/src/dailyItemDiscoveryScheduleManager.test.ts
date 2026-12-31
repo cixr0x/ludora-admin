@@ -17,6 +17,12 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+const dailyStores = {
+  async query(_sql: string, params?: unknown[]) {
+    return { rows: params?.[0] ? [] : [{ id: '31' }, { id: '52' }] };
+  }
+};
+
 describe('nextMexicoCityDiscoveryAt', () => {
   it.each([
     ['2026-08-05T10:59:59.000Z', '2026-08-05T11:00:00.000Z'],
@@ -28,14 +34,14 @@ describe('nextMexicoCityDiscoveryAt', () => {
 });
 
 describe('daily item discovery schedule manager', () => {
-  it('launches all-store discovery at 05:00 and only once per local day', async () => {
+  it('launches non-affiliate discovery at 05:00 and only once per local day', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-08-05T10:59:59.000Z'));
     const startItemDiscoveryRun = vi
       .fn<DiscoveryOperationsClient['startItemDiscoveryRun']>()
       .mockResolvedValue(discoveryRun('run-1'));
     const info = vi.spyOn(console, 'info').mockImplementation(() => undefined);
-    const manager = createDailyItemDiscoveryScheduleManager({ operationsClient: { startItemDiscoveryRun } });
+    const manager = createDailyItemDiscoveryScheduleManager({ database: dailyStores, operationsClient: { startItemDiscoveryRun } });
 
     manager.start();
     expect(startItemDiscoveryRun).not.toHaveBeenCalled();
@@ -43,7 +49,7 @@ describe('daily item discovery schedule manager', () => {
     await vi.advanceTimersByTimeAsync(1_000);
 
     expect(startItemDiscoveryRun).toHaveBeenCalledTimes(1);
-    expect(startItemDiscoveryRun).toHaveBeenCalledWith({ all_stores: true });
+    expect(startItemDiscoveryRun).toHaveBeenCalledWith({ store_ids: [31, 52] });
     expect(info).toHaveBeenCalledWith('[item-discovery-schedule] automatic run started', 'run-1');
 
     await vi.advanceTimersByTimeAsync(86_399_999);
@@ -61,7 +67,7 @@ describe('daily item discovery schedule manager', () => {
       .fn<DiscoveryOperationsClient['startItemDiscoveryRun']>()
       .mockResolvedValue(discoveryRun('run-1'));
     vi.spyOn(console, 'info').mockImplementation(() => undefined);
-    const manager = createDailyItemDiscoveryScheduleManager({ operationsClient: { startItemDiscoveryRun } });
+    const manager = createDailyItemDiscoveryScheduleManager({ database: dailyStores, operationsClient: { startItemDiscoveryRun } });
 
     manager.start();
     await vi.advanceTimersByTimeAsync(0);
@@ -80,7 +86,7 @@ describe('daily item discovery schedule manager', () => {
       .mockResolvedValue(discoveryRun('run-2'));
     const warning = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     vi.spyOn(console, 'info').mockImplementation(() => undefined);
-    const manager = createDailyItemDiscoveryScheduleManager({ operationsClient: { startItemDiscoveryRun } });
+    const manager = createDailyItemDiscoveryScheduleManager({ database: dailyStores, operationsClient: { startItemDiscoveryRun } });
 
     manager.start();
     await vi.advanceTimersByTimeAsync(1_000);
@@ -110,7 +116,7 @@ describe('daily item discovery schedule manager', () => {
     });
     const info = vi.spyOn(console, 'info').mockImplementation(() => undefined);
     const warning = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-    const manager = createDailyItemDiscoveryScheduleManager({ operationsClient: localClient });
+    const manager = createDailyItemDiscoveryScheduleManager({ database: dailyStores, operationsClient: localClient });
 
     manager.start();
     await vi.advanceTimersByTimeAsync(1_000);
@@ -149,7 +155,7 @@ describe('daily item discovery schedule manager', () => {
       .mockResolvedValue(discoveryRun('run-2'));
     const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
     vi.spyOn(console, 'info').mockImplementation(() => undefined);
-    const manager = createDailyItemDiscoveryScheduleManager({ operationsClient: { startItemDiscoveryRun } });
+    const manager = createDailyItemDiscoveryScheduleManager({ database: dailyStores, operationsClient: { startItemDiscoveryRun } });
 
     manager.start();
     await vi.advanceTimersByTimeAsync(1_000);
@@ -174,7 +180,7 @@ describe('daily item discovery schedule manager', () => {
       .fn<DiscoveryOperationsClient['startItemDiscoveryRun']>()
       .mockReturnValue(deferred.promise);
     const info = vi.spyOn(console, 'info').mockImplementation(() => undefined);
-    const manager = createDailyItemDiscoveryScheduleManager({ operationsClient: { startItemDiscoveryRun } });
+    const manager = createDailyItemDiscoveryScheduleManager({ database: dailyStores, operationsClient: { startItemDiscoveryRun } });
 
     manager.start();
     await vi.advanceTimersByTimeAsync(0);
@@ -204,7 +210,7 @@ describe('daily item discovery schedule manager', () => {
       .fn<DiscoveryOperationsClient['startItemDiscoveryRun']>()
       .mockResolvedValue(discoveryRun('run-1'));
     const info = vi.spyOn(console, 'info').mockImplementation(() => undefined);
-    const manager = createDailyItemDiscoveryScheduleManager({ operationsClient: { startItemDiscoveryRun } });
+    const manager = createDailyItemDiscoveryScheduleManager({ database: dailyStores, operationsClient: { startItemDiscoveryRun } });
 
     manager.start();
     manager.disarm();
@@ -229,7 +235,7 @@ describe('daily item discovery schedule manager', () => {
       .mockReturnValueOnce(firstLaunch.promise)
       .mockReturnValueOnce(secondLaunch.promise);
     vi.spyOn(console, 'info').mockImplementation(() => undefined);
-    const manager = createDailyItemDiscoveryScheduleManager({ operationsClient: { startItemDiscoveryRun } });
+    const manager = createDailyItemDiscoveryScheduleManager({ database: dailyStores, operationsClient: { startItemDiscoveryRun } });
 
     manager.start();
     await vi.advanceTimersByTimeAsync(0);
@@ -249,6 +255,92 @@ describe('daily item discovery schedule manager', () => {
     firstLaunch.resolve(discoveryRun('run-1'));
     await shutdown;
     expect(shutdownComplete).toBe(true);
+  });
+});
+
+describe('Mercado Libre discovery schedule', () => {
+  function setup() {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-31T06:59:59.000Z'));
+    vi.spyOn(console, 'info').mockImplementation(() => undefined);
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const query = vi.fn(async (_sql: string, params?: unknown[]) => ({
+      rows: params?.[0] ? [{ id: '112' }, { id: '188' }] : [{ id: '31' }]
+    }));
+    const startItemDiscoveryRun = vi.fn<DiscoveryOperationsClient['startItemDiscoveryRun']>()
+      .mockResolvedValue(discoveryRun('sync'));
+    const manager = createDailyItemDiscoveryScheduleManager({
+      database: { query }, operationsClient: { startItemDiscoveryRun }
+    });
+    manager.start();
+    return { manager, query, startItemDiscoveryRun };
+  }
+
+  it('uses three eight-hour slots across local midnight and leaves ordinary stores at 05:00', async () => {
+    const { manager, query, startItemDiscoveryRun } = setup();
+    manager.start();
+    const affiliate = { store_ids: [112, 188] };
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(startItemDiscoveryRun).toHaveBeenCalledWith(affiliate);
+    expect(query).toHaveBeenCalledWith(expect.stringContaining('discovery_active = true'), [true]);
+    expect(query.mock.calls[0][0]).toContain("lower(trim(coalesce(platform, ''))) = 'ml_affiliate'");
+    expect(query.mock.calls[0][0]).not.toContain('update_active');
+    await vi.advanceTimersByTimeAsync(4 * 3_600_000);
+    expect(startItemDiscoveryRun).toHaveBeenNthCalledWith(2, { store_ids: [31] });
+    await vi.advanceTimersByTimeAsync(4 * 3_600_000);
+    expect(startItemDiscoveryRun).toHaveBeenNthCalledWith(3, affiliate);
+    for (const call of [4, 5]) {
+      await vi.advanceTimersByTimeAsync(8 * 3_600_000 - 1);
+      expect(startItemDiscoveryRun).toHaveBeenCalledTimes(call - 1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(startItemDiscoveryRun).toHaveBeenNthCalledWith(call, affiliate);
+    }
+    await manager.shutdown();
+  });
+
+  it('never passes an empty store list to the all-store fallback and rechecks membership on conflict', async () => {
+    const { manager, query, startItemDiscoveryRun } = setup();
+    startItemDiscoveryRun.mockRejectedValueOnce(new DiscoveryOperationError('busy', 409));
+    await vi.advanceTimersByTimeAsync(1_000);
+    query.mockResolvedValueOnce({ rows: [] });
+    await vi.advanceTimersByTimeAsync(5 * 60_000);
+    expect(query).toHaveBeenCalledTimes(2);
+    expect(startItemDiscoveryRun).toHaveBeenCalledTimes(1);
+    await manager.shutdown();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('retries busy affiliate slots for at most two hours without shifting the next slot', async () => {
+    const { manager, startItemDiscoveryRun } = setup();
+    startItemDiscoveryRun.mockRejectedValue(new DiscoveryOperationError('busy', 409));
+    await vi.advanceTimersByTimeAsync(1_000 + 3 * 3_600_000);
+    expect(startItemDiscoveryRun).toHaveBeenCalledTimes(25);
+    startItemDiscoveryRun.mockResolvedValue(discoveryRun('later'));
+    await vi.advanceTimersByTimeAsync(5 * 3_600_000);
+    expect(startItemDiscoveryRun).toHaveBeenCalledTimes(27);
+    expect(startItemDiscoveryRun).toHaveBeenLastCalledWith({ store_ids: [112, 188] });
+    await manager.shutdown();
+  });
+
+  it('disarms a pending retry and both schedules on shutdown', async () => {
+    const { manager, startItemDiscoveryRun } = setup();
+    startItemDiscoveryRun.mockRejectedValueOnce(new DiscoveryOperationError('busy', 409));
+    await vi.advanceTimersByTimeAsync(1_000);
+    await manager.shutdown();
+    await vi.advanceTimersByTimeAsync(86_400_000);
+    expect(startItemDiscoveryRun).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('does not launch a late store lookup result while draining', async () => {
+    const { manager, query, startItemDiscoveryRun } = setup();
+    const pending = createDeferred<{ rows: { id: string }[] }>();
+    query.mockReturnValueOnce(pending.promise);
+    await vi.advanceTimersByTimeAsync(1_000);
+    const shutdown = manager.shutdown();
+    pending.resolve({ rows: [{ id: '112' }] });
+    await shutdown;
+    expect(startItemDiscoveryRun).not.toHaveBeenCalled();
   });
 });
 

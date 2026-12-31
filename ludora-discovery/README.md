@@ -151,6 +151,21 @@ scan fails without changing saved offers. Check `ml_affiliate.list.failed`
 in the trace for the error and any HTTP status. A browser session alone
 does not guarantee access.
 
+With automatic discovery enabled, Admin schedules Mercado Libre separately
+at 01:00, 09:00 and 17:00 Mexico City time. Enable `discovery_active` and
+disable `update_active` for a store using this schedule. The sync uses
+discovery even when the continuous updater is disabled.
+
+Each discovery run scans the configured lists once and uses the same snapshot
+to refresh active existing offers and discover new cards. The refresh only
+changes commercial data, list and product URLs, and refresh bookkeeping.
+It records price changes in `store_item_price_history` and keeps reviewed
+titles, classifications, listing status, catalog matches, and affiliate links.
+Inactive records remain untouched. A current updater lease protects its offer.
+Check the discovery trace event `ml_affiliate.sync.completed` for the number
+of refreshed, skipped and new candidates. The discovery job counters count
+new and retried candidates separately from refreshed offers.
+
 Discovery sends new cards through the existing classifier and matcher. The
 seller listing ID identifies an offer within a store. For catalog pages this is
 the `wid` value, which can differ from the product ID in the path. Each offer
@@ -166,7 +181,7 @@ Both match current MXN prices by listing ID without opening product pages.
 
 Discovery and both update paths treat every valid priced seller card as
 `available` with availability source `ml_affiliate`, even when the card says
-sold out or paused. Manual and continuous updates can mark an offer
+sold out or paused. Discovery and the update worker can mark an offer
 `unavailable` only after a complete scan of every configured list confirms
 its seller listing ID is missing. The previous source list must still match
 a configured link or its resolved list. Replacing a list alone cannot retire
