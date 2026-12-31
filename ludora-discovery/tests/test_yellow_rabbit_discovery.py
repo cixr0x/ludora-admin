@@ -37,7 +37,7 @@ def _next_link(href):
     return f'<a class="next font-medium" aria-label="Siguiente" href="{escape(href)}">Siguiente</a>'
 
 
-def _listing(*cards, count, pager="", head=""):
+def _listing(*cards, count, pager="", head="", before_catalog=""):
     unit = "producto" if count == 1 else "productos"
     catalog_cards = "".join(cards)
     recommendation = _card("/products/recommended")
@@ -46,6 +46,7 @@ def _listing(*cards, count, pager="", head=""):
         f'<html><head>{head}</head><body>'
         '<div class="pagination"><a class="next" href="/pages/events">Next event</a></div>'
         f'<motion-list class="card-grid">{recommendation}</motion-list>'
+        f'{before_catalog}'
         f'<p id="ProductCount" role="status">{count} {unit}</p>'
         '<div id="ProductGridContainer">'
         f'<motion-list class="card-grid card-grid--4">{catalog_cards}'
@@ -144,6 +145,7 @@ class YellowRabbitDiscoveryTests(unittest.TestCase):
         decoys = (
             ("container", f'<quick-view><motion-list class="card-grid">{other_card}</motion-list></quick-view>'),
             ("container", f'<nav><div class="pagination">{next_link}</div></nav>'),
+            ("container", '<template><a rel="next" href="/pages/recommendations?page=2">Next</a></template>'),
             ("grid", f'<section>{other_card}</section>'),
             ("card", f'<template>{title_link}</template>'),
             ("card", f'<quick-view><overlay-element>{title_link}</overlay-element></quick-view>'),
@@ -175,6 +177,30 @@ class YellowRabbitDiscoveryTests(unittest.TestCase):
                 self.assertEqual(products, [
                     (ORIGIN + "/products/first", COLLECTION),
                     (ORIGIN + "/products/second", BOARD_GAME),
+                ])
+
+    def test_uses_rel_next_outside_the_current_catalog_container(self):
+        collection_page_2 = COLLECTION + "?page=2"
+        placements = {
+            "head": f'<link rel="next" href="{collection_page_2}">',
+            "before_catalog": f'<a rel="next" href="{collection_page_2}">Next</a>',
+        }
+        for placement, link in placements.items():
+            with self.subTest(placement=placement):
+                pages = {
+                    COLLECTION: _listing(_card("/products/first"), count=2, **{placement: link}),
+                    collection_page_2: _listing(_card("/products/second"), count=2),
+                    BOARD_GAME: _listing(_card("/products/third"), count=1),
+                }
+                fetcher = Mock(side_effect=lambda url: FetchResult(url, pages[url]))
+
+                products = discover_yellow_rabbit_product_urls(fetcher=fetcher, store_id=86)
+
+                self.assertEqual(fetcher.call_args_list, [call(url) for url in pages])
+                self.assertEqual(products, [
+                    (ORIGIN + "/products/first", COLLECTION),
+                    (ORIGIN + "/products/second", collection_page_2),
+                    (ORIGIN + "/products/third", BOARD_GAME),
                 ])
 
     def test_rejects_missing_and_unclosed_catalog_grids(self):

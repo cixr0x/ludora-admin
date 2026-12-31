@@ -60,6 +60,10 @@ class _ListingParser(HTMLParser):
             self._count_text = []
         href = (attributes.get("href") or "").strip()
         explicit_next = tag in {"link", "a"} and "next" in (attributes.get("rel") or "").casefold().split()
+        if explicit_next and scope == "excluded" and any(
+            ancestor_scope == "container" for _, ancestor_scope in self._elements
+        ):
+            explicit_next = False
         numbered_page = False
         if tag == "a":
             if scope == "pager":
