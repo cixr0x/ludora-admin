@@ -446,6 +446,30 @@ class ContinuousUpdateWorkerTests(unittest.TestCase):
         self.assertEqual(log.call_args.args, ("worker.item.deactivated",))
         self.assertEqual(log.call_args.kwargs.get("attempt_id"), 91)
 
+    def test_juega_mas_browser_http_403_marks_claimed_item_unavailable(self):
+        url = "https://juegamas.mx/shop/listo-para-imprenta-4107"
+        record = replace(self.record, store_id=42, source_url=url)
+        claim = replace(self.claim, platform="odoo", record=record, store_name="Juega Más")
+        browser_fetcher = Mock(return_value=FetchResult(url, "", status_code=403))
+        repository = Mock()
+        with (
+            patch("ludora.product_crawler.fetch_html", return_value=None),
+            patch("ludora.continuous_update_worker._log") as log,
+        ):
+            _process_claim(
+                browser_fetcher=browser_fetcher, claim=claim, item_title_extractor=None,
+                job_id=17, repository=repository, request_headers_provider=None,
+                run_id="continuous:test", throttle=Mock(), worker_id="worker-1",
+            )
+
+        browser_fetcher.assert_called_once_with(url)
+        repository.deactivate_claimed_store_item_update.assert_called_once()
+        self.assertEqual(repository.deactivate_claimed_store_item_update.call_args.args, (record,))
+        repository.fail_claimed_store_item_update.assert_not_called()
+        self.assertEqual(log.call_args.args, ("worker.item.deactivated",))
+        self.assertEqual(log.call_args.kwargs["availability"], "unavailable")
+        self.assertIn("HTTP 403", log.call_args.kwargs["error"])
+
     def test_query_timeout_rolls_back_before_recording_a_claim_failure(self):
         for persistence, fetch_error in (
             ("complete_claimed_store_item_update", None),

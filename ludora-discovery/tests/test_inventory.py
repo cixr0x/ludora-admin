@@ -3176,6 +3176,52 @@ class OdooStockUpdateTests(unittest.TestCase):
             "add_qty": 1, "parent_combination": [], "context": {},
         })
 
+    def test_manual_update_marks_juega_mas_product_http_403_as_unavailable(self):
+        repository = FakeRepository(confirmed_items=[self.existing], store_platforms={42: "odoo"})
+        forbidden = FetchResult("https://juegamas.mx/shop", "", status_code=403)
+        browser_fetcher = Mock(return_value=forbidden)
+        trace = FakeTraceLogger()
+        with (
+            patch("ludora.product_crawler.fetch_html", return_value=forbidden) as fetch_html,
+            patch("ludora.product_crawler.fetch_json") as fetch_stock,
+        ):
+            records = update_confirmed_store_item_details(
+                repository, store_ids=[42], browser_fetch_enabled=True, browser_fetcher=browser_fetcher,
+                trace_logger=trace,
+            )
+
+        fetch_html.assert_called_once()
+        browser_fetcher.assert_not_called()
+        fetch_stock.assert_not_called()
+        self.assertEqual(records[0].availability, "unavailable")
+        self.assertEqual(records[0].availability_source, "product_page_unavailable")
+        self.assertEqual(repository.inactive_update_calls, [(self.existing, None, None)])
+        removal = next(fields for event, fields in trace.events if event == "item_update.item.removed")
+        self.assertIn("HTTP 403", removal["reason"])
+
+    def test_other_odoo_hosts_keep_existing_http_403_handling(self):
+        other_url = self.url.replace("juegamas.mx", "example.mx")
+        lookalike_url = self.url.replace("juegamas.mx", "juegamas.mx.example.mx")
+        for source_url, final_url in ((other_url, other_url), (other_url, self.url), (lookalike_url, self.url)):
+            with self.subTest(source_url=source_url, final_url=final_url):
+                self.existing.source_url = source_url
+                with (
+                    patch("ludora.product_crawler.fetch_html", return_value=FetchResult(final_url, "", status_code=403)),
+                    self.assertRaisesRegex(RuntimeError, r"Failed to fetch product detail page: .* \(HTTP 403\)") as raised,
+                ):
+                    refresh_confirmed_store_item_candidate(self.existing, platform="odoo")
+
+                self.assertIs(type(raised.exception), RuntimeError)
+
+    def test_discovery_keeps_existing_juega_mas_http_403_handling(self):
+        with (
+            patch("ludora.product_crawler.fetch_html", return_value=FetchResult(self.url, "", status_code=403)),
+            self.assertRaisesRegex(RuntimeError, r"Failed to fetch product detail page: .* \(HTTP 403\)") as raised,
+        ):
+            _fetch_detail_candidate(self.existing, source_listing_url="https://juegamas.mx/shop", platform="odoo")
+
+        self.assertIs(type(raised.exception), RuntimeError)
+
     def test_scheduled_refresh_uses_stock_purchase_rules_and_throttles_both_requests(self):
         for overrides, availability in (
             ({"free_qty": 2}, "available"),
@@ -3240,6 +3286,7 @@ class OdooStockUpdateTests(unittest.TestCase):
 
     def test_failed_stock_lookups_leave_availability_and_use_normal_retry_handling(self):
         for response, status in (
+            (FetchResult(self.endpoint, "", status_code=403), 403),
             (FetchResult(self.endpoint, "", status_code=429, retry_after_seconds=60), 429),
             (FetchResult(self.endpoint, "", status_code=503), 503),
             (FetchResult(self.endpoint, "", status_code=0, error_type="TimeoutError"), None),

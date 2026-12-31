@@ -2836,13 +2836,17 @@ def _store_item_trace_fields(
     }
 
 
-def _removed_product_page_reason(fetched_detail: FetchResult | None) -> str | None:
+def _removed_product_page_reason(
+    fetched_detail: FetchResult | None, *, refresh_source_url: str = "",
+) -> str | None:
     if fetched_detail is None:
         return None
     if fetched_detail.status_code == 404:
         return "http_404"
     if fetched_detail.status_code == 410:
         return "http_410"
+    if fetched_detail.status_code == 403 and urlparse(refresh_source_url).hostname == "juegamas.mx":
+        return "http_403"
     if _looks_like_removed_product_page(fetched_detail.text):
         return "soft_404"
     return None
@@ -2855,7 +2859,10 @@ def _handle_removed_product_detail(
     detect_removed: bool,
     trace: TraceLogger,
 ) -> None:
-    removal_reason = _removed_product_page_reason(fetched_detail)
+    removal_reason = _removed_product_page_reason(
+        fetched_detail,
+        refresh_source_url=listing_candidate.source_url if detect_removed else "",
+    )
     if removal_reason is None or fetched_detail is None:
         return
     removal_description = (
