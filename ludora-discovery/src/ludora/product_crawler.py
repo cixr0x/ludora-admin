@@ -19,7 +19,7 @@ from ludora.hidralistico_discovery import (
 )
 from ludora.item_classification import apply_item_classification
 from ludora.listing_extraction import extract_listing_candidates
-from ludora import ml_affiliate
+from ludora import mesa_errante, ml_affiliate
 from ludora.models import DiscoveryItemCandidateRecord
 from ludora.nalua_discovery import NALUA_CATALOG_PATH, discover_nalua_product_urls, is_nalua_store_url
 from ludora.revilo_discovery import REVILO_CATALOG_PATH, discover_revilo_product_urls, is_revilo_store_url
@@ -448,6 +448,12 @@ def crawl_store_product_details(
 ) -> list[DiscoveryItemCandidateRecord]:
     raise_if_cancelled(cancellation_token)
     normalized_platform = platform.strip().casefold()
+    if normalized_platform != ml_affiliate.PLATFORM and mesa_errante.is_store_url(store_url):
+        return _crawl_mesa_errante_inventory(
+            store_id, repository, limit=limit, item_classifier=item_classifier, item_processor=item_processor,
+            trace=trace_logger or NullTraceLogger(), cancellation_token=cancellation_token,
+            before_request=before_product_request,
+        )
     if normalized_platform == "shopify" and request_headers_provider is None:
         raise RuntimeError("Shopify discovery requires a Web Bot Auth signing provider")
     use_browser_fetch = browser_sitemap_fetch_enabled if browser_fetch_enabled is None else browser_fetch_enabled
@@ -988,6 +994,45 @@ def _process_sku_candidates(
     return processed, redirect
 
 
+def _crawl_mesa_errante_inventory(
+    store_id: int | None,
+    repository: ItemCandidateRepository,
+    *,
+    limit: int | None,
+    item_classifier: ItemClassifier,
+    item_processor: ItemCandidateProcessor | None,
+    trace: TraceLogger,
+    cancellation_token: CancellationToken | None,
+    before_request: BeforeProductRequest | None,
+) -> list[DiscoveryItemCandidateRecord]:
+    if limit is not None and limit < 1:
+        return []
+    catalog = mesa_errante.load_catalog(store_id, trace_logger=trace, before_request=before_request,
+                                       cancellation_token=cancellation_token)
+    records: list[DiscoveryItemCandidateRecord] = []
+    for offers in catalog.values():
+        raise_if_cancelled(cancellation_token)
+        if not offers[0].store_active:
+            continue
+        try:
+            pending, _ = repository.reconcile_url_skus(offers)
+        except VariantReconciliationDeferred as exc:
+            trace.log("inventory.candidate.sku_deferred", store_id=store_id,
+                      source_url=offers[0].source_url, error=str(exc))
+            continue
+        if limit is not None:
+            # Reconcile the full page and cap only the offers entering matching.
+            pending = pending[:limit - len(records)]
+        processed, _ = _process_sku_candidates(
+            pending, repository, item_classifier=item_classifier, item_processor=item_processor,
+            trace=trace, cancellation_token=cancellation_token,
+        )
+        records.extend(processed)
+        if limit is not None and len(records) >= limit:
+            break
+    return records
+
+
 def prepare_sku_update(
     existing_record: DiscoveryItemCandidateRecord, page: SkuPage, repository: ItemCandidateRepository, *,
     item_classifier: ItemClassifier, item_processor: ItemCandidateProcessor,
@@ -1070,6 +1115,7 @@ def update_confirmed_store_item_details(
         for source in store_sources
     }
     affiliate_lists = ml_affiliate.AffiliateListRefresher()
+    mesa_catalog = mesa_errante.CatalogRefresher()
     resolved_request_throttle = request_throttle or PerHostRequestThrottle(
         minimum_interval_seconds=STORE_UPDATE_MIN_INTERVAL_SECONDS,
         jitter_seconds=STORE_UPDATE_JITTER_SECONDS,
@@ -1077,7 +1123,8 @@ def update_confirmed_store_item_details(
     )
     browser_session = None
     if browser_fetch_enabled and browser_fetcher is None and any(
-        store_platforms.get(row.store_id) != ml_affiliate.PLATFORM for row in update_candidates
+        store_platforms.get(row.store_id) != ml_affiliate.PLATFORM and not mesa_errante.is_store_url(row.source_url)
+        for row in update_candidates
     ):
         from ludora.browser_fetch import BrowserTextFetcher
 
@@ -1150,6 +1197,8 @@ def update_confirmed_store_item_details(
                     continue
                 platform = store_platforms.get(existing_record.store_id, "").strip().casefold()
                 is_affiliate_list = platform == ml_affiliate.PLATFORM
+                uses_mesa_catalog = mesa_errante.is_store_url(existing_record.source_url)
+                uses_catalog = is_affiliate_list or uses_mesa_catalog
                 item_trace_fields = _store_item_trace_fields(
                     existing_record,
                     platform=platform,
@@ -1179,7 +1228,7 @@ def update_confirmed_store_item_details(
                     store_url=store_urls.get(existing_record.store_id, ""),
                     platform=platform,
                     cancellation_token=cancellation_token,
-                ) if sitemap_checker is not None and not is_affiliate_list else None
+                ) if sitemap_checker is not None and not uses_catalog else None
                 if sitemap_membership is False:
                     raise_if_cancelled(cancellation_token)
                     try:
@@ -1198,7 +1247,7 @@ def update_confirmed_store_item_details(
                         scanned_items=len(records), updated_items=records.updated_items,
                     )
                     continue
-                if existing_record.availability == "unavailable" and sitemap_membership is None and not is_affiliate_list:
+                if existing_record.availability == "unavailable" and sitemap_membership is None and not uses_catalog:
                     records.append(existing_record)
                     _persist_store_item_update_progress(repository, job_id, records)
                     trace.log(
@@ -1232,6 +1281,11 @@ def update_confirmed_store_item_details(
                         if is_affiliate_list:
                             refreshed_record = affiliate_lists.refresh(
                                 existing_record, store_urls.get(existing_record.store_id) or existing_record.source_listing_url,
+                                trace_logger=trace, before_request=request_waiter, cancellation_token=cancellation_token,
+                            )
+                        elif uses_mesa_catalog:
+                            refreshed_record = refresh_confirmed_store_item_candidate(
+                                existing_record, platform=platform, mesa_catalog=mesa_catalog,
                                 trace_logger=trace, before_request=request_waiter, cancellation_token=cancellation_token,
                             )
                         else:
@@ -1467,6 +1521,7 @@ def refresh_confirmed_store_item_candidate(
     before_request: Callable[[str], None] | None = None,
     request_headers_provider: RequestHeadersProvider | None = None,
     on_successful_page_fetch: Callable[[str], None] | None = None,
+    mesa_catalog: mesa_errante.CatalogRefresher | None = None,
 ) -> DiscoveryItemCandidateRecord | SkuPage:
     """Fetch one product URL without persisting it. Verified shared pages stay grouped.
 
@@ -1480,6 +1535,12 @@ def refresh_confirmed_store_item_candidate(
             existing_record, existing_record.source_listing_url, trace_logger=trace_logger,
             before_request=before_request, cancellation_token=cancellation_token,
         )
+    if mesa_errante.is_store_url(existing_record.source_url):
+        offers = (mesa_catalog or mesa_errante.CatalogRefresher()).refresh(
+            existing_record, trace_logger=trace_logger, before_request=before_request,
+            cancellation_token=cancellation_token,
+        )
+        return SkuPage(offers)
     if normalized_platform == "shopify":
         refreshed_record = _fetch_confirmed_shopify_storefront_candidate(
             existing_record,

@@ -28,7 +28,7 @@ from ludora.config import (
     resolve_web_bot_auth_enabled,
 )
 from ludora.database import ClaimedStoreItemUpdate, DiscoveryRepository, connect_database
-from ludora import ml_affiliate
+from ludora import mesa_errante, ml_affiliate
 from ludora.product_crawler import (
     PreparedItemUpdateRedirect,
     ProductPageRemovedError,
@@ -178,6 +178,7 @@ def _run_worker_session(
     repository = DiscoveryRepository(connection)
     batch_refresher = ChocitaBatchRefresher()
     affiliate_lists = ml_affiliate.AffiliateListRefresher(ttl_seconds=300)
+    mesa_catalog = mesa_errante.CatalogRefresher()
     from ludora.operations import create_item_update_redirect_handler
 
     job_id: int | None = None
@@ -226,7 +227,8 @@ def _run_worker_session(
                             identity_sku=claim.record.identity_sku,
                             update_attempt_id=claim.attempt_id,
                         )
-                        if browser_fetch_enabled and claim.platform != ml_affiliate.PLATFORM:
+                        if (browser_fetch_enabled and claim.platform != ml_affiliate.PLATFORM
+                                and not mesa_errante.is_store_url(claim.record.source_url)):
                             if browser_session is None:
                                 browser_session = resources.enter_context(_create_continuous_browser_session(attempt_trace_logger))
                             else:
@@ -245,6 +247,7 @@ def _run_worker_session(
                             redirect_handler=redirect_handler,
                             batch_refresher=batch_refresher,
                             affiliate_lists=affiliate_lists,
+                            mesa_catalog=mesa_catalog,
                             sitemap_checker=sitemap_checker,
                         )
                         if browser_session is not None:
@@ -405,6 +408,7 @@ def _process_claim(
     redirect_handler=None,
     batch_refresher: ChocitaBatchRefresher | None = None,
     affiliate_lists: ml_affiliate.AffiliateListRefresher | None = None,
+    mesa_catalog: mesa_errante.CatalogRefresher | None = None,
     sitemap_checker: UpdateSitemapChecker | None = None,
 ) -> None:
     store_item_id = claim.record.store_item_id
@@ -457,7 +461,9 @@ def _process_claim(
 
     try:
         is_affiliate_list = claim.platform == ml_affiliate.PLATFORM
-        sitemap_membership = None if is_affiliate_list else sitemap_contains(claim.record.source_url)
+        uses_mesa_catalog = mesa_errante.is_store_url(claim.record.source_url)
+        uses_catalog = is_affiliate_list or uses_mesa_catalog
+        sitemap_membership = None if uses_catalog else sitemap_contains(claim.record.source_url)
         if sitemap_membership is False:
             changed = repository.mark_item_candidate_sitemap_missing(
                 claim.record, job_id=job_id, run_id=run_id, claim=claim,
@@ -476,7 +482,7 @@ def _process_claim(
                 store_item_id=store_item_id,
             )
             return
-        if claim.record.availability == "unavailable" and sitemap_membership is None and not is_affiliate_list:
+        if claim.record.availability == "unavailable" and sitemap_membership is None and not uses_catalog:
             raise RuntimeError("Verified sitemap membership unavailable; will retry the sitemap check")
         try:
             if is_affiliate_list:
@@ -499,6 +505,7 @@ def _process_claim(
                     before_request=lambda url: throttle.wait_before_request(url),
                     request_headers_provider=request_headers_provider if claim.platform == "shopify" else None,
                     trace_logger=trace_logger,
+                    **({"mesa_catalog": mesa_catalog} if uses_mesa_catalog else {}),
                 )
         except ProductDetailRedirect as redirect:
             refreshed_record = redirect.fetched

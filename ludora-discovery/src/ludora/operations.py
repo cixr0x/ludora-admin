@@ -478,6 +478,15 @@ class _StoreItemDiscoveryTrackingRepository:
             self.on_discovery_url_checked()
         return exists
 
+    def reconcile_url_skus(
+        self, variants: list[DiscoveryItemCandidateRecord], **kwargs,
+    ) -> tuple[list[DiscoveryItemCandidateRecord], DiscoveryItemCandidateRecord | None]:
+        try:
+            return self.repository.reconcile_url_skus(variants, **kwargs)
+        finally:
+            if self.on_discovery_url_checked is not None:
+                self.on_discovery_url_checked()
+
     def upsert_item_candidate(self, record: DiscoveryItemCandidateRecord) -> object | None:
         result = self.repository.upsert_item_candidate(record)
         return self._track_upsert(record, result)
