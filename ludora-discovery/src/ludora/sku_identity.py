@@ -10,6 +10,10 @@ class VariantReconciliationDeferred(RuntimeError):
     """No safe write for this URL. Retry with the next complete response."""
 
 
+class MissingSnapshotOffer(RuntimeError):
+    """The claimed offer was absent from a response with unverified membership."""
+
+
 @dataclass
 class Snapshot:
     pending: list[Item]
@@ -37,8 +41,8 @@ def resolve_legacy_key(raw: str, keys: set[str]) -> str | None:
     return None
 
 
-def reconcile_snapshot(variants: list[Item], rows: list[Item]) -> Snapshot:
-    """Scope to one final URL. Never use the default variant or copy a sibling's match."""
+def reconcile_snapshot(variants: list[Item], rows: list[Item], *, complete_snapshot: bool = True) -> Snapshot:
+    """Scope to one final URL. Only complete snapshots can change omitted offers."""
     if not variants:
         raise VariantReconciliationDeferred("Missing SKU data")
     first = variants[0]
@@ -64,8 +68,10 @@ def reconcile_snapshot(variants: list[Item], rows: list[Item]) -> Snapshot:
     seen = set()
     for old in rows:
         key = old.identity_sku or resolve_legacy_key(old.store_sku, keys)
-        if key is None and not keyed:
+        if key is None and not keyed and complete_snapshot:
             key = first.store_sku
+        if not complete_snapshot and key not in offers:
+            continue
         identity = (key or old.store_sku.strip() or None) if keyed else None
         pair = (old.source_url_origin, identity)
         if pair in seen:

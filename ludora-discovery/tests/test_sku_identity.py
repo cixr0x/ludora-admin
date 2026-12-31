@@ -146,6 +146,24 @@ class StoreSkuPersistenceTests(unittest.TestCase):
         for sql, args in calls:
             self.assertEqual(sql.count("%s"), len(args))
 
+    def test_partial_snapshot_preserves_omitted_claim_and_refreshes_observed_sibling(self):
+        db = FakeConnection(fetchall_rows=[[self.stored("A", "A"), self.stored("B", "B", 4, None)]],
+                            fetchone_rows=[(4,)])
+        request = product("A", store_item_id=50218)
+        pending, primary = DiscoveryRepository(db).reconcile_url_skus(
+            [product("B", price="50")], existing_record=request, lease_token="lease", complete_snapshot=False,
+        )
+        self.assertEqual(pending, [])
+        self.assertIsNone(primary)
+        self.assertEqual(db.commits, 1)
+        self.assertEqual(db.rollbacks, 0)
+        calls = db.cursor_instance.executions
+        metadata_writes = [args for sql, args in calls if "set identity_sku" in sql]
+        refresh_writes = [args for sql, args in calls if "insert into store_item_price_history" in sql]
+        self.assertEqual([args[-1] for args in metadata_writes], [4])
+        self.assertEqual([args[0] for args in refresh_writes], [4])
+        self.assertIn("50", refresh_writes[0])
+
     def test_lost_claim_or_other_lease_defers_all_writes(self):
         from ludora.sku_identity import VariantReconciliationDeferred
         for rows in ([self.stored(lease=None)], [self.stored(), self.stored("B", "B", 5, "foreign")]):

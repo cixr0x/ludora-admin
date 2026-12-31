@@ -58,10 +58,12 @@ class Repository:
         return next((i for i, r in self.rows.items() if r.source_url == target_url and r.identity_sku == identity_sku
                      and r.source_url_origin == origin and r.processed_at and not r.processing_error), None)
 
-    def reconcile_url_skus(self, variants, *, existing_record=None, **kwargs):
+    def reconcile_url_skus(self, variants, *, existing_record=None, complete_snapshot=True, **kwargs):
         self.groups.append((variants, existing_record, kwargs))
         target = variants[0].source_url
-        snapshot = reconcile_snapshot(variants, [r for r in self.rows.values() if r.source_url == target])
+        snapshot = reconcile_snapshot(
+            variants, [r for r in self.rows.values() if r.source_url == target], complete_snapshot=complete_snapshot,
+        )
         refreshed = None
         for previous, current in snapshot.refreshes:
             self.rows[previous.store_item_id] = current

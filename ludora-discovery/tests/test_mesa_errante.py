@@ -19,6 +19,7 @@ from ludora.webfetch import FetchResult
 STORE_URL = "https://www.mesaerrante.com/"
 FIRST_URL = "https://mesaerrante.com/#producto/primero"
 SECOND_URL = "https://mesaerrante.com/#producto/segundo"
+OTHER_URL = "https://otra-tienda.example/juego/tercero"
 FIRST = {
     "handle": "primero", "title": "Primero", "active": True, "productType": "game", "vendor": "Editorial",
     "players": "2–4 (Deluxe: 2–5)", "minutes": 30, "minutesMax": 45, "age": 10,
@@ -134,6 +135,16 @@ class MesaErranteTests(unittest.TestCase):
         self.assertEqual(len(self.repository.groups[0][0]), 2)
         self.assertEqual([r.identity_sku for r in self.discover(limit=1)], ["first-deluxe"])
 
+    def test_repeat_discovery_refreshes_only_observed_variants(self):
+        first, deluxe, second = self.discover()
+        self.fetch.return_value = response([dict(FIRST, variants=[dict(FIRST["variants"][1], price=99000)])])
+        self.assertEqual(self.discover(), [])
+        self.assertIs(self.repository.rows[first.store_item_id], first)
+        self.assertIs(self.repository.rows[second.store_item_id], second)
+        saved_deluxe = self.repository.rows[deluxe.store_item_id]
+        self.assertEqual((saved_deluxe.price, saved_deluxe.title, saved_deluxe.item_id), ("990.00", "Primero - Deluxe", deluxe.item_id))
+        self.assertEqual(self.matcher.process_candidate.call_count, 3)
+
     def test_unverified_stock_and_price_do_not_update_completed_rows(self):
         original = self.discover()
         self.repository.groups.clear()
@@ -155,6 +166,7 @@ class MesaErranteTests(unittest.TestCase):
     def test_bad_or_inconsistent_feed_fails_before_discovery_writes(self):
         invalid_responses = [
             None, FetchResult(mesa_errante.CATALOG_URL, "", 503), FetchResult(mesa_errante.CATALOG_URL, "[", 200),
+            FetchResult(mesa_errante.CATALOG_URL, json.dumps([FIRST]), 206),
             response([]), response({"products": [FIRST]}), response([FIRST, dict(SECOND, variants=[])]),
             response([FIRST, dict(FIRST, title="Conflicting item")]),
             response([FIRST, dict(SECOND, variants=[{"price": 100}])]),
@@ -190,6 +202,22 @@ class MesaErranteTests(unittest.TestCase):
             refresh(replace(second, store_id=109))
         self.assertEqual(self.fetch.call_count, 3)
         self.html.assert_not_called()
+
+    def test_failed_cache_expires_and_never_returns_stale_offers(self):
+        clock = Mock(return_value=1)
+        catalog = mesa_errante.CatalogRefresher(clock=clock)
+        record = DiscoveryItemCandidateRecord(108, FIRST_URL, "Old title")
+        self.assertTrue(catalog.refresh(record))
+        clock.return_value += mesa_errante.CATALOG_TTL_SECONDS
+        self.fetch.return_value = FetchResult(mesa_errante.CATALOG_URL, "[", 200)
+        for _ in range(2):
+            with self.assertRaisesRegex(mesa_errante.CatalogError, "invalid JSON"):
+                catalog.refresh(record)
+        self.assertEqual(self.fetch.call_count, 2)
+        clock.return_value += mesa_errante.CATALOG_FAILURE_TTL_SECONDS
+        self.fetch.return_value = response([FIRST])
+        self.assertTrue(catalog.refresh(record))
+        self.assertEqual(self.fetch.call_count, 3)
 
     def test_manual_updater_refreshes_both_routes_and_all_siblings_from_one_read(self):
         self.discover()
@@ -228,6 +256,81 @@ class MesaErranteTests(unittest.TestCase):
         self.assertEqual(len(self.repository.written), 2)
         self.assertIn("did not contain product", self.repository.failed[0]["error"])
         self.assertIn("HTTP 404", self.repository.failed[1]["error"])
+        self.assertEqual(self.repository.failed[1]["http_status"], 404)
         self.assertEqual(self.repository.rows[second.store_item_id].availability, "out_of_stock")
         sitemap.contains.assert_not_called()
         self.html.assert_not_called()
+
+    def test_continuous_updater_preserves_missing_claim_and_refreshes_returned_sibling(self):
+        first, deluxe, _ = self.discover()
+        catalog = mesa_errante.CatalogRefresher()
+        self.fetch.return_value = response([dict(FIRST, variants=[dict(FIRST["variants"][1], stock=5, available=True)])])
+        self.process_claim(first, catalog, Mock())
+        self.assertEqual(self.repository.written, [])
+        self.assertIs(self.repository.rows[first.store_item_id], first)
+        self.assertIn("first-base", self.repository.failed[0]["error"])
+        self.assertEqual(self.repository.rows[deluxe.store_item_id].availability, "available")
+        self.assertEqual(self.repository.rows[deluxe.store_item_id].item_id, deluxe.item_id)
+
+    def test_continuous_updater_records_http_status_and_reuses_failed_catalog(self):
+        first, _, second = self.discover()
+        self.fetch.reset_mock()
+        self.fetch.return_value = FetchResult(mesa_errante.CATALOG_URL, "", 503, retry_after_seconds=60)
+        catalog = mesa_errante.CatalogRefresher()
+        self.process_claim(first, catalog, Mock()).wait_before_request.assert_called_once_with(mesa_errante.CATALOG_URL)
+        self.process_claim(second, catalog, Mock()).wait_before_request.assert_not_called()
+        self.fetch.assert_called_once()
+        self.assertEqual(self.repository.written, [])
+        self.assertEqual([failure["http_status"] for failure in self.repository.failed], [503, 503])
+        with self.assertRaises(mesa_errante.CatalogError) as cached:
+            catalog.refresh(second)
+        self.assertEqual(cached.exception.retry_after_seconds, 60)
+
+    def test_manual_mixed_run_continues_after_missing_handle_and_variant(self):
+        first, deluxe, second = self.discover()
+        missing = replace(second, store_item_id=10, source_url=f"{mesa_errante.STOREFRONT}#producto/ausente")
+        other = replace(second, store_item_id=11, store_id=99, source_url=OTHER_URL, identity_sku=None)
+        self.repository.rows[10] = missing
+        self.repository.rows[11] = other
+        self.repository.list_confirmed_boardgame_item_candidates = Mock(return_value=[missing, first, deluxe, second, other])
+        self.fetch.reset_mock()
+        self.fetch.return_value = response([
+            dict(FIRST, variants=[dict(FIRST["variants"][1], price=99000)]),
+            dict(SECOND, variants=[dict(SECOND["variants"][0], stock=2, available=True)]),
+        ])
+        trace = Mock()
+        with (patch("ludora.product_crawler.random.shuffle"),
+              patch("ludora.product_crawler._fetch_detail_candidate", return_value=replace(other, price="290.00")) as detail):
+            records = update_confirmed_store_items(self.repository, trace_logger=trace)
+        self.assertEqual([record.store_item_id for record in records], [10, first.store_item_id, second.store_item_id, 11])
+        self.assertEqual([record.store_item_id for record in self.repository.written], [second.store_item_id, 11])
+        self.assertIs(self.repository.rows[missing.store_item_id], missing)
+        self.assertIs(self.repository.rows[first.store_item_id], first)
+        self.assertEqual(self.repository.rows[deluxe.store_item_id].price, "990.00")
+        self.assertEqual(self.repository.rows[second.store_item_id].availability, "available")
+        errors = [call.kwargs["error"] for call in trace.log.call_args_list if call.args[0] == "item_update.item.failed"]
+        self.assertEqual(len(errors), 2)
+        self.assertIn("ausente", errors[0])
+        self.assertIn("first-base", errors[1])
+        self.fetch.assert_called_once()
+        detail.assert_called_once()
+
+    def test_manual_mixed_run_skips_failed_catalog_and_updates_other_store(self):
+        first, _, second = self.discover()
+        other = replace(second, store_item_id=11, store_id=99, source_url=OTHER_URL, identity_sku=None)
+        self.repository.rows[11] = other
+        self.repository.list_confirmed_boardgame_item_candidates = Mock(return_value=[first, second, other])
+        self.repository.groups.clear()
+        self.fetch.reset_mock()
+        self.fetch.return_value = FetchResult(mesa_errante.CATALOG_URL, "", 503)
+        trace = Mock()
+        with (patch("ludora.product_crawler.random.shuffle"),
+              patch("ludora.product_crawler._fetch_detail_candidate", return_value=replace(other, price="290.00")) as detail):
+            records = update_confirmed_store_items(self.repository, trace_logger=trace)
+        self.assertEqual([record.store_item_id for record in records], [11])
+        self.assertEqual(self.repository.groups, [])
+        self.assertEqual(self.repository.written[0].price, "290.00")
+        failures = [call.kwargs for call in trace.log.call_args_list if call.args[0] == "item_update.store.catalog_failed"]
+        self.assertEqual([failure["status_code"] for failure in failures], [503])
+        self.fetch.assert_called_once()
+        detail.assert_called_once()

@@ -1607,9 +1607,11 @@ class DiscoveryRepository:
         self, variants: list[DiscoveryItemCandidateRecord], *,
         existing_record: DiscoveryItemCandidateRecord | None = None,
         lease_token: str | None = None, job_id: int | None = None, run_id: str = "",
+        complete_snapshot: bool = True,
     ) -> tuple[list[DiscoveryItemCandidateRecord], DiscoveryItemCandidateRecord | None]:
         """Apply one verified snapshot. Return pipeline work and the normal attempt's primary refresh.
 
+        A partial snapshot can commit observed siblings while returning no primary refresh.
         Never hold database locks over a request or classifier call. A claimed
         row keeps its lease until normal attempt/redirect finalization.
         """
@@ -1621,13 +1623,15 @@ class DiscoveryRepository:
         primary_id = existing_record.store_item_id if existing_record else None
         redirect = requested != target
         if (not target or (existing_record and (not primary_id or existing_record.store_id != store_id))
-                or (redirect and first.source_url_origin != requested)):
+                or (redirect and (not complete_snapshot or first.source_url_origin != requested))):
             raise VariantReconciliationDeferred("URL or store changed during SKU refresh")
         primary = None
         try:
             with self.connection.cursor() as cursor:
                 records, source = self._lock_sku_url(cursor, store_id, target, requested, existing_record, lease_token)
-                snapshot = reconcile_snapshot(variants, [r for r in records if r.source_url == target])
+                snapshot = reconcile_snapshot(
+                    variants, [r for r in records if r.source_url == target], complete_snapshot=complete_snapshot,
+                )
                 if redirect:
                     # The origin is historical. Its siblings must not continue to
                     # advertise the old URL if a particular edition disappeared.
@@ -1674,7 +1678,7 @@ class DiscoveryRepository:
                         self._log_sku_changes(cursor, job_id, run_id, old, new)
                 if primary is not None:
                     primary.sku_snapshot_changed = changed
-                if source and not redirect and primary is None:
+                if source and not redirect and primary is None and complete_snapshot:
                     raise VariantReconciliationDeferred("Requested SKU is being reprocessed")
             self.connection.commit()
         except Exception:

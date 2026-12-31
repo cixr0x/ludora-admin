@@ -425,7 +425,7 @@ def _process_claim(
         if isinstance(exc, QueryCanceled):
             # PostgreSQL leaves the slot transaction aborted after a cancellation.
             repository.connection.rollback()
-        fetch_error = isinstance(exc, (TransientProductFetchError, ml_affiliate.ListRequestError))
+        fetch_error = isinstance(exc, (TransientProductFetchError, ml_affiliate.ListRequestError, mesa_errante.CatalogError))
         status_code = exc.status_code if fetch_error else None
         retry_after_seconds = exc.retry_after_seconds if fetch_error else None
         next_update_at = _item_failure_retry_at(claim.consecutive_failures + 1)

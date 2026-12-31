@@ -41,7 +41,7 @@ from ludora.shopify_storefront import (
     shopify_storefront_endpoint,
 )
 from ludora.sitemap_discovery import SiteProtectionBlocked, _looks_like_site_protection_challenge, discover_product_urls_from_sitemaps
-from ludora.sku_identity import VariantReconciliationDeferred
+from ludora.sku_identity import MissingSnapshotOffer, VariantReconciliationDeferred
 from ludora.supervised_browser import BrowserFetchFailed
 from ludora.trace import NullTraceLogger, TraceLogger
 from ludora.update_sitemap import SITEMAP_MISSING, UpdateSitemapChecker
@@ -113,7 +113,7 @@ class ItemCandidateRepository(Protocol):
     def reconcile_url_skus(
         self, variants: list[DiscoveryItemCandidateRecord], *,
         existing_record: DiscoveryItemCandidateRecord | None = None, lease_token: str | None = None,
-        job_id: int | None = None, run_id: str = "",
+        job_id: int | None = None, run_id: str = "", complete_snapshot: bool = True,
     ) -> tuple[list[DiscoveryItemCandidateRecord], DiscoveryItemCandidateRecord | None]:
         ...
 
@@ -276,8 +276,9 @@ def _check_item_update_redirect(existing: DiscoveryItemCandidateRecord, fetched:
 
 @dataclass(frozen=True)
 class SkuPage:
-    """All offers from one verified response. No aggregate candidate can be saved."""
+    """Offers observed together, with an explicit guarantee of membership when supported."""
     variants: list[DiscoveryItemCandidateRecord]
+    complete_snapshot: bool = True
 
 
 @dataclass(frozen=True)
@@ -1015,7 +1016,7 @@ def _crawl_mesa_errante_inventory(
         if not offers[0].store_active:
             continue
         try:
-            pending, _ = repository.reconcile_url_skus(offers)
+            pending, _ = repository.reconcile_url_skus(offers, complete_snapshot=False)
         except VariantReconciliationDeferred as exc:
             trace.log("inventory.candidate.sku_deferred", store_id=store_id,
                       source_url=offers[0].source_url, error=str(exc))
@@ -1042,7 +1043,9 @@ def prepare_sku_update(
     trace = trace_logger or NullTraceLogger()
     raise_if_cancelled(cancellation_token)
     pending, refreshed = repository.reconcile_url_skus(
-        page.variants, existing_record=existing_record, lease_token=lease_token, job_id=job_id, run_id=run_id)
+        page.variants, existing_record=existing_record, lease_token=lease_token, job_id=job_id, run_id=run_id,
+        complete_snapshot=page.complete_snapshot,
+    )
     target = page.variants[0].source_url
     redirected = _is_redirected_product_url(existing_record.source_url, target)
     redirect_sku = None
@@ -1061,6 +1064,8 @@ def prepare_sku_update(
         # Reconciliation has re-read and preserved the current review state
         # and may have explicitly hidden an unidentifiable legacy record.
         return refreshed
+    if not page.complete_snapshot:
+        raise MissingSnapshotOffer(f"Catalog did not contain variant {existing_record.identity_sku or existing_record.store_sku!r}")
     if pair is not None:
         return pair
     if redirected:
@@ -1173,7 +1178,7 @@ def update_confirmed_store_item_details(
 
         cooldown_candidates: list[DiscoveryItemCandidateRecord] = []
         retry_candidates: list[DiscoveryItemCandidateRecord] = []
-        failed_lists: set[int | None] = set()
+        failed_catalog_stores: set[int | None] = set()
         update_store_ids = {row.store_id for row in update_candidates}
         reconciled_targets: set[tuple[int | None, str]] = set()
         # Later pool entries reference lists populated during the earlier passes.
@@ -1191,7 +1196,7 @@ def update_confirmed_store_item_details(
             )
             for item_index, existing_record in enumerate(candidate_pool, start=1):
                 raise_if_cancelled(cancellation_token)
-                if existing_record.store_id in failed_lists:
+                if existing_record.store_id in failed_catalog_stores:
                     continue
                 if (existing_record.store_id, urldefrag(existing_record.source_url).url) in reconciled_targets:
                     continue
@@ -1325,11 +1330,25 @@ def update_confirmed_store_item_details(
                         _persist_store_item_update_progress(repository, job_id, records)
                         continue
                 except ml_affiliate.ListLoadError as exc:
-                    failed_lists.add(existing_record.store_id)
+                    failed_catalog_stores.add(existing_record.store_id)
                     trace.log("item_update.store.list_failed", **item_trace_fields, error=str(exc),
                               message="Cannot read affiliate list, skipping this store for this run")
-                    if failed_lists == update_store_ids:
+                    if failed_catalog_stores == update_store_ids:
                         raise
+                    continue
+                except mesa_errante.CatalogError as exc:
+                    failed_catalog_stores.add(existing_record.store_id)
+                    trace.log("item_update.store.catalog_failed", **item_trace_fields, error=str(exc),
+                              status_code=exc.status_code,
+                              message="Cannot read La Mesa Errante catalog, skipping this store for this run")
+                    if failed_catalog_stores == update_store_ids:
+                        raise
+                    continue
+                except MissingSnapshotOffer as exc:
+                    trace.log("item_update.item.failed", **item_trace_fields, reason="missing_snapshot_offer",
+                              error=str(exc), error_type=type(exc).__name__)
+                    records.append(existing_record)
+                    _persist_store_item_update_progress(repository, job_id, records)
                     continue
                 except ml_affiliate.MissingListCard as exc:
                     trace.log("item_update.item.skipped", **item_trace_fields, reason="missing_list_card", error=str(exc))
@@ -1540,7 +1559,7 @@ def refresh_confirmed_store_item_candidate(
             existing_record, trace_logger=trace_logger, before_request=before_request,
             cancellation_token=cancellation_token,
         )
-        return SkuPage(offers)
+        return SkuPage(offers, complete_snapshot=False)
     if normalized_platform == "shopify":
         refreshed_record = _fetch_confirmed_shopify_storefront_candidate(
             existing_record,

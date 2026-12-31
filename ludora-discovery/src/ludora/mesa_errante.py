@@ -11,6 +11,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 from ludora.cancellation import CancellationToken, raise_if_cancelled
 from ludora.models import DiscoveryItemCandidateRecord
+from ludora.sku_identity import MissingSnapshotOffer
 from ludora.trace import NullTraceLogger, TraceLogger
 from ludora.webfetch import fetch_json
 
@@ -19,13 +20,20 @@ STOREFRONT = "https://mesaerrante.com/"
 STOREFRONT_HOSTS = {"mesaerrante.com", "www.mesaerrante.com"}
 CATALOG_URL = "https://lamesaerrante.onrender.com/api/products"
 CATALOG_TTL_SECONDS = 300
+CATALOG_FAILURE_TTL_SECONDS = 30
 CATALOG_SOURCE = "mesa_errante_catalog"
 MAX_PRICE_CENTS = 999_999_999_999  # store_items.price is numeric(12, 2).
 PLAYER_RANGE = re.compile(r"^(\d{1,3})(?:\s*[-–—]\s*(\d{1,3}))?(?!\d)")
+GENERIC_EDITION_TITLES = {
+    "edición disponible", "edición en español", "edición en inglés", "edición estándar", "estándar", "expansión",
+}
 
 
 class CatalogError(RuntimeError):
-    pass
+    def __init__(self, message: str, *, status_code: int | None = None, retry_after_seconds: float | None = None):
+        super().__init__(message)
+        self.status_code = status_code
+        self.retry_after_seconds = retry_after_seconds
 
 
 def is_store_url(url: str) -> bool:
@@ -53,9 +61,10 @@ def load_catalog(
     raise_if_cancelled(cancellation_token)
     if fetched is None:
         raise CatalogError("La Mesa Errante catalog did not return JSON")
-    if fetched.error or not 200 <= fetched.status_code < 300:
+    if fetched.error or fetched.status_code != 200:
         reason = fetched.error or f"HTTP {fetched.status_code}"
-        raise CatalogError(f"La Mesa Errante catalog request failed ({reason})")
+        raise CatalogError(f"La Mesa Errante catalog request failed ({reason})", status_code=fetched.status_code or None,
+                           retry_after_seconds=fetched.retry_after_seconds)
     try:
         products = json.loads(fetched.text)
     except ValueError as exc:
@@ -96,7 +105,7 @@ def load_catalog(
             sku = _identifier(variant.get("id")) or _identifier(variant.get("sku"))
             if not sku:
                 raise CatalogError(f"La Mesa Errante product {handle!r} has a variant without a SKU or ID")
-            offer = _candidate(product, variant, store_id, handle, sku, kind, len(variants) > 1)
+            offer = _candidate(product, variant, store_id, handle, sku, kind)
             if sku in offers and offers[sku] != offer:
                 raise CatalogError(f"La Mesa Errante product {handle!r} has conflicting variants for {sku!r}")
             offers[sku] = offer
@@ -118,6 +127,7 @@ class CatalogRefresher:
         self._store_id: int | None = None
         self._expires_at = 0.0
         self._catalog: dict[str, list[DiscoveryItemCandidateRecord]] = {}
+        self._failure: tuple[str, int | None, float | None] | None = None
 
     def refresh(
         self,
@@ -130,19 +140,29 @@ class CatalogRefresher:
         url = urlsplit(existing.source_url)
         prefix, _, handle = url.fragment.partition("/")
         if not is_store_url(existing.source_url) or url.path not in {"", "/"} or prefix != "producto" or not handle:
-            raise CatalogError(f"La Mesa Errante has no product handle in {existing.source_url!r}")
+            raise MissingSnapshotOffer(f"La Mesa Errante has no product handle in {existing.source_url!r}")
         with self._lock:
             raise_if_cancelled(cancellation_token)
             if self._store_id != existing.store_id or self._clock() >= self._expires_at:
-                catalog = load_catalog(existing.store_id, trace_logger=trace_logger, before_request=before_request,
-                                       cancellation_token=cancellation_token)
-                self._catalog = catalog
+                self._catalog = {}
+                self._failure = None
                 self._store_id = existing.store_id
+                self._expires_at = 0.0
+                try:
+                    self._catalog = load_catalog(existing.store_id, trace_logger=trace_logger,
+                                                 before_request=before_request, cancellation_token=cancellation_token)
+                except CatalogError as exc:
+                    self._failure = (str(exc), exc.status_code, exc.retry_after_seconds)
+                    self._expires_at = self._clock() + CATALOG_FAILURE_TTL_SECONDS
+                    raise
                 self._expires_at = self._clock() + CATALOG_TTL_SECONDS
+            if self._failure is not None:
+                message, status_code, retry_after_seconds = self._failure
+                raise CatalogError(message, status_code=status_code, retry_after_seconds=retry_after_seconds)
             offers = self._catalog.get(unquote(handle))
             if not offers:
                 # Absence from this unpaginated feed doesn't prove the page was removed.
-                raise CatalogError(f"La Mesa Errante catalog did not contain product {unquote(handle)!r}")
+                raise MissingSnapshotOffer(f"La Mesa Errante catalog did not contain product {unquote(handle)!r}")
             return [replace(offer, source_url=existing.source_url, source_url_origin=existing.source_url_origin)
                     for offer in offers]
 
@@ -154,11 +174,11 @@ def _candidate(
     handle: str,
     sku: str,
     kind: str,
-    has_editions: bool,
 ) -> DiscoveryItemCandidateRecord:
     title = _text(product.get("title"))
     variant_title = _text(variant.get("title"))
-    if has_editions and variant_title and variant_title.casefold() not in {title.casefold(), "edición estándar", "estándar"}:
+    variant_name = variant_title.casefold()
+    if variant_name and variant_name != title.casefold() and variant_name not in GENERIC_EDITION_TITLES:
         title = f"{title} - {variant_title}"
 
     language_evidence = _text(variant.get("language")) or _text(product.get("language"))
